@@ -33,6 +33,7 @@ from miles.utils.workers.worker_info import WorkerInfo
 from miles.utils.workers.worker_manager.runtime import GpuSlotRef, WorkerLaunchRequest, WorkerProcess, WorkerRuntime
 from miles.utils.workers.worker_provider.base import CellInfo
 from miles.utils.workers.worker_spec import (
+    MASTER_PORT_NAME,
     RPC_PORT_NAME,
     BaseCommandSpec,
     BaseServeSpec,
@@ -52,9 +53,6 @@ _LIVENESS_SCAN_INTERVAL_SECONDS = 10.0
 class WorkerManager:
     runtime: WorkerRuntime
 
-    def __init__(self):
-        self.port_allocator = PortAllocator()
-
     async def init_pools(
         self,
         args,
@@ -68,6 +66,7 @@ class WorkerManager:
         configure_logger(args, source=SimpleProcessIdentity(component="worker_manager"))
 
         self.scaling = ScalingConfig.slice_from(args)
+        self.port_allocator = PortAllocator(range_start=args.worker_dynamic_port_start)
         self.comm_backend = comm_backend
         self.runtime = runtime
         # set in every worker on top of its spec's env, e.g. what run observers need; never secrets
@@ -362,6 +361,9 @@ class _BaseActorManager(Generic[SpecT]):
                     partial(self.process.call, "_get_free_port_block"),
                     node_ip=node_ip,
                     consecutive=port_info.num_consecutive,
+                    # Only the trainer releases its hold before init_process_group. Engine
+                    # bootstrap and gate ports also use master mode, but bind in other processes.
+                    hold=port_info.name == MASTER_PORT_NAME,
                 )
             else:
                 port = port_info.static_port + (self.parent.cell_index if port_info.offset_by_cell else 0)

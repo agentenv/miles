@@ -750,6 +750,23 @@ class TestGetAddrs:
 
 
 class TestMasterPorts:
+    async def test_only_the_trainer_master_port_is_held(self, fake_ray_cluster: FakeRayCluster):
+        spec = _make_spec(
+            "trainer",
+            port_infos=[
+                PortInfo(name="master", static_port=9000, mode="master", allow_dynamic=True),
+                PortInfo(name="dist_init", static_port=9100, mode="master", allow_dynamic=True),
+            ],
+        )
+        await RayWorkerManager().init(
+            worker_manager_args(worker_dynamic_port_start=31000), [spec], {}, comm_backend=WorkerCommBackend.RAY
+        )
+
+        master, bootstrap = fake_ray_cluster.calls_of("_get_free_port_block")
+        assert master.kwargs["range_start"] == bootstrap.kwargs["range_start"] == 31000
+        assert master.kwargs["hold"] is True
+        assert "hold" not in bootstrap.kwargs
+
     async def test_a_master_port_is_allocated_once_per_cell(self, fake_ray_cluster: FakeRayCluster):
         """Only worker 0 reserves the cell's master port, so peers cannot each take their own."""
         spec = _make_spec(
