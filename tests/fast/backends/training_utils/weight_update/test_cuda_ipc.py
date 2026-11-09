@@ -67,6 +67,7 @@ class TestConnect:
             actor_num_nodes=1,
             actor_num_gpus_per_node=8,
             check_weight_update_equal=False,
+            update_weight_engine_request_timeout=300.0,
             colocate=True,
             offload_rollout=True,
             lora_sync_sends_base=True,
@@ -124,7 +125,7 @@ class TestConnect:
         assert protocol.use_distribute is True
         assert protocol.rollout_engines == engines[:3]
         assert protocol.distributed_rollout_engines == engines[3:]
-        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
+        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2], request_timeout=300.0)
         disconnect.assert_not_called()
         assert protocol._model_update_groups is connect.return_value
         assert protocol._ipc_engine is engines[expected_engine_index]
@@ -267,4 +268,4 @@ class TestObservedWorldSize:
 
         assert protocol.rollout_engines == engines[:3]
         assert protocol.distributed_rollout_engines == engines[3:]
-        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2])
+        connect.assert_called_once_with("miles", engines[3:], engine_gpu_counts=[2], request_timeout=300.0)

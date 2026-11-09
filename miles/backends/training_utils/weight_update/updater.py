@@ -47,6 +47,7 @@ from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.lora.utils import LORA_ADAPTER_NAME
 from miles.utils.timer import timer
+from miles.utils.workers.worker_handle import ExternalFailureError
 
 if TYPE_CHECKING:
     from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -134,39 +135,69 @@ class WeightUpdater:
     def reconnect(self, info: "UpdatableEngines") -> None:
         paused = self._pause_engines_for_connect(info.rollout_engines)
         try:
+            self._connect_and_agree(info)
+        except BaseException:
+            if paused:
+                resume_engines(paused, raise_errors=False)
+            raise
+        if paused is not None:
+            # Only rank 0 resumes. No peer can start sending if that request failed.
+            error = None
+            try:
+                resume_engines(paused)
+            except Exception as e:
+                error = e
+            ok = [error is None]
+            dist.broadcast_object_list(ok, src=0, group=get_gloo_group())
+            if not ok[0]:
+                self.conn_status.mark_trainer_stale()
+                message = "rank 0 failed to resume the pipeline-parallel engines"
+                raise ExternalFailureError(f"{message}: {error}" if error else message) from error
+        self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
+
+    def _connect_and_agree(self, info: "UpdatableEngines") -> None:
+        """Agree on engine failures before resuming any pipeline. The gather doubles as the join barrier."""
+        failure: str | None = None
+        cause: ExternalFailureError | None = None
+        try:
             self.connect_rollout_engines(
                 info.rollout_engines,
                 engine_gpu_counts=info.engine_gpu_counts,
                 engine_gpu_offsets=info.engine_gpu_offsets,
                 engine_cell_ids=info.engine_cell_ids,
             )
-            self.conn_status.mark_reconnected(info.snapshot_cell_id_to_hashes)
-            # Every sender has joined its group once all ranks pass this barrier.
-            dist.barrier(group=get_gloo_group())
-        except BaseException:
-            resume_engines(paused, raise_errors=False)
-            raise
-        resume_engines(paused)
+        except ExternalFailureError as e:
+            failure, cause = f"{type(e).__name__}: {e}", e
+        gloo_group = get_gloo_group()
+        failures: list[str | None] = [None] * dist.get_world_size(group=gloo_group)
+        dist.all_gather_object(failures, failure, group=gloo_group)
+        if any(f is not None for f in failures):
+            # The previous group was torn down before connecting: whatever the connection status said, the next
+            # publication has to connect again.
+            self.conn_status.mark_trainer_stale()
+            if cause is not None:
+                raise cause
+            rank, message = next((r, f) for r, f in enumerate(failures) if f is not None)
+            raise ExternalFailureError(f"rank {rank} could not connect the rollout engines: {message}")
 
-    def _pause_engines_for_connect(self, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient]:
+    def _pause_engines_for_connect(self, engines: Sequence[SGLangApiClient]) -> list[SGLangApiClient] | None:
         """Rank 0 pauses the pipeline-parallel engines once for every sender's join, since SGLang's pause is a
         flag rather than a count, and tells every rank whether that worked so none starts a join the engines
-        cannot finish. Returns the engines this rank paused (only rank 0 pauses)."""
+        cannot finish. Returns the engines this rank paused, or None on all ranks if no pause was needed."""
         if not self.protocol.joins_engine_group:
-            return []
+            return None
         paused, error = [], None
         if dist.get_rank() == 0:
             try:
                 paused = pause_pipeline_parallel_engines(self.args, engines)
             except Exception as e:
                 error = e
-        ok = [error is None]
-        dist.broadcast_object_list(ok, src=0, group=get_gloo_group())
-        if error is not None:
-            raise error
-        if not ok[0]:
-            raise RuntimeError("rank 0 failed to pause the pipeline-parallel engines before the weight-update connect")
-        return paused
+        status = [error is None, bool(paused)]
+        dist.broadcast_object_list(status, src=0, group=get_gloo_group())
+        if not status[0]:
+            message = "rank 0 failed to pause the pipeline-parallel engines before the weight-update connect"
+            raise ExternalFailureError(f"{message}: {error}" if error else message) from error
+        return paused if status[1] else None
 
     def verify_engine_version(self, rollout_engines: Sequence[SGLangApiClient], *, weight_version: int) -> None:
         if not rollout_engines:

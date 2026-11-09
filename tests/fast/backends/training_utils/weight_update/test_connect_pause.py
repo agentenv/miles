@@ -15,6 +15,7 @@ from miles.backends.training_utils.weight_update.hf_weight_iterator import Weigh
 from miles.backends.training_utils.weight_update.protocols.broadcast import UpdateWeightFromDistributed
 from miles.backends.training_utils.weight_update.protocols.cuda_ipc import UpdateWeightFromTensor
 from miles.backends.training_utils.weight_update.updater import WeightUpdater
+from miles.utils.workers.worker_handle import ExternalFailureError
 
 
 class _Engine:
@@ -40,7 +41,9 @@ def _updater(monkeypatch, events: list[str], *, rank: int = 0, joins: bool = Tru
     updater = WeightUpdater.__new__(WeightUpdater)
     updater.args = Namespace(**{"pause_generation_mode": "retract", "fully_async": False, "colocate": False, **args})
     updater.protocol = SimpleNamespace(joins_engine_group=joins)
-    updater.conn_status = SimpleNamespace(mark_reconnected=lambda hashes: events.append("mark"))
+    updater.conn_status = SimpleNamespace(
+        mark_reconnected=lambda hashes: events.append("mark"), mark_trainer_stale=lambda: events.append("stale")
+    )
 
     def connect(rollout_engines, **kwargs) -> None:
         events.append("join")
@@ -56,7 +59,8 @@ def _updater(monkeypatch, events: list[str], *, rank: int = 0, joins: bool = Tru
 
     updater.connect_rollout_engines = connect
     monkeypatch.setattr(updater_module.dist, "get_rank", lambda *args, **kwargs: rank)
-    monkeypatch.setattr(updater_module.dist, "barrier", lambda group=None: events.append("barrier"))
+    monkeypatch.setattr(updater_module.dist, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(updater_module.dist, "all_gather_object", lambda out, obj, group: events.append("barrier"))
     monkeypatch.setattr(updater_module.dist, "broadcast_object_list", broadcast_object_list)
     monkeypatch.setattr(updater_module, "get_gloo_group", lambda: None)
     return updater, broadcasts
@@ -95,11 +99,12 @@ class TestRankZeroPausesOnceAroundEverySendersJoin:
         """A faster sender cannot unpause the engines under a slower one: only rank 0 resumes, after all joins."""
         events: list[str] = []
         updater, broadcasts = _updater(monkeypatch, events, rank=1)
+        broadcasts.append([True, True])
         broadcasts.append([True])
 
         updater.reconnect(_info([_Engine("pp2", 2, events)]))
 
-        assert events == ["broadcast:True", "join", "mark", "barrier"]
+        assert events == ["broadcast:True", "join", "barrier", "broadcast:True", "mark"]
 
     @pytest.mark.parametrize(
         "joins,args",
@@ -123,7 +128,7 @@ class TestRankZeroPausesOnceAroundEverySendersJoin:
 
         updater.reconnect(_info([_Engine("a", 1, events), _Engine("b", 1, events)]))
 
-        assert events == ["broadcast:True", "join", "mark", "barrier"]
+        assert events == ["broadcast:True", "join", "barrier", "mark"]
 
 
 class TestFailures:
@@ -132,7 +137,7 @@ class TestFailures:
         engines = [_Engine("ok", 2, events), _Engine("bad", 2, events, fail={"pause"})]
         updater, _ = _updater(monkeypatch, events)
 
-        with pytest.raises(RuntimeError, match="bad failed to pause"):
+        with pytest.raises(ExternalFailureError, match="bad failed to pause"):
             updater.reconnect(_info(engines))
 
         assert "continue:ok" in events and "continue:bad" not in events
@@ -141,9 +146,9 @@ class TestFailures:
     def test_another_rank_stops_when_rank_zero_could_not_pause(self, monkeypatch) -> None:
         events: list[str] = []
         updater, broadcasts = _updater(monkeypatch, events, rank=1)
-        broadcasts.append([False])
+        broadcasts.append([False, False])
 
-        with pytest.raises(RuntimeError, match="rank 0 failed to pause"):
+        with pytest.raises(ExternalFailureError, match="rank 0 failed to pause"):
             updater.reconnect(_info([_Engine("pp2", 2, events)]))
 
         assert "join" not in events
@@ -163,8 +168,19 @@ class TestFailures:
         events: list[str] = []
         updater, _ = _updater(monkeypatch, events)
 
-        with pytest.raises(RuntimeError, match="failed to continue"):
+        with pytest.raises(ExternalFailureError, match="failed to continue"):
             updater.reconnect(_info([_Engine("pp2", 2, events, fail={"continue"})]))
+
+
+    def test_a_peer_does_not_send_when_rank_zero_cannot_resume(self, monkeypatch) -> None:
+        events = []
+        updater, broadcasts = _updater(monkeypatch, events, rank=1)
+        broadcasts.extend([[True, True], [False]])
+
+        with pytest.raises(ExternalFailureError, match="failed to resume"):
+            updater.reconnect(_info([_Engine("pp2", 2, events)]))
+
+        assert events[-1] == "stale" and "mark" not in events
 
 
 @pytest.mark.parametrize("protocol", [UpdateWeightFromDistributed, UpdateWeightFromTensor])
@@ -209,7 +225,7 @@ def _record_group_calls(monkeypatch, module: str, engines, calls: list[tuple[str
     def disconnect(group_name, groups, rollout_engines) -> None:
         calls.append(("destroy", [engine.paused for engine in engines]))
 
-    def connect(group_name, rollout_engines, engine_gpu_counts) -> object:
+    def connect(group_name, rollout_engines, engine_gpu_counts, *, request_timeout=None) -> object:
         calls.append(("join", [engine.paused for engine in engines]))
         return object()
 
@@ -226,7 +242,7 @@ class TestThroughTheProtocolConnect:
         events: list[str] = []
         engines = [_PausableEngine("pp2", 2, events), _PausableEngine("pp1", 1, events)]
         protocol = UpdateWeightFromDistributed.__new__(UpdateWeightFromDistributed)
-        protocol.args, protocol._model_update_groups = Namespace(), object()
+        protocol.args, protocol._model_update_groups = Namespace(update_weight_engine_request_timeout=300.0), object()
         calls: list[tuple[str, list[bool]]] = []
         _record_group_calls(monkeypatch, _BROADCAST_MODULE, engines, calls)
 
@@ -243,7 +259,7 @@ class TestThroughTheProtocolConnect:
         protocol.args = Namespace(
             colocate=True, train_backend="megatron", rollout_num_gpus_per_engine=2, actor_num_nodes=1,
             actor_num_gpus_per_node=2, check_weight_update_equal=False, offload_rollout=True,
-            lora_sync_sends_base=True,
+            lora_sync_sends_base=True, update_weight_engine_request_timeout=300.0,
         )  # fmt: skip
         protocol._model_update_groups, protocol.rollout_engines = object(), None
         protocol._ipc_gather_group, protocol._ipc_gather_src = object(), 0

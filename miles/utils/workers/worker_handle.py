@@ -19,6 +19,13 @@ class WorkerStillBusyError(Exception):
     pass
 
 
+class ExternalFailureError(RuntimeError):
+    """A healthy worker failed to reach an external service, so the cell can keep its ranks.
+
+    Raise on every rank together to avoid leaving a peer blocked in a collective.
+    """
+
+
 class BaseWorkerHandle(abc.ABC):
     @abc.abstractmethod
     async def wait_ready(self, *, timeout: float, allow_server_uuid_change: bool = False) -> None: ...

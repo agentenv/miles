@@ -48,6 +48,7 @@ from miles.utils.test_utils.fault_injector.models import FaultHookName, FaultHoo
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.workers.cell_operations.base import BaseCellOperations
 from miles.utils.workers.types import DeploymentIdentity
+from miles.utils.workers.worker_handle import ExternalFailureError
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInfo, StopWatchFn
 from miles.utils.workers.worker_provider.utils import apply_cell_observation
 
@@ -554,18 +555,22 @@ class TrainerController:
         if export_dir is not None:
             self._weights_export = (exporting_cell, export_dir)
 
-        def update_on_first_alive(_attempt: int):
+        async def update_on_first_alive(_attempt: int):
             cell = self._first_alive_cell()
-            return self._execute_on(
-                cell,
-                "update_weights",
-                timeout=self.args.update_weights_timeout,
-                info=info,
-                debug_weight_update_id=debug_weight_update_id,
-                rollout_id=rollout_id,
-                # a retry runs on another cell; the failed one may still be writing into export_dir
-                export_dir=export_dir if cell is exporting_cell else None,
-            )
+            try:
+                return await self._execute_on(
+                    cell,
+                    "update_weights",
+                    timeout=self.args.update_weights_timeout,
+                    info=info,
+                    debug_weight_update_id=debug_weight_update_id,
+                    rollout_id=rollout_id,
+                    # a retry runs on another cell; the failed one may still be writing into export_dir
+                    export_dir=export_dir if cell is exporting_cell else None,
+                )
+            except ExternalFailureError as e:
+                # Changing senders would retry the same failed engines.
+                raise NonRetryableError(f"update_weights failed on the rollout engine side: {e}") from e
 
         # Catch with vanilla retry: cells w/ exceptions are auto marked errored, thus retry will find the next one.
         # A protocol that cannot change senders gets one attempt, so its failure surfaces as it is.
