@@ -87,7 +87,7 @@ async def call_agent_preflight_hook(args) -> None:
 
 
 def _agent_function_hooks(
-    args, hook_name: str
+    args, hook_name: str, *, required: bool = False
 ) -> Iterator[tuple[str, Callable[..., Awaitable[None]], CustomFunctionConfig]]:
     """The ``hook_name`` callable next to each agent function the run can call, once per distinct (module, config)."""
     agent_functions = [args.custom_agent_function_path] if args.custom_agent_function_path else []
@@ -104,8 +104,21 @@ def _agent_function_hooks(
         try:
             hook = load_function(hook_path)
         except (AttributeError, ModuleNotFoundError):
+            if required:
+                raise
             continue  # plugin doesn't expose this hook
         yield hook_path, hook, agent_function
+
+
+async def call_agent_hook(args, name: str) -> None:
+    """Invoke the required sibling ``name`` hook of every agent function the run can call.
+
+    The ``suspend`` / ``resume`` hooks of --agentic-suspend-between-turns are not optional like
+    ``abort``: a module that lacks one, or a hook that fails, fails the rollout (fail closed),
+    since a trajectory the agent did not pause would keep generating while the engines train.
+    """
+    for _, hook, agent_function in _agent_function_hooks(args, name, required=True):
+        await hook(compute_custom_function_config(args, agent_function))
 
 
 class SingletonMeta(type):
