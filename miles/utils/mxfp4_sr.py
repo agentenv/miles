@@ -223,6 +223,16 @@ def _full_fp32_master_2d(
     return buf.reshape(param.shape)
 
 
+def _resolve_base_seed(args: Any) -> int:
+    backend = getattr(args, "backend", None)  # config-access-exempt: TrainerConfig nests seed under args.backend
+    if backend is not None:
+        seed = getattr(backend, "seed", None)  # config-access-exempt: backend slice may be mocked in unit tests
+        if seed is not None:
+            return int(seed)
+    seed = getattr(args, "seed", None)  # config-access-exempt: standalone Namespace callers in unit tests
+    return int(seed) if seed is not None else 42
+
+
 @torch.no_grad()
 def apply_mxfp4_sr_after_step(
     args: Any,
@@ -243,7 +253,7 @@ def apply_mxfp4_sr_after_step(
     if scope not in MXFP4_SR_SCOPES:
         raise ValueError(f"--mxfp4-sr-scope must be one of {MXFP4_SR_SCOPES}, got {scope!r}")
 
-    base_seed = int(args.seed or 42)
+    base_seed = _resolve_base_seed(args)
     step = _resolve_step(model, rollout_id, step_id)
     ep_r = _ep_rank()
     edp_group, edp_size = _edp_group_and_size()

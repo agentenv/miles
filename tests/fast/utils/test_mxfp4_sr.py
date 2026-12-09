@@ -173,7 +173,11 @@ def test_apply_mxfp4_sr_after_step_unfreezes_low_lr_qat_and_export():
         model_float16_groups=[params],
         shard_fp32_from_float16_groups=[fp32_masters],
     )
-    args = SimpleNamespace(mxfp4_rounding="sr", mxfp4_sr_scope="qat_and_export", seed=42)
+    args = SimpleNamespace(
+        mxfp4_rounding="sr",
+        mxfp4_sr_scope="qat_and_export",
+        backend=SimpleNamespace(seed=42),
+    )
     processed = apply_mxfp4_sr_after_step(args, [model], opt, rollout_id=0, step_id=0)
     assert processed == 2
     assert get_mxfp4_sr_export_cache() == {}
@@ -198,7 +202,11 @@ def test_apply_mxfp4_sr_after_step_export_only_uses_cache():
         model_float16_groups=[params],
         shard_fp32_from_float16_groups=[fp32_masters],
     )
-    args = SimpleNamespace(mxfp4_rounding="sr", mxfp4_sr_scope="export_only", seed=42)
+    args = SimpleNamespace(
+        mxfp4_rounding="sr",
+        mxfp4_sr_scope="export_only",
+        backend=SimpleNamespace(seed=42),
+    )
     processed = apply_mxfp4_sr_after_step(args, [model], opt, rollout_id=0, step_id=1)
     assert processed == 2
     # Model BF16 params remain untouched in export_only mode.
@@ -242,6 +250,7 @@ def test_validate_mxfp4_rounding_args():
         main_params_dtype="fp32",
         fp8_param_gather=False,
         lora_rank=0,
+        lora_adapter_path=None,
         routed_expert_qat="mxfp4",
     )
     validate_mxfp4_rounding_args(SimpleNamespace(**base))
