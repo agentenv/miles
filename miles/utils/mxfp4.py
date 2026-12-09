@@ -3,6 +3,8 @@
 Torch-only, so checkpoint tooling can use it without importing Megatron.
 """
 
+import hashlib
+
 import torch
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -11,6 +13,14 @@ E2M1_MAX = 6.0
 MXFP4_GROUP_SIZE = 32  # OCP MXFP4: one E8M0 scale per 32 elements
 # Block amaxes below this floor share the smallest normal power-of-two scale, 2**-126.
 MXFP4_AMAX_FLOOR = E2M1_MAX * 2.0**-126
+MXFP4_ROUNDING_MODES = ("rtn", "sr")
+
+
+def mxfp4_step_seed(*, base_seed: int, step: int, tensor_name: str, rank: int) -> int:
+    """Derive a deterministic 63-bit RNG seed bound to (base_seed, step, tensor_name, rank)."""
+    payload = f"{int(base_seed)}:{int(step)}:{tensor_name}:{int(rank)}".encode("utf-8")
+    digest = hashlib.blake2b(payload, digest_size=8).digest()
+    return int.from_bytes(digest, byteorder="little", signed=False) & ((1 << 63) - 1)
 
 
 def _biased_exponent_of_ceil_pow2(value: torch.Tensor) -> torch.Tensor:
@@ -19,36 +29,99 @@ def _biased_exponent_of_ceil_pow2(value: torch.Tensor) -> torch.Tensor:
     return ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(torch.int32)
 
 
-def quantize_mxfp4(weight, group_size):
-    """Quantize to MXFP4: E2M1 elements rounded to nearest with ties to even, and E8M0 block scales.
+def _e2m1_table(device: torch.device) -> torch.Tensor:
+    return torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=device)
+
+
+def quantize_mxfp4(
+    weight,
+    group_size,
+    *,
+    rounding: str = "rtn",
+    generator: torch.Generator | None = None,
+    bf16_amax_hysteresis: bool = False,
+    canonicalize_neg_zero: bool = False,
+):
+    """Quantize to MXFP4: E2M1 elements (RTN or unbiased SR) and E8M0 block scales.
 
     Each block's scale is the smallest power of two that keeps its amax within E2M1_MAX, computed as
     ``2 ** ceil(log2(amax * (1 / 6)))`` in fp32 with the amax floored at ``MXFP4_AMAX_FLOOR``, so no
-    element saturates. Every step is exact fp32 arithmetic, so the result does not depend on the device.
-    The rules are those of ``miles.kernels.quant.fake_quant.fake_quant_fp4_forward`` (amax floor,
+    element saturates. Every step is exact fp32 arithmetic, so RTN does not depend on the device.
+    The RTN rules are those of ``miles.kernels.quant.fake_quant.fake_quant_fp4_forward`` (amax floor,
     ``_ceil_pow2`` scale, ``rint`` on the 0.5/1/2 steps), so routed-expert QAT
     (``miles.utils.mxfp4_fake_qat``) rounds the trained weights onto exactly the values a rollout
     decodes from this encoding.
+
+    When ``rounding == "sr"``, magnitudes between adjacent E2M1 grid levels ``[g_lo, g_hi]`` are
+    stochastically rounded with unbiased probability ``(mag - g_lo) / (g_hi - g_lo)``, and ``-0.0``
+    is always canonicalized to ``+0.0`` (code ``0x0``).
     """
+    if rounding not in MXFP4_ROUNDING_MODES:
+        raise ValueError(f"MXFP4 rounding must be one of {MXFP4_ROUNDING_MODES}, got {rounding!r}")
     assert weight.shape[-1] % group_size == 0
     assert weight.shape[-1] % 2 == 0
 
     blocks = weight.reshape(-1, group_size).float()
-    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(MXFP4_AMAX_FLOOR)
+    if bf16_amax_hysteresis:
+        amax = blocks.to(torch.bfloat16).abs().amax(dim=-1, keepdim=True).float().clamp_min(MXFP4_AMAX_FLOOR)
+    else:
+        amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(MXFP4_AMAX_FLOOR)
     biased_exponent = _biased_exponent_of_ceil_pow2(amax * (1.0 / E2M1_MAX))
-    normalized = blocks / (biased_exponent << 23).view(torch.float32)
+    scale_fp32 = (biased_exponent << 23).view(torch.float32)
+    normalized = blocks / scale_fp32
 
     magnitude = normalized.abs().clamp_max(E2M1_MAX)
-    step = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
-    rounded = torch.round(magnitude / step) * step  # torch.round: half to even, like libdevice.rint
-    code = torch.where(rounded < 2.0, rounded * 2.0, torch.where(rounded < 4.0, rounded + 2.0, rounded * 0.5 + 4.0))
-    encoded = code.to(torch.uint8) | ((normalized < 0).to(torch.uint8) << 3)
+    if rounding == "rtn":
+        step = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
+        rounded = torch.round(magnitude / step) * step  # torch.round: half to even, like libdevice.rint
+        code = torch.where(rounded < 2.0, rounded * 2.0, torch.where(rounded < 4.0, rounded + 2.0, rounded * 0.5 + 4.0))
+        code_u8 = code.to(torch.uint8)
+        neg_mask = (normalized < 0) & (code_u8 > 0) if canonicalize_neg_zero else (normalized < 0)
+    else:
+        table = _e2m1_table(blocks.device)
+        lo_idx = (torch.bucketize(magnitude, table, right=True) - 1).clamp(0, len(_E2M1_VALUES) - 2)
+        hi_idx = lo_idx + 1
+        g_lo = table[lo_idx]
+        g_hi = table[hi_idx]
+        prob = (magnitude - g_lo) / (g_hi - g_lo)
+        u = torch.rand(magnitude.shape, dtype=torch.float32, device=blocks.device, generator=generator)
+        code_u8 = torch.where(u < prob, hi_idx, lo_idx).to(torch.uint8)
+        neg_mask = (normalized < 0) & (code_u8 > 0)
 
+    encoded = code_u8 | (neg_mask.to(torch.uint8) << 3)
     packed = encoded[:, 0::2] | (encoded[:, 1::2] << 4)
     packed = packed.reshape(*weight.shape[:-1], weight.shape[-1] // 2).contiguous()
     scale = biased_exponent.to(torch.uint8)
     scale = scale.reshape(*weight.shape[:-1], weight.shape[-1] // group_size).contiguous()
     return packed, scale
+
+
+def quantize_mxfp4_sr_with_dequant(
+    fp32_weight: torch.Tensor,
+    group_size: int = MXFP4_GROUP_SIZE,
+    *,
+    base_seed: int,
+    step: int,
+    tensor_name: str,
+    rank: int,
+    device: torch.device | None = None,
+    bf16_amax_hysteresis: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Unbiased MXFP4 SR from FP32 weights, returning ``(packed_u8, scale_u8, dequant_bf16)``."""
+    target_device = fp32_weight.device if device is None else device
+    w = fp32_weight.to(device=target_device, dtype=torch.float32, non_blocking=False)
+    gen = torch.Generator(device=target_device)
+    gen.manual_seed(mxfp4_step_seed(base_seed=base_seed, step=step, tensor_name=tensor_name, rank=rank))
+    packed, scale = quantize_mxfp4(
+        w,
+        group_size,
+        rounding="sr",
+        generator=gen,
+        bf16_amax_hysteresis=bf16_amax_hysteresis,
+        canonicalize_neg_zero=True,
+    )
+    dequant_bf16 = dequantize_mxfp4_lut(packed, scale, group_size).reshape(fp32_weight.shape).contiguous()
+    return packed, scale, dequant_bf16
 
 
 def dequantize_mxfp4(

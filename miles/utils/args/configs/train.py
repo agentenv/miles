@@ -106,6 +106,29 @@ class TrainConfig(BaseConfig):
             ),
         ),
     ] = None
+    mxfp4_rounding: A[
+        str,
+        Arg(
+            choices=["rtn", "sr"],
+            help=(
+                "Rounding mode for MXFP4 routed-expert weights: 'rtn' (default, round-to-nearest ties-to-even) "
+                "or 'sr' (unbiased stochastic rounding from FP32 master weights with BF16-amax E8M0 hysteresis, "
+                "deterministic per-step seeds, and -0.0 -> +0.0 canonicalization)."
+            ),
+        ),
+    ] = "rtn"
+    mxfp4_sr_scope: A[
+        str,
+        Arg(
+            choices=["qat_and_export", "export_only"],
+            help=(
+                "Scope of MXFP4 stochastic rounding when --mxfp4-rounding sr is enabled: "
+                "'qat_and_export' (default, updates trainable expert weights on-grid after each optimizer step "
+                "so QAT forward and raw HF export share exact bits) or 'export_only' (keeps RTN QAT forward and "
+                "applies SR only to exported MXFP4 weights)."
+            ),
+        ),
+    ] = "qat_and_export"
     dsa_attention_backend: A[
         str,
         Arg(

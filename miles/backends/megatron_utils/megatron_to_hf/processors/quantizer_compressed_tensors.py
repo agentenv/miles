@@ -265,7 +265,14 @@ def pack_layer(weight, group_size, sym=True):
     return packed_weight, scale, packed_zp
 
 
-def quantize_params_compressed_tensors(converted_named_params, quantization_config, packed_weight_basenames):
+def quantize_params_compressed_tensors(
+    converted_named_params,
+    quantization_config,
+    packed_weight_basenames,
+    *,
+    mxfp4_rounding: str = "rtn",
+    mxfp4_sr_scope: str = "qat_and_export",
+):
     quant_format = quantization_config["format"]
     w_cfg = quantization_config["config_groups"]["group_0"]["weights"]
     group_size = w_cfg["group_size"]
@@ -276,6 +283,11 @@ def quantize_params_compressed_tensors(converted_named_params, quantization_conf
         assert w_cfg["num_bits"] == 4
         assert w_cfg["scale_dtype"] == "torch.uint8"
         assert is_symmetric
+    sr_export_cache = None
+    if is_mxfp4 and mxfp4_rounding == "sr" and mxfp4_sr_scope == "export_only":
+        from miles.utils.mxfp4_sr import get_mxfp4_sr_export_cache
+
+        sr_export_cache = get_mxfp4_sr_export_cache()
     results = []
 
     for name, param in converted_named_params:
@@ -289,6 +301,13 @@ def quantize_params_compressed_tensors(converted_named_params, quantization_conf
             if param.dtype == torch.uint8:
                 # the trainer keeps this weight as the checkpoint's packed codes and scales: hand them on as they are
                 qw, s = split_mxfp4_rows(param, group_size)
+            elif sr_export_cache is not None and name in sr_export_cache:
+                qw_cpu, s_cpu = sr_export_cache[name]
+                qw = qw_cpu.to(device=param.device)
+                s = s_cpu.to(device=param.device)
+            elif mxfp4_rounding == "sr":
+                # In qat_and_export mode param is already on the SR grid; canonicalize -0.0 -> +0.0 on export.
+                qw, s = quantize_mxfp4(param, group_size, canonicalize_neg_zero=True)
             else:
                 qw, s = quantize_mxfp4(param, group_size)
             results.append((qweight_name, qw))

@@ -27,4 +27,10 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
         assert (
             packed_weight_basenames is not None
         ), "compressed-tensors quantization needs the checkpoint's packed weight names"
-        return quantize_params_compressed_tensors(converted_named_params, quantization_config, packed_weight_basenames)
+        return quantize_params_compressed_tensors(
+            converted_named_params,
+            quantization_config,
+            packed_weight_basenames,
+            mxfp4_rounding=getattr(args, "mxfp4_rounding", "rtn"),  # config-access-exempt: offline converter callers may pass minimal Namespace
+            mxfp4_sr_scope=getattr(args, "mxfp4_sr_scope", "qat_and_export"),  # config-access-exempt: offline converter callers may pass minimal Namespace
+        )

@@ -694,6 +694,10 @@ def train_one_step(
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
         assert update_successful
         ModelCompanionWeightVersionUtils.bump_weight_version(model)
+        if args.mxfp4_rounding == "sr":
+            from miles.utils.mxfp4_sr import apply_mxfp4_sr_after_step
+
+            apply_mxfp4_sr_after_step(args, model, optimizer, rollout_id=rollout_id, step_id=step_id)
         opt_param_scheduler.step(increment=num_rollouts)
 
     if args.enable_sample_ownership_checker:
