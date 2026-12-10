@@ -321,6 +321,19 @@ class LinearAttention(MegatronModule, ABC):
             config.output_layer_init_method(self.out_proj.weight)
         self._mark_sharded("out_proj.weight", self.out_proj.weight, dim=1)
 
+        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(config, "enable_block_fp8", False):
+            self.convert_frozen_projections_to_block_fp8()
+
+    def convert_frozen_projections_to_block_fp8(self, block_size: int = 128) -> None:
+        """Convert frozen linear projections to FrozenBlockFP8Linear while protecting conv and recurrence."""
+        from miles_plugins.kernels.frozen_block_fp8 import FrozenBlockFP8Linear
+
+        for attr in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "f_a_proj", "f_b_proj", "out_proj"):
+            if hasattr(self, attr):
+                proj = getattr(self, attr)
+                if isinstance(proj, nn.Linear) and not isinstance(proj, FrozenBlockFP8Linear):
+                    setattr(self, attr, FrozenBlockFP8Linear.from_linear(proj, block_size=block_size))
+
     def sharded_conv(self, channels: int) -> ShardedShortConv:
         return ShardedShortConv(
             channels, self.conv_kernel_size, self.tp_group, torch.cuda.current_device(), self.config.params_dtype
@@ -461,6 +474,8 @@ class KimiDeltaAttention(LinearAttention):
     def __init__(self, config, heads, conv_kernel_size, norm_eps, tp_group, gate_lower_bound: float):
         super().__init__(config, heads, conv_kernel_size, norm_eps, tp_group, norm_activation="sigmoid")
         self.gate_lower_bound = gate_lower_bound
+        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(config, "enable_block_fp8", False):
+            self.convert_frozen_projections_to_block_fp8()
 
     def _build_projections(self):
         hidden, local = self.config.hidden_size, self.local
