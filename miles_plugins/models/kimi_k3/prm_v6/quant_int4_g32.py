@@ -133,7 +133,8 @@ def export_prm_manifest_and_archive(
     """Export wave archive and write prm_manifest.json with SHA-256 for all shards."""
     os.makedirs(output_dir, exist_ok=True)
 
-    num_slots_per_bank = pkm_grid_size * pkm_heads
+    inferred_slots = next(iter(bank_weights.values())).size(0) if bank_weights else (pkm_grid_size * pkm_grid_size)
+    num_slots_per_bank = inferred_slots
     shards_meta = []
 
     # Format slot bytes

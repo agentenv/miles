@@ -223,6 +223,54 @@ def test_chunked_vocab_parallel_kl_large_vocab_163840():
     assert "bank_metrics" in metrics
 
 
+def test_chunked_vocab_parallel_kl_across_tp8_shards():
+    """Verify 8-way TP vocab-sharded ChunkedVocabParallelKL matches single-device FP32 reference."""
+    torch.manual_seed(909)
+    S, H, V, TP = 384, 32, 1024, 8
+    T = 0.75
+    full_head = nn.Linear(H, V, bias=False)
+    tp_heads = []
+    shard_v = V // TP
+    for r in range(TP):
+        sub = nn.Linear(H, shard_v, bias=False)
+        with torch.no_grad():
+            sub.weight.copy_(full_head.weight[r * shard_v : (r + 1) * shard_v])
+        tp_heads.append(sub)
+
+    token_banks = torch.zeros((S, 4), dtype=torch.long)
+    token_banks[: S // 2] = torch.tensor([1, 2, 3, 4])
+    token_banks[S // 2 :] = torch.tensor([5, 6, 7, 8])
+
+    for mode in ("reverse_kl", "forward_kl", "jsd"):
+        h_s_ref = torch.randn(S, H, requires_grad=True)
+        h_s_tp = h_s_ref.detach().clone().requires_grad_(True)
+        h_t = torch.randn(S, H)
+
+        scaled_s = full_head(h_s_ref).float() / T
+        scaled_t = full_head(h_t).float() / T
+        lq = torch.log_softmax(scaled_s, dim=-1)
+        lp = torch.log_softmax(scaled_t, dim=-1)
+        q, p = torch.exp(lq), torch.exp(lp)
+        if mode == "reverse_kl":
+            div = (q * (lq - lp)).sum(dim=-1)
+        elif mode == "forward_kl":
+            div = (p * (lp - lq)).sum(dim=-1)
+        else:
+            m = 0.5 * (p + q)
+            lm = torch.log(m)
+            div = 0.5 * (p * (lp - lm) + q * (lq - lm)).sum(dim=-1)
+        loss_ref = (T ** 2) * div.mean()
+        grad_ref = torch.autograd.grad(loss_ref, h_s_ref)[0]
+
+        kl_tp = ChunkedVocabParallelKL(tp_lm_heads=tp_heads, chunk_size=128, mode=mode, temperature=T)
+        loss_tp, metrics = kl_tp(student_hidden=h_s_tp, teacher_hidden=h_t, active_bank_ids=token_banks)
+
+        assert abs(loss_tp.item() - loss_ref.item()) <= 1e-5
+        assert (h_s_tp.grad - grad_ref).abs().max().item() <= 1e-5
+        assert "bank_1_reverse_kl_p95" in metrics["bank_metrics"]
+        assert "bank_5_reverse_kl_p95" in metrics["bank_metrics"]
+
+
 def test_validate_and_prepare_opd_replay():
     current_wave_banks = set(range(64))  # Trainable banks 0..63
 
