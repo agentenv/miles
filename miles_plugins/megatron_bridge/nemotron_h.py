@@ -266,7 +266,10 @@ def _accept_vl_architecture() -> None:
     from megatron.bridge.models.conversion import auto_bridge
 
     if not NEMOTRON_H_OMNI_ARCHITECTURE.endswith(auto_bridge.SUPPORTED_HF_ARCHITECTURES):
-        auto_bridge.SUPPORTED_HF_ARCHITECTURES = (*auto_bridge.SUPPORTED_HF_ARCHITECTURES, NEMOTRON_H_OMNI_ARCHITECTURE)
+        auto_bridge.SUPPORTED_HF_ARCHITECTURES = (
+            *auto_bridge.SUPPORTED_HF_ARCHITECTURES,
+            NEMOTRON_H_OMNI_ARCHITECTURE,
+        )
 
 
 def _install_nemotronh_hybrid_layer_shims() -> None:

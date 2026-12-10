@@ -389,7 +389,11 @@ def replica_holds(
     replicas hold that owner fragment with exactly ``expected``'s ``(numel,
     payload hash)``."""
 
-    live = {} if replica_plan is None else _live_resident(actor, replica_plan, full_parameter_rank_state(actor).replica_resident)
+    live = (
+        {}
+        if replica_plan is None
+        else _live_resident(actor, replica_plan, full_parameter_rank_state(actor).replica_resident)
+    )
     return lambda owner, fragment_id: (
         (owner, fragment_id) in expected and live.get((owner, fragment_id)) == expected[(owner, fragment_id)]
     )
@@ -427,7 +431,12 @@ def note_replica_export(
         raise RuntimeError("full-parameter replica export note has unexported local progress")
     ordered = match_replica_states(replica_plan, states, policy_version=installed, local_step_generation=generation)
     verified = 0
-    if replica_plan is not None and replica_masters is not None and not lazy and os.environ.get(VERIFY_REPLICAS_ENV, "0") == "1":
+    if (
+        replica_plan is not None
+        and replica_masters is not None
+        and not lazy
+        and os.environ.get(VERIFY_REPLICAS_ENV, "0") == "1"
+    ):
         verified = sum(
             _parallel_map(
                 lambda item: _verify_replica_fragment(

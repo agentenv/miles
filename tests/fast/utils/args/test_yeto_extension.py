@@ -59,7 +59,10 @@ class TestYetoExtensionTrait:
 
     def test_slicing_keeps_the_value_and_json_round_trip_restores_tuples(self) -> None:
         """A slice and its wire copy carry the same context."""
-        ext = {"schema": "yeto-ext-v1", "attrs": {"yeto_rl_learner_id": 3, "yeto_rl_unverified_mechanisms": ("a", "b")}}
+        ext = {
+            "schema": "yeto-ext-v1",
+            "attrs": {"yeto_rl_learner_id": 3, "yeto_rl_unverified_mechanisms": ("a", "b")},
+        }
         sliced = _RolloutLikeLeaf.slice_from(_source(ext))
         restored = _RolloutLikeLeaf.model_validate_json(sliced.model_dump_json())
         assert sliced.yeto_ext == ext
@@ -128,8 +131,6 @@ class TestHookScopedConfig:
         assert isinstance(hook, CustomFunctionConfig)
         assert dict(hook.config) == {"tis_mode": "clip", "tis_upper_bound": 3.0, "flagged": 1}
         assert not {"tis_mode", "tis_upper_bound", "flagged"} & vars(args).keys()
-        view = compute_custom_function_config(
-            _Hookless.model_validate({}), hook
-        )
+        view = compute_custom_function_config(_Hookless.model_validate({}), hook)
         assert mis_hook(view) == "clip"
         json.dumps(hook.model_dump(mode="json"))

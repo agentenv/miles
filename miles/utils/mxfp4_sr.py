@@ -25,11 +25,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
-from miles.utils.mxfp4 import (
-    MXFP4_GROUP_SIZE,
-    MXFP4_ROUNDING_MODES,
-    quantize_mxfp4_sr_with_dequant,
-)
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, MXFP4_ROUNDING_MODES, quantize_mxfp4_sr_with_dequant
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +35,7 @@ MXFP4_SR_SCOPE_QAT_AND_EXPORT = "qat_and_export"
 MXFP4_SR_SCOPE_EXPORT_ONLY = "export_only"
 MXFP4_SR_SCOPES = (MXFP4_SR_SCOPE_QAT_AND_EXPORT, MXFP4_SR_SCOPE_EXPORT_ONLY)
 
-_EXPERT_PARAM_RE = re.compile(
-    r"decoder\.layers\.(\d+)\.mlp\.experts\.(?:trainable\.)?(linear_fc[12])\.weight(\d+)$"
-)
+_EXPERT_PARAM_RE = re.compile(r"decoder\.layers\.(\d+)\.mlp\.experts\.(?:trainable\.)?(linear_fc[12])\.weight(\d+)$")
 _EXPORT_ONLY_CACHE: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
 _FALLBACK_STEP_COUNTER: int = 0
 
@@ -75,16 +69,16 @@ def _collect_fp32_masters(optimizer: Any) -> dict[int, tuple[torch.Tensor | None
         inner = getattr(getattr(wrapper, "optimizer", None), "param_to_inner_param", None)  # config-access-exempt: HDO
 
         if m_groups and s_fp32:
-            for g_idx, (mg, sg) in enumerate(zip(m_groups, s_fp32)):
+            for g_idx, (mg, sg) in enumerate(zip(m_groups, s_fp32, strict=False)):
                 vg = s_fp16[g_idx] if (s_fp16 and g_idx < len(s_fp16)) else None
-                for p_idx, (mp, sp) in enumerate(zip(mg, sg)):
+                for p_idx, (mp, sp) in enumerate(zip(mg, sg, strict=False)):
                     if sp is not None and sp.dtype == torch.float32:
                         view = vg[p_idx] if (vg is not None and p_idx < len(vg)) else None
                         masters[id(mp)] = (view, sp)
 
         if m_groups and s_fp16:
-            for mg, sg in zip(m_groups, s_fp16):
-                for mp, shard in zip(mg, sg):
+            for mg, sg in zip(m_groups, s_fp16, strict=False):
+                for mp, shard in zip(mg, sg, strict=False):
                     if id(mp) in masters:
                         continue
                     main_p = getattr(mp, "main_param", None)  # config-access-exempt: Megatron param metadata
@@ -99,8 +93,8 @@ def _collect_fp32_masters(optimizer: Any) -> dict[int, tuple[torch.Tensor | None
         f16_g = getattr(wrapper, "float16_groups", None)  # config-access-exempt: Megatron Float16Optimizer
         fp32_g = getattr(wrapper, "fp32_from_float16_groups", None)  # config-access-exempt: Megatron Float16Optimizer
         if f16_g and fp32_g:
-            for mg, sg in zip(f16_g, fp32_g):
-                for mp, sp in zip(mg, sg):
+            for mg, sg in zip(f16_g, fp32_g, strict=False):
+                for mp, sp in zip(mg, sg, strict=False):
                     if id(mp) not in masters and sp is not None and sp.dtype == torch.float32:
                         masters[id(mp)] = (None, sp)
 
@@ -109,21 +103,21 @@ def _collect_fp32_masters(optimizer: Any) -> dict[int, tuple[torch.Tensor | None
 
 def _ep_rank() -> int:
     try:
-        from megatron.core import mpu
+        from miles.backends.training_utils.parallel import get_parallel_state
 
-        return int(mpu.get_expert_model_parallel_rank())
+        return int(get_parallel_state().ep.rank)
     except Exception:
         return 0
 
 
 def _edp_group_and_size() -> tuple[Any, int]:
     try:
-        from megatron.core import mpu
+        from miles.backends.training_utils.parallel import get_parallel_state
 
         if dist.is_available() and dist.is_initialized():
-            size = int(mpu.get_expert_data_parallel_world_size())
-            if size > 1:
-                return mpu.get_expert_data_parallel_group(), size
+            edp = get_parallel_state().edp
+            if edp is not None and int(edp.size) > 1 and edp.group is not None:
+                return edp.group, int(edp.size)
     except Exception:
         pass
     return None, 1
@@ -179,7 +173,9 @@ def _iter_trainable_experts(model: Any) -> Iterator[tuple[int, str, int, torch.n
             yield layer_idx, projection, hf_eid, param
 
 
-def _hf_slices(layer_idx: int, projection: str, hf_eid: int, tensor_2d: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+def _hf_slices(
+    layer_idx: int, projection: str, hf_eid: int, tensor_2d: torch.Tensor
+) -> list[tuple[str, torch.Tensor]]:
     prefix = f"language_model.model.layers.{layer_idx}.block_sparse_moe.experts.{hf_eid}"
     if projection == "linear_fc1":
         gate, up = tensor_2d.chunk(2, dim=0)

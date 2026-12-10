@@ -35,7 +35,9 @@ def _layer_ids_from_routers(models) -> list[int] | None:
     layer_indices = []
     for model in models:
         for module in model.modules():
-            if getattr(module, "routing_replay", None) is None:  # config-access-exempt: only Megatron routers hook replay
+            if (
+                getattr(module, "routing_replay", None) is None
+            ):  # config-access-exempt: only Megatron routers hook replay
                 continue
             layer_number = getattr(module, "layer_number", None)  # config-access-exempt: Megatron router field
             if not isinstance(layer_number, int) or layer_number < 1:
@@ -58,9 +60,13 @@ def register_replay_list_moe(replay_list, replay_data, *, models, **_kwargs):
         if from_routers is not None and len(from_routers) == len(replay_list):
             layer_indices = from_routers
     if len(layer_indices) != len(replay_list):
-        raise RuntimeError(f"routing replay: {len(replay_list)} replay streams but {len(layer_indices)} local MoE layers ({layer_indices[:8]}...); the layer mapping does not fit this model")
+        raise RuntimeError(
+            f"routing replay: {len(replay_list)} replay streams but {len(layer_indices)} local MoE layers ({layer_indices[:8]}...); the layer mapping does not fit this model"
+        )
     if layer_indices and max(layer_indices) >= replay_data.shape[1]:
-        raise RuntimeError(f"routing replay: MoE layer {max(layer_indices)} is outside the rollout's {replay_data.shape[1]} recorded layers")
+        raise RuntimeError(
+            f"routing replay: MoE layer {max(layer_indices)} is outside the rollout's {replay_data.shape[1]} recorded layers"
+        )
 
     # inference engines report original expert ids; a partial-experts trainer routes in slot ids
     layout = get_active_slot_layout()

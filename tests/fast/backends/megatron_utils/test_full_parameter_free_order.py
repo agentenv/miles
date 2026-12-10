@@ -20,8 +20,10 @@ _HASH = "7" * 64
 
 def _manifest(shapes):
     specs = tuple(
-        sorted(FullParameterShardSpec("actor", _TOPOLOGY.shard_id, name, shape, "float32", shape[0] * shape[1])
-               for name, shape in shapes.items())
+        sorted(
+            FullParameterShardSpec("actor", _TOPOLOGY.shard_id, name, shape, "float32", shape[0] * shape[1])
+            for name, shape in shapes.items()
+        )
     )
     return fps.FullParameterShardManifest(
         topology=_TOPOLOGY, role="actor", layout_hash=fps._layout_hash(_TOPOLOGY, specs), specs=specs

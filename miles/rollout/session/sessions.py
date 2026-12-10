@@ -330,6 +330,7 @@ def setup_session_routes(app, backend, config: SessionServerConfig, *, use_addit
 
     return core
 
+
 async def _responses(core, request: Request, session_id: str) -> Response:
     """Responses request -> recorded chat completion -> Responses object or event stream."""
     try:
@@ -351,17 +352,21 @@ async def _responses(core, request: Request, session_id: str) -> Response:
         return JSONResponse(status_code=exc.status_code, content=responses_adapter.error_body(str(exc)))
     if core_response.status_code != 200:
         # e.g. 400 context too long, 503 aborted at a cut-off: same status, OpenAI error shape kept by the backend
-        return Response(content=core_response.body, status_code=core_response.status_code,
-                        media_type=JSON_MEDIA_TYPE)
+        return Response(content=core_response.body, status_code=core_response.status_code, media_type=JSON_MEDIA_TYPE)
     try:
         response = responses_adapter.to_response(json.loads(core_response.body), body)
     except Exception:
         # The record is committed; never send a partial stream.
         logger.exception("Responses conversion failed for session %s", session_id)
         note_session_failure(request, "response_conversion_failed", tokens_recorded=True)
-        return JSONResponse(status_code=500, content=responses_adapter.error_body("response conversion failed",
-                                                                                  kind="server_error"))
+        return JSONResponse(
+            status_code=500, content=responses_adapter.error_body("response conversion failed", kind="server_error")
+        )
     if body.get("stream"):
-        return Response(content=responses_adapter.to_sse(response), status_code=200, media_type="text/event-stream",
-                        headers={"cache-control": "no-cache", "x-accel-buffering": "no"})
+        return Response(
+            content=responses_adapter.to_sse(response),
+            status_code=200,
+            media_type="text/event-stream",
+            headers={"cache-control": "no-cache", "x-accel-buffering": "no"},
+        )
     return JSONResponse(content=response)

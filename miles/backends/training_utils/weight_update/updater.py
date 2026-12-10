@@ -169,9 +169,7 @@ class WeightUpdater:
 
         # A LoRA hybrid also trains base parameters, so every publish carries base weights.
         sync_base = (
-            not self.is_lora
-            or protocol.needs_base_resync_for_lora
-            or full_parameter_lora_hybrid_enabled(self.args)
+            not self.is_lora or protocol.needs_base_resync_for_lora or full_parameter_lora_hybrid_enabled(self.args)
         )
         adapters = self._get_updated_adapters()
 

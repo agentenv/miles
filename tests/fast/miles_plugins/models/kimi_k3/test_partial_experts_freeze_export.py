@@ -106,9 +106,17 @@ def test_export_names_carry_original_expert_ids(layout):
         for j in range(K_LOCAL):
             global_slot = ep_rank * N_LOCAL + j  # what named_params_and_buffers makes of local index j
             param = torch.zeros(4, 2)
-            for hf_name, _ in convert(None, f"module.module.decoder.layers.{layer}.mlp.experts.trainable.linear_fc1.weight{global_slot}", param):
+            for hf_name, _ in convert(
+                None,
+                f"module.module.decoder.layers.{layer}.mlp.experts.trainable.linear_fc1.weight{global_slot}",
+                param,
+            ):
                 exported.setdefault(hf_name, []).append(global_slot)
-            (fc2_name, _), = convert(None, f"module.module.decoder.layers.{layer}.mlp.experts.trainable.linear_fc2.weight{global_slot}", param)
+            ((fc2_name, _),) = convert(
+                None,
+                f"module.module.decoder.layers.{layer}.mlp.experts.trainable.linear_fc2.weight{global_slot}",
+                param,
+            )
             exported.setdefault(fc2_name, []).append(global_slot)
     ids = {int(re.search(r"experts\.(\d+)\.", name).group(1)) for name in exported}
     assert ids == set(layout.perm[layer][[s for s in range(E) if layout.is_trainable_slot(s)]].tolist())
@@ -121,7 +129,7 @@ def test_export_names_carry_original_expert_ids(layout):
 
 def test_export_of_unsplit_names_is_unchanged_and_frozen_half_is_refused(layout):
     convert = _load_converter()
-    (name, _), = convert(None, "module.module.decoder.layers.1.mlp.experts.linear_fc2.weight7", torch.zeros(2, 2))
+    ((name, _),) = convert(None, "module.module.decoder.layers.1.mlp.experts.linear_fc2.weight7", torch.zeros(2, 2))
     assert name == "language_model.model.layers.1.block_sparse_moe.experts.7.w2.weight"
     with pytest.raises(ValueError):
         convert(None, "module.module.decoder.layers.1.mlp.experts.frozen.linear_fc2.weight0", torch.zeros(2, 2))
@@ -132,7 +140,9 @@ def test_export_of_unsplit_names_is_unchanged_and_frozen_half_is_refused(layout)
 def test_export_without_active_layout_fails_loudly():
     set_active_slot_layout(None)
     with pytest.raises(AssertionError, match="partial-experts-selection"):
-        _load_converter()(None, "module.module.decoder.layers.1.mlp.experts.trainable.linear_fc2.weight0", torch.zeros(2, 2))
+        _load_converter()(
+            None, "module.module.decoder.layers.1.mlp.experts.trainable.linear_fc2.weight0", torch.zeros(2, 2)
+        )
 
 
 def _load_partition_expert_infos():
@@ -156,12 +166,19 @@ def _direct_filter(names, *, partial):
 def test_direct_sends_only_the_trainable_half_and_partitions_present_slots_evenly():
     partition = _load_partition_expert_infos()
     ep_rank, edp = 2, 2
-    names = ["module.module.decoder.layers.1.mlp.router.weight", "module.module.decoder.layers.1.mlp.router.expert_bias"]
+    names = [
+        "module.module.decoder.layers.1.mlp.router.weight",
+        "module.module.decoder.layers.1.mlp.router.expert_bias",
+    ]
     for fc in (1, 2):
         for j in range(K_LOCAL):
-            names.append(f"module.module.decoder.layers.1.mlp.experts.trainable.linear_fc{fc}.weight{ep_rank * N_LOCAL + j}")
+            names.append(
+                f"module.module.decoder.layers.1.mlp.experts.trainable.linear_fc{fc}.weight{ep_rank * N_LOCAL + j}"
+            )
         for j in range(N_LOCAL - K_LOCAL):
-            names.append(f"module.module.decoder.layers.1.mlp.experts.frozen.linear_fc{fc}.weight{ep_rank * N_LOCAL + j}")
+            names.append(
+                f"module.module.decoder.layers.1.mlp.experts.frozen.linear_fc{fc}.weight{ep_rank * N_LOCAL + j}"
+            )
     kept = _direct_filter(names, partial=True)
     assert len(kept) == 2 * K_LOCAL and all(".experts.trainable." in n for n in kept)
     assert _direct_filter(names, partial=False) == names
@@ -171,7 +188,9 @@ def test_direct_sends_only_the_trainable_half_and_partitions_present_slots_evenl
     assert sum(sizes) == len(kept) and max(sizes) - min(sizes) <= 2  # fc1+fc2 of one slot stay together
     for part in partitions:
         slots = {int(re.search(r"weight(\d+)$", i.name).group(1)) for i in part}
-        assert all(i.name.replace("linear_fc1", "linear_fc2") in {x.name for x in part} for i in part if "fc1" in i.name)
+        assert all(
+            i.name.replace("linear_fc1", "linear_fc2") in {x.name for x in part} for i in part if "fc1" in i.name
+        )
         assert len(part) == 2 * len(slots)
 
 

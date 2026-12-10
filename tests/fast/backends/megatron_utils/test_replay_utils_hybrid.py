@@ -49,7 +49,9 @@ class _Router(torch.nn.Module):
 class _Model(torch.nn.Module):
     def __init__(self, pattern, *, moe_layer_freq=1):
         super().__init__()
-        self.layers = torch.nn.ModuleList([_Router(index + 1) if symbol == "E" else torch.nn.Identity() for index, symbol in enumerate(pattern)])
+        self.layers = torch.nn.ModuleList(
+            [_Router(index + 1) if symbol == "E" else torch.nn.Identity() for index, symbol in enumerate(pattern)]
+        )
         self.module = SimpleNamespace(config=SimpleNamespace(num_layers=len(pattern), moe_layer_freq=moe_layer_freq))
 
 

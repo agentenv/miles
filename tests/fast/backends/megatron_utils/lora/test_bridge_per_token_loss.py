@@ -40,7 +40,7 @@ def _megatron_scaled_grad(per_token_args: bool, config_per_token: bool, lengths,
     torch.manual_seed(0)
     theta = torch.randn(sum(lengths), dtype=torch.float64, requires_grad=True)
     logp = torch.nn.functional.logsigmoid(theta)
-    x = -torch.exp(logp - logp.detach()) * torch.cat([a.repeat(n) for a, n in zip(adv, lengths)])
+    x = -torch.exp(logp - logp.detach()) * torch.cat([a.repeat(n) for a, n in zip(adv, lengths, strict=True)])
     per_mb = len(lengths) // n_mb
     total, offset, total_tokens = 0, 0, sum(lengths)
     for mb in range(n_mb):

@@ -14,6 +14,16 @@ import asyncio
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_deferred_export import _PluginGroup
+from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
+    _apply,
+    _CountingRay,
+    _master_bits,
+    _model_bits,
+    _split_actor,
+    _target,
+)
+from tests.fast.backends.megatron_utils.test_full_parameter_state import _distopt_actor
 
 from miles.backends.megatron_utils import full_parameter_state as fps
 from miles.backends.megatron_utils.full_parameter_state import (
@@ -38,21 +48,18 @@ from miles.ray.full_parameter_transport import (
     store_full_parameter_fragment_payload,
 )
 from miles.utils.tensor_backper import TensorBackuper
-from tests.fast.backends.megatron_utils.test_full_parameter_deferred_export import _PluginGroup
-from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
-    _apply,
-    _CountingRay,
-    _master_bits,
-    _model_bits,
-    _split_actor,
-    _target,
-)
-from tests.fast.backends.megatron_utils.test_full_parameter_state import _distopt_actor
 
 
 def _export(actor, ray, *, lazy=False, defer=True):
-    return export_full_parameter_chunked_shard(actor, policy_version=0, local_step_generation=0,
-                                               max_chunk_bytes=8, ray_module=ray, defer_payload=defer, lazy=lazy)
+    return export_full_parameter_chunked_shard(
+        actor,
+        policy_version=0,
+        local_step_generation=0,
+        max_chunk_bytes=8,
+        ray_module=ray,
+        defer_payload=defer,
+        lazy=lazy,
+    )
 
 
 def _geometry(descriptor):
@@ -101,8 +108,9 @@ def test_materializing_a_labelled_fragment_gives_the_full_export_descriptor_and_
 
     with pytest.raises(RuntimeError, match="return_descriptors=True"):
         materialize_full_parameter_fragments(actor, state=lazy, fragment_ids=[1], ray_module=ray)
-    stored = materialize_full_parameter_fragments(actor, state=lazy, fragment_ids=[2, 1], ray_module=ray,
-                                                  return_descriptors=True)
+    stored = materialize_full_parameter_fragments(
+        actor, state=lazy, fragment_ids=[2, 1], ray_module=ray, return_descriptors=True
+    )
 
     assert [row[0] for row in stored] == [1, 2]
     for fragment_id, refs, descriptor in stored:
@@ -121,16 +129,18 @@ def test_materializing_a_labelled_fragment_checks_values_and_the_model(monkeypat
     lazy = _export(actor, ray, lazy=True)
     proj.main_param.view(-1)[4] = float("inf")  # fragment 2, after the export
     with pytest.raises(ValueError, match="NaN or Inf"):
-        materialize_full_parameter_fragments(actor, state=lazy, fragment_ids=[2], ray_module=ray,
-                                             return_descriptors=True)
+        materialize_full_parameter_fragments(
+            actor, state=lazy, fragment_ids=[2], ray_module=ray, return_descriptors=True
+        )
 
     actor, named = _split_actor(monkeypatch)
     norm = named[1][1]
     lazy = _export(actor, ray, lazy=True)
     norm.data[0] += 1.0  # the model of fragment 0 drifted from its master
     with pytest.raises(RuntimeError, match="differs from its optimizer master"):
-        materialize_full_parameter_fragments(actor, state=lazy, fragment_ids=[0], ray_module=ray,
-                                             return_descriptors=True)
+        materialize_full_parameter_fragments(
+            actor, state=lazy, fragment_ids=[0], ray_module=ray, return_descriptors=True
+        )
 
 
 def test_a_labelled_fragment_is_unusable_once_the_record_is_gone(monkeypatch):
@@ -139,8 +149,9 @@ def test_a_labelled_fragment_is_unusable_once_the_record_is_gone(monkeypatch):
     lazy = _export(actor, ray, lazy=True)
     fps.forget_full_parameter_resident_fragments(actor)  # a local step, restore or commit start
     with pytest.raises(RuntimeError, match="no longer held"):
-        materialize_full_parameter_fragments(actor, state=lazy, fragment_ids=[0], ray_module=ray,
-                                             return_descriptors=True)
+        materialize_full_parameter_fragments(
+            actor, state=lazy, fragment_ids=[0], ray_module=ray, return_descriptors=True
+        )
     target = _target(lazy, ray, 1, {0: [1.0, 2.0]})
     with pytest.raises(RuntimeError, match="lazy full-parameter fragments \\[1, 2\\] are not held"):
         prepare_full_parameter_chunked_shard(actor, target, commit_token="t", ray_module=ray, skip_resident=True)
@@ -150,8 +161,9 @@ def test_a_labelled_fragment_is_unusable_once_the_record_is_gone(monkeypatch):
 
 
 def _materialize_into(actor, state, ray, fragment_ids):
-    rows = materialize_full_parameter_fragments(actor, state=state, fragment_ids=fragment_ids, ray_module=ray,
-                                                return_descriptors=True)
+    rows = materialize_full_parameter_fragments(
+        actor, state=state, fragment_ids=fragment_ids, ray_module=ray, return_descriptors=True
+    )
     for fragment_id, refs, _descriptor in rows:
         state.chunk_refs[fragment_id][:] = refs
     return {fragment_id: descriptor for fragment_id, _refs, descriptor in rows}
@@ -191,19 +203,34 @@ def test_delta_reads_a_labelled_row_through_its_content_descriptor(monkeypatch):
     ray = _CountingRay()
     lazy = _export(actor, ray, lazy=True)
     content = _materialize_into(actor, lazy, ray, [0])[0]
-    local = FullParameterChunkedCut(policy_version=0, local_step_generation=1,
-                                    parameter_layout_hash=lazy.parameter_layout_hash,
-                                    shards=(fps.replace(lazy, local_step_generation=1),))
-    anchor_cut = FullParameterChunkedCut(policy_version=0, local_step_generation=0,
-                                         parameter_layout_hash=lazy.parameter_layout_hash, shards=(lazy,))
+    local = FullParameterChunkedCut(
+        policy_version=0,
+        local_step_generation=1,
+        parameter_layout_hash=lazy.parameter_layout_hash,
+        shards=(fps.replace(lazy, local_step_generation=1),),
+    )
+    anchor_cut = FullParameterChunkedCut(
+        policy_version=0, local_step_generation=0, parameter_layout_hash=lazy.parameter_layout_hash, shards=(lazy,)
+    )
     anchor, anchor_refs = store_full_parameter_fragment_payload(
-        anchor_cut, 0, torch.tensor([1.0, 2.0]).numpy().tobytes(), ray_module=ray)
+        anchor_cut, 0, torch.tensor([1.0, 2.0]).numpy().tobytes(), ray_module=ray
+    )
 
     def delta(**override):
-        return b"".join(bytes(part) for part in iter_full_parameter_authoritative_fragment_delta_parts(
-            local, 0, authoritative_parameter_layout_hash=lazy.parameter_layout_hash,
-            authoritative_topology=lazy.topology, authoritative_plan_hash=lazy.plan_hash,
-            authoritative_descriptor=anchor, authoritative_refs=anchor_refs, ray_module=ray, **override))
+        return b"".join(
+            bytes(part)
+            for part in iter_full_parameter_authoritative_fragment_delta_parts(
+                local,
+                0,
+                authoritative_parameter_layout_hash=lazy.parameter_layout_hash,
+                authoritative_topology=lazy.topology,
+                authoritative_plan_hash=lazy.plan_hash,
+                authoritative_descriptor=anchor,
+                authoritative_refs=anchor_refs,
+                ray_module=ray,
+                **override,
+            )
+        )
 
     got = torch.frombuffer(bytearray(delta(local_descriptor=content)), dtype=torch.float32)
     assert torch.equal(got, torch.tensor([7.0, 8.0]) - torch.tensor([1.0, 2.0]))
@@ -270,8 +297,10 @@ def _one_fragment_per_parameter(actor):
     plan = FullParameterOwnerFragmentPlan(
         topology=manifest.topology,
         parameter_layout_hash="9" * 64,
-        fragments=tuple(FullParameterFragmentPlan(index, (spec.wire_name,), spec.numel)
-                        for index, spec in enumerate(manifest.specs)),
+        fragments=tuple(
+            FullParameterFragmentPlan(index, (spec.wire_name,), spec.numel)
+            for index, spec in enumerate(manifest.specs)
+        ),
     )
     install_full_parameter_fragment_plan(actor, plan)
     return manifest

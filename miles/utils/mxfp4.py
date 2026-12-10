@@ -18,7 +18,7 @@ MXFP4_ROUNDING_MODES = ("rtn", "sr")
 
 def mxfp4_step_seed(*, base_seed: int, step: int, tensor_name: str, rank: int) -> int:
     """Derive a deterministic 63-bit RNG seed bound to (base_seed, step, tensor_name, rank)."""
-    payload = f"{int(base_seed)}:{int(step)}:{tensor_name}:{int(rank)}".encode("utf-8")
+    payload = f"{int(base_seed)}:{int(step)}:{tensor_name}:{int(rank)}".encode()
     digest = hashlib.blake2b(payload, digest_size=8).digest()
     return int.from_bytes(digest, byteorder="little", signed=False) & ((1 << 63) - 1)
 
@@ -74,7 +74,9 @@ def quantize_mxfp4(
     if rounding == "rtn":
         step = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
         rounded = torch.round(magnitude / step) * step  # torch.round: half to even, like libdevice.rint
-        code = torch.where(rounded < 2.0, rounded * 2.0, torch.where(rounded < 4.0, rounded + 2.0, rounded * 0.5 + 4.0))
+        code = torch.where(
+            rounded < 2.0, rounded * 2.0, torch.where(rounded < 4.0, rounded + 2.0, rounded * 0.5 + 4.0)
+        )
         code_u8 = code.to(torch.uint8)
         neg_mask = (normalized < 0) & (code_u8 > 0) if canonicalize_neg_zero else (normalized < 0)
     else:

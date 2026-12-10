@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_state import _chunked_actor, _copy_chunk_refs, _FakeRay
 
 from miles.backends.megatron_utils.full_parameter_state import (
     commit_prepared_full_parameter_shard,
@@ -24,11 +25,6 @@ from miles.backends.megatron_utils.full_parameter_state import (
     set_model_weight_version,
 )
 from miles.backends.training_utils.model_companion import ModelCompanion
-from tests.fast.backends.megatron_utils.test_full_parameter_state import (
-    _chunked_actor,
-    _copy_chunk_refs,
-    _FakeRay,
-)
 
 
 def _chunk(version: int) -> torch.nn.Module:

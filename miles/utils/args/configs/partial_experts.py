@@ -99,7 +99,10 @@ class ExpertSelection:
     def layers_sha256(self) -> str:
         """sha256 of the canonical JSON of ``layers``: the identity the release manifest carries."""
         return canonical_layers_sha256(
-            {str(k): {"trainable": list(v.trainable), "slot_order": list(v.slot_order)} for k, v in self.layers.items()}
+            {
+                str(k): {"trainable": list(v.trainable), "slot_order": list(v.slot_order)}
+                for k, v in self.layers.items()
+            }
         )
 
     def to_json(self) -> dict:
@@ -157,7 +160,10 @@ class ExpertSelection:
         for layer, sel in sorted(self.layers.items()):
             where = f"layer {layer}"
             _require(len(sel.trainable) == k, f"{where}: {len(sel.trainable)} trainable ids, expected {k}")
-            _require(list(sel.trainable) == sorted(set(sel.trainable)), f"{where}: trainable ids must be ascending and unique")
+            _require(
+                list(sel.trainable) == sorted(set(sel.trainable)),
+                f"{where}: trainable ids must be ascending and unique",
+            )
             _require(all(0 <= e < n for e in sel.trainable), f"{where}: trainable id out of range")
             _require(sorted(sel.slot_order) == full, f"{where}: slot_order is not a permutation of range({n})")
             trainable = set(sel.trainable)

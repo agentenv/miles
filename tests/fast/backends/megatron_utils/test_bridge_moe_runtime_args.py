@@ -174,7 +174,9 @@ def test_a_store_true_flag_turns_a_provider_setting_on(apply_bridge_runtime_conf
 def test_router_fusion_reaches_the_provider_without_routing_replay(apply_bridge_runtime_config: Callable) -> None:
     provider = _NemotronHProvider()
 
-    apply_bridge_runtime_config(provider, _megatron_args(moe_router_fusion=True, use_routing_replay=False, use_rollout_routing_replay=False))
+    apply_bridge_runtime_config(
+        provider, _megatron_args(moe_router_fusion=True, use_routing_replay=False, use_rollout_routing_replay=False)
+    )
 
     assert provider.moe_router_fusion is True
 
@@ -206,7 +208,9 @@ def test_a_set_flag_without_a_provider_field_raises(apply_bridge_runtime_config:
     [(True, True), (True, False), (False, True)],
     ids=["r3", "r2", "r3-before-validation"],
 )
-def test_router_fusion_with_routing_replay_is_rejected(apply_bridge_runtime_config: Callable, use_routing_replay: bool, use_rollout_routing_replay: bool) -> None:
+def test_router_fusion_with_routing_replay_is_rejected(
+    apply_bridge_runtime_config: Callable, use_routing_replay: bool, use_rollout_routing_replay: bool
+) -> None:
     """The fused top-k returns before the replay hook, so replay would be skipped without an error."""
     args = _megatron_args(
         moe_router_fusion=True,
@@ -286,7 +290,9 @@ def test_the_defaults_come_from_megatrons_parser() -> None:
     ("router_fusion", "routing_replay", "rejected"),
     [(True, True, True), (True, False, False), (False, True, False)],
 )
-def test_the_validation_check_rejects_only_fusion_with_replay(router_fusion: bool, routing_replay: bool, rejected: bool) -> None:
+def test_the_validation_check_rejects_only_fusion_with_replay(
+    router_fusion: bool, routing_replay: bool, rejected: bool
+) -> None:
     """miles_validate_args calls this before any worker starts; the bridge path calls it on the provider."""
     if rejected:
         with pytest.raises(ValueError, match="cannot be used with routing replay"):

@@ -21,22 +21,21 @@ from miles.backends.megatron_utils.full_parameter_state import (
     FullParameterPartitionReport,
     FullParameterShardManifest,
     FullParameterTopology,
+    _all_finite,
     _chunk_hash,
     _fragment_hasher,
     _resolve_ray_module,
+    _run_now,
+    _same_fragment_geometry,
+    _scan_pool,
     _tensor_bytes,
     _validate_commit_token,
-    _all_finite,
-    _run_now,
-    _scan_pool,
-    _same_fragment_geometry,
     _validate_cpu_chunk,
+    full_parameter_chunked_shard_identity,
     is_deferred_full_parameter_chunk,
     put_full_parameter_chunk,
-    full_parameter_chunked_shard_identity,
     validate_full_parameter_chunked_shard_state,
 )
-
 
 _CUT_CONTENT_IDENTITY_DOMAIN = b"miles-full-parameter-chunked-cut-content-v1\0"
 
@@ -130,7 +129,11 @@ def _validate_chunked_cut(
             state,
             require_refs=require_refs,
         )
-        if state.policy_version != cut.policy_version or state.local_step_generation != cut.local_step_generation or state.parameter_layout_hash != cut.parameter_layout_hash:
+        if (
+            state.policy_version != cut.policy_version
+            or state.local_step_generation != cut.local_step_generation
+            or state.parameter_layout_hash != cut.parameter_layout_hash
+        ):
             raise ValueError("full-parameter chunked cut mixes policy identities")
         fragment_ids.extend(fragment.fragment_id for fragment in state.fragments)
     if sorted(fragment_ids) != list(range(len(fragment_ids))):
@@ -208,7 +211,9 @@ def _fragment_row(
 
 def _require_stored(references: Sequence[object | None], fragment_id: int) -> None:
     if any(is_deferred_full_parameter_chunk(reference) for reference in references):
-        raise RuntimeError(f"full-parameter fragment {fragment_id} is deferred: materialize it before reading its bytes")
+        raise RuntimeError(
+            f"full-parameter fragment {fragment_id} is deferred: materialize it before reading its bytes"
+        )
 
 
 def iter_full_parameter_fragment_parts(
@@ -244,7 +249,12 @@ def iter_full_parameter_fragment_delta_parts(
 ):
     """Yield bounded canonical FP32 ``local - anchor`` byte parts."""
 
-    if anchor.parameter_layout_hash != local.parameter_layout_hash or anchor.policy_version != local.policy_version or anchor.local_step_generation != 0 or local.local_step_generation != 1:
+    if (
+        anchor.parameter_layout_hash != local.parameter_layout_hash
+        or anchor.policy_version != local.policy_version
+        or anchor.local_step_generation != 0
+        or local.local_step_generation != 1
+    ):
         raise ValueError("full-parameter delta cuts do not share one local base")
     anchor_shard, anchor_descriptor, anchor_refs = _fragment_row(
         anchor,
@@ -253,7 +263,13 @@ def iter_full_parameter_fragment_delta_parts(
     local_shard, local_descriptor, local_refs = _fragment_row(local, fragment_id)
     _require_stored(anchor_refs, fragment_id)
     _require_stored(local_refs, fragment_id)
-    if anchor_shard.topology != local_shard.topology or anchor_shard.plan_hash != local_shard.plan_hash or anchor_descriptor.fragment_id != local_descriptor.fragment_id or anchor_descriptor.numel != local_descriptor.numel or len(anchor_descriptor.chunks) != len(local_descriptor.chunks):
+    if (
+        anchor_shard.topology != local_shard.topology
+        or anchor_shard.plan_hash != local_shard.plan_hash
+        or anchor_descriptor.fragment_id != local_descriptor.fragment_id
+        or anchor_descriptor.numel != local_descriptor.numel
+        or len(anchor_descriptor.chunks) != len(local_descriptor.chunks)
+    ):
         raise ValueError("full-parameter delta fragment identity changed")
     ray_module = _resolve_ray_module(ray_module)
     for anchor_chunk, anchor_ref, local_chunk, local_ref in zip(
@@ -263,7 +279,11 @@ def iter_full_parameter_fragment_delta_parts(
         local_refs,
         strict=True,
     ):
-        if anchor_chunk.chunk_index != local_chunk.chunk_index or anchor_chunk.flat_offset != local_chunk.flat_offset or anchor_chunk.numel != local_chunk.numel:
+        if (
+            anchor_chunk.chunk_index != local_chunk.chunk_index
+            or anchor_chunk.flat_offset != local_chunk.flat_offset
+            or anchor_chunk.numel != local_chunk.numel
+        ):
             raise ValueError("full-parameter delta chunk identity changed")
         anchor_value = _validate_cpu_chunk(
             ray_module.get(anchor_ref),
@@ -313,7 +333,9 @@ def iter_full_parameter_authoritative_fragment_delta_parts(
     _require_stored(local_refs, fragment_id)
     if local_descriptor is None:
         local_descriptor = row_descriptor
-    elif not isinstance(local_descriptor, FullParameterFragmentDescriptor) or not _same_fragment_geometry(local_descriptor, row_descriptor):
+    elif not isinstance(local_descriptor, FullParameterFragmentDescriptor) or not _same_fragment_geometry(
+        local_descriptor, row_descriptor
+    ):
         raise ValueError("full-parameter local content descriptor does not match its row")
     if local_cut.local_step_generation < 1:
         raise ValueError("full-parameter local cut has no optimizer progress")
@@ -328,14 +350,20 @@ def iter_full_parameter_authoritative_fragment_delta_parts(
         FullParameterFragmentDescriptor,
     ):
         raise TypeError("full-parameter authoritative fragment is malformed")
-    if authoritative_descriptor.fragment_id != local_descriptor.fragment_id or authoritative_descriptor.numel != local_descriptor.numel or len(authoritative_descriptor.chunks) != len(local_descriptor.chunks):
+    if (
+        authoritative_descriptor.fragment_id != local_descriptor.fragment_id
+        or authoritative_descriptor.numel != local_descriptor.numel
+        or len(authoritative_descriptor.chunks) != len(local_descriptor.chunks)
+    ):
         raise ValueError("full-parameter authoritative fragment identity changed")
     if not isinstance(authoritative_refs, Sequence) or isinstance(
         authoritative_refs,
         (str, bytes, bytearray, memoryview),
     ):
         raise TypeError("full-parameter authoritative fragment refs are malformed")
-    if len(authoritative_refs) != len(authoritative_descriptor.chunks) or any(reference is None for reference in authoritative_refs):
+    if len(authoritative_refs) != len(authoritative_descriptor.chunks) or any(
+        reference is None for reference in authoritative_refs
+    ):
         raise ValueError("full-parameter authoritative fragment refs are incomplete")
 
     ray_module = _resolve_ray_module(ray_module)
@@ -356,7 +384,11 @@ def iter_full_parameter_authoritative_fragment_delta_parts(
         authoritative_refs,
         strict=True,
     ):
-        if local_chunk.chunk_index != authoritative_chunk.chunk_index or local_chunk.flat_offset != authoritative_chunk.flat_offset or local_chunk.numel != authoritative_chunk.numel:
+        if (
+            local_chunk.chunk_index != authoritative_chunk.chunk_index
+            or local_chunk.flat_offset != authoritative_chunk.flat_offset
+            or local_chunk.numel != authoritative_chunk.numel
+        ):
             raise ValueError("full-parameter authoritative chunk identity changed")
         # Shape checks first; then the two value checks (finite + chunk hash)
         # and the two fragment digests run concurrently with the subtraction
@@ -510,7 +542,11 @@ def promote_full_parameter_chunked_cut(
     """Promote immutable payload refs to a newer committed global version."""
 
     _validate_chunked_cut(cut)
-    if isinstance(target_policy_version, bool) or not isinstance(target_policy_version, int) or target_policy_version <= cut.policy_version:
+    if (
+        isinstance(target_policy_version, bool)
+        or not isinstance(target_policy_version, int)
+        or target_policy_version <= cut.policy_version
+    ):
         raise ValueError("promoted full-parameter cut must advance policy version")
     shards = tuple(
         replace(
@@ -547,11 +583,18 @@ def assemble_full_parameter_chunked_target(
     """
 
     _validate_chunked_cut(reference_cut)
-    if isinstance(target_policy_version, bool) or not isinstance(target_policy_version, int) or target_policy_version <= reference_cut.policy_version:
+    if (
+        isinstance(target_policy_version, bool)
+        or not isinstance(target_policy_version, int)
+        or target_policy_version <= reference_cut.policy_version
+    ):
         raise ValueError("assembled full-parameter cut must advance policy version")
     if not isinstance(authoritative_fragments, Mapping):
         raise TypeError("authoritative full-parameter fragments must be a mapping")
-    if any(isinstance(fragment_id, bool) or not isinstance(fragment_id, int) or fragment_id < 0 for fragment_id in authoritative_fragments):
+    if any(
+        isinstance(fragment_id, bool) or not isinstance(fragment_id, int) or fragment_id < 0
+        for fragment_id in authoritative_fragments
+    ):
         raise ValueError("authoritative full-parameter fragment IDs are malformed")
 
     expected_ids = {fragment.fragment_id for shard in reference_cut.shards for fragment in shard.fragments}
@@ -564,13 +607,20 @@ def assemble_full_parameter_chunked_target(
         chunk_refs = []
         for expected in shard.fragments:
             payload = authoritative_fragments[expected.fragment_id]
-            if not isinstance(payload, tuple) or len(payload) != 2 or not isinstance(payload[0], FullParameterFragmentDescriptor) or not isinstance(payload[1], Sequence):
+            if (
+                not isinstance(payload, tuple)
+                or len(payload) != 2
+                or not isinstance(payload[0], FullParameterFragmentDescriptor)
+                or not isinstance(payload[1], Sequence)
+            ):
                 raise TypeError("authoritative full-parameter fragment is malformed")
             descriptor, references = payload
             if descriptor.fragment_id != expected.fragment_id or descriptor.numel != expected.numel:
                 raise ValueError("authoritative full-parameter fragment changed owner-plan identity")
             copied_references = list(references)
-            if len(copied_references) != len(descriptor.chunks) or any(reference is None for reference in copied_references):
+            if len(copied_references) != len(descriptor.chunks) or any(
+                reference is None for reference in copied_references
+            ):
                 raise ValueError("authoritative full-parameter fragment refs are incomplete")
             fragments.append(descriptor)
             chunk_refs.append(copied_references)
@@ -717,18 +767,28 @@ def replica_owner_manifests(
     by_rank = {manifest.global_rank: manifest for manifest in manifests}
     if len(by_rank) != len(manifests):
         raise RuntimeError("full-parameter manifests repeat a global rank")
-    holdings = {(manifest.global_rank, holding.name): holding for manifest in manifests for holding in manifest.holdings}
+    holdings = {
+        (manifest.global_rank, holding.name): holding for manifest in manifests for holding in manifest.holdings
+    }
     for manifest in manifests:
         for holding in manifest.holdings:
             if holdings.get((holding.owner_rank, holding.name)) != holding:
-                raise RuntimeError(f"full-parameter replica {holding.name!r} disagrees with its owner rank {holding.owner_rank}")
+                raise RuntimeError(
+                    f"full-parameter replica {holding.name!r} disagrees with its owner rank {holding.owner_rank}"
+                )
             if holding.owner_rank == manifest.global_rank and any(
                 holdings.get((rank, holding.name)) != holding for rank in holding.replica_ranks
             ):
                 raise RuntimeError(f"a replica rank of {holding.name!r} does not hold it with the same owner")
     return {
         manifest.topology: tuple(
-            sorted({by_rank[holding.owner_rank].topology: by_rank[holding.owner_rank] for holding in manifest.replicated_holdings()}.values(), key=lambda owner: owner.topology)
+            sorted(
+                {
+                    by_rank[holding.owner_rank].topology: by_rank[holding.owner_rank]
+                    for holding in manifest.replicated_holdings()
+                }.values(),
+                key=lambda owner: owner.topology,
+            )
         )
         for manifest in manifests
         if manifest.replicated_holdings()
@@ -736,7 +796,9 @@ def replica_owner_manifests(
 
 
 def _replica_owners(group) -> Mapping[FullParameterTopology, tuple[FullParameterTopology, ...]]:
-    return getattr(group, REPLICA_OWNERS_ATTRIBUTE, None) or {}  # config-access-exempt: controller stand-ins in tests may lack the replica registry
+    return (
+        getattr(group, REPLICA_OWNERS_ATTRIBUTE, None) or {}
+    )  # config-access-exempt: controller stand-ins in tests may lack the replica registry
 
 
 def _validate_group_plans(
@@ -813,7 +875,9 @@ async def _master_contributions(
     fragments).  Empty for whole masters.  ``held``: see
     ``full_parameter_master_contributions``."""
 
-    topologies = getattr(group, SHARDED_MASTERS_ATTRIBUTE, None) or frozenset()  # config-access-exempt: controller stand-ins in tests may lack the sharded-master registry
+    topologies = (
+        getattr(group, SHARDED_MASTERS_ATTRIBUTE, None) or frozenset()
+    )  # config-access-exempt: controller stand-ins in tests may lack the sharded-master registry
     if not topologies or not fragments_by_owner:
         return {}
     owners = _replica_owners(group)
@@ -823,7 +887,9 @@ async def _master_contributions(
         by_topology={
             topology: {
                 "requests": tuple(
-                    (owner, fragments_by_owner[owner]) for owner in owners.get(topology, ()) if owner in fragments_by_owner
+                    (owner, fragments_by_owner[owner])
+                    for owner in owners.get(topology, ())
+                    if owner in fragments_by_owner
                 )
             }
             for topology in topologies
@@ -858,13 +924,15 @@ async def export_chunked_cut(
     replicas first contribute their master ranges of every owner fragment and
     each owner exports with them."""
 
-    sharded = () if lazy else getattr(group, SHARDED_MASTERS_ATTRIBUTE, None) or ()  # config-access-exempt: controller stand-ins in tests may lack the sharded-master registry
+    sharded = (
+        () if lazy else getattr(group, SHARDED_MASTERS_ATTRIBUTE, None) or ()
+    )  # config-access-exempt: controller stand-ins in tests may lack the sharded-master registry
     routed = {}
     if sharded:
-        contributions = await _master_contributions(
-            group, dict.fromkeys(sharded), max_chunk_bytes=max_chunk_bytes
-        )
-        routed = {"by_topology": {topology: {"contributions": contributions.get(topology, ())} for topology in sharded}}
+        contributions = await _master_contributions(group, dict.fromkeys(sharded), max_chunk_bytes=max_chunk_bytes)
+        routed = {
+            "by_topology": {topology: {"contributions": contributions.get(topology, ())} for topology in sharded}
+        }
     ordered = tuple(
         await _rank_values(
             group,
@@ -938,7 +1006,9 @@ async def materialize_chunked_fragments(
         raise ValueError("full-parameter materialize fragment IDs are malformed")
     if not wanted:
         return {}
-    rows = {descriptor.fragment_id: (state.topology, descriptor) for state in cut.shards for descriptor in state.fragments}
+    rows = {
+        descriptor.fragment_id: (state.topology, descriptor) for state in cut.shards for descriptor in state.fragments
+    }
     if any(fragment_id not in rows for fragment_id in wanted):
         raise ValueError("full-parameter materialize names a fragment outside the cut")
     by_topology = {
@@ -953,7 +1023,11 @@ async def materialize_chunked_fragments(
         raise RuntimeError("full-parameter chunked cut does not match the actor group")
     contributions = await _master_contributions(
         group,
-        {topology: arguments["fragment_ids"] for topology, arguments in by_topology.items() if arguments["fragment_ids"]},
+        {
+            topology: arguments["fragment_ids"]
+            for topology, arguments in by_topology.items()
+            if arguments["fragment_ids"]
+        },
         held=tuple(
             (rows[fragment_id][0], fragment_id, rows[fragment_id][1].numel, rows[fragment_id][1].payload_hash)
             for fragment_id in sorted(wanted)
@@ -977,13 +1051,19 @@ async def materialize_chunked_fragments(
         for row in result:
             fragment_id, references = row[0], row[1]
             descriptor = rows[fragment_id][1]
-            if not isinstance(references, list) or len(references) != len(descriptor.chunks) or any(reference is None for reference in references):
+            if (
+                not isinstance(references, list)
+                or len(references) != len(descriptor.chunks)
+                or any(reference is None for reference in references)
+            ):
                 raise RuntimeError("Megatron materialized incomplete full-parameter chunk refs")
             if not return_descriptors:
                 stored[fragment_id] = references
                 continue
             content = row[2] if len(row) == 3 else None
-            if not isinstance(content, FullParameterFragmentDescriptor) or not _same_fragment_geometry(content, descriptor):
+            if not isinstance(content, FullParameterFragmentDescriptor) or not _same_fragment_geometry(
+                content, descriptor
+            ):
                 raise RuntimeError("Megatron returned a full-parameter fragment descriptor of another geometry")
             stored[fragment_id] = (content, references)
     return stored
@@ -1047,7 +1127,11 @@ async def apply_chunked_cut(
         by_topology={
             topology: {
                 "state": state,
-                **({"replica_states": tuple(by_topology[owner] for owner in owners[topology])} if topology in owners else {}),
+                **(
+                    {"replica_states": tuple(by_topology[owner] for owner in owners[topology])}
+                    if topology in owners
+                    else {}
+                ),
             }
             for topology, state in by_topology.items()
         },
@@ -1059,7 +1143,9 @@ async def apply_chunked_cut(
     if prepare_failure is not None:
         await _abort_after_failed_prepare(group, token, by_topology, prepare_failure)
 
-    commit_results = await _converge(group, "commit_prepared_full_parameter_shard", token, max_commit_attempts, phase="commit")
+    commit_results = await _converge(
+        group, "commit_prepared_full_parameter_shard", token, max_commit_attempts, phase="commit"
+    )
     if commit_results != prepare_results:
         raise FullParameterCommitInDoubtError(token, "count-reconciliation")
     finalize_results = await _converge(
@@ -1189,8 +1275,7 @@ async def optimizer_states(group, *, check_model: bool = True) -> tuple[FullPara
         **({} if check_model else {"check_model": False}),
     )
     progress = {
-        (state.installed_policy_version, state.last_rollout_id, state.scheduler_num_steps)
-        for state in results
+        (state.installed_policy_version, state.last_rollout_id, state.scheduler_num_steps) for state in results
     }
     if len(progress) != 1:
         raise RuntimeError("Megatron ranks disagree on optimizer progress")

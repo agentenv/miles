@@ -525,7 +525,9 @@ async def test_promote_reuses_refs_and_release_is_caller_local():
         assert local_shard.chunk_refs[0][0] is promoted_shard.chunk_refs[0][0]
 
     assert release_full_parameter_chunked_cut(promoted) == 2
-    assert all(reference is not None for shard in local.shards for references in shard.chunk_refs for reference in references)
+    assert all(
+        reference is not None for shard in local.shards for references in shard.chunk_refs for reference in references
+    )
     assert release_full_parameter_chunked_cut(promoted) == 0
     assert release_full_parameter_chunked_cut(local) == 2
 
@@ -547,13 +549,10 @@ async def test_cut_content_identity_ignores_only_version_labels():
         ),
     )
 
-    assert (
-        full_parameter_chunked_cut_content_identity(original)
-        == full_parameter_chunked_cut_content_identity(relabeled)
-    )
-    assert full_parameter_chunked_cut_identity(original) != full_parameter_chunked_cut_identity(
+    assert full_parameter_chunked_cut_content_identity(original) == full_parameter_chunked_cut_content_identity(
         relabeled
     )
+    assert full_parameter_chunked_cut_identity(original) != full_parameter_chunked_cut_identity(relabeled)
 
     changed_descriptor = replace(
         relabeled.shards[0].fragments[0],
@@ -565,9 +564,8 @@ async def test_cut_content_identity_ignores_only_version_labels():
         changed_descriptor,
         relabeled.shards[0].chunk_refs[0],
     )
-    assert (
-        full_parameter_chunked_cut_content_identity(changed)
-        != full_parameter_chunked_cut_content_identity(original)
+    assert full_parameter_chunked_cut_content_identity(changed) != full_parameter_chunked_cut_content_identity(
+        original
     )
 
 
@@ -580,9 +578,7 @@ async def test_authoritative_fragment_delta_supports_arbitrary_local_round():
     local_descriptor, local_refs = store_full_parameter_fragment_payload(
         template,
         0,
-        torch.tensor([5.0, 8.0, 13.0, 21.0], dtype=torch.float32)
-        .numpy()
-        .tobytes(),
+        torch.tensor([5.0, 8.0, 13.0, 21.0], dtype=torch.float32).numpy().tobytes(),
         ray_module=ray,
     )
     local = _replace_fragment_row(
@@ -591,15 +587,11 @@ async def test_authoritative_fragment_delta_supports_arbitrary_local_round():
         local_descriptor,
         local_refs,
     )
-    authoritative_descriptor, authoritative_refs = (
-        store_full_parameter_fragment_payload(
-            template,
-            0,
-            torch.tensor([2.0, 3.0, 5.0, 8.0], dtype=torch.float32)
-            .numpy()
-            .tobytes(),
-            ray_module=ray,
-        )
+    authoritative_descriptor, authoritative_refs = store_full_parameter_fragment_payload(
+        template,
+        0,
+        torch.tensor([2.0, 3.0, 5.0, 8.0], dtype=torch.float32).numpy().tobytes(),
+        ray_module=ray,
     )
     owner = local.shards[0]
 
@@ -686,18 +678,13 @@ async def test_authoritative_fragment_delta_validates_every_identity_and_value()
     no_progress = replace(
         local,
         local_step_generation=0,
-        shards=tuple(
-            replace(shard, local_step_generation=0)
-            for shard in local.shards
-        ),
+        shards=tuple(replace(shard, local_step_generation=0) for shard in local.shards),
     )
     with pytest.raises(ValueError, match="no optimizer progress"):
         consume(no_progress)
 
     nonfinite_refs = list(refs)
-    nonfinite_refs[0] = ray.put(
-        torch.tensor([float("nan"), 2.0], dtype=torch.float32)
-    )
+    nonfinite_refs[0] = ray.put(torch.tensor([float("nan"), 2.0], dtype=torch.float32))
     with pytest.raises(ValueError, match="NaN or Inf"):
         consume(authoritative_refs=nonfinite_refs)
 
@@ -827,11 +814,19 @@ async def test_skip_resident_reaches_only_prepare_and_only_when_asked():
 
     target = _cut(policy_version=1, local_step_generation=0)
     events = []
-    assert await apply_chunked_cut(_Recording([_Actor(0, events), _Actor(1, events)]), target,
-                                   commit_token="plain") == 2
+    assert (
+        await apply_chunked_cut(_Recording([_Actor(0, events), _Actor(1, events)]), target, commit_token="plain") == 2
+    )
     assert all("skip_resident" not in arguments for _operation, arguments in seen)
     seen.clear()
-    assert await apply_chunked_cut(_Recording([_Actor(0, events), _Actor(1, events)]), target,
-                                   commit_token="skip", skip_resident_fragments=True) == 2
+    assert (
+        await apply_chunked_cut(
+            _Recording([_Actor(0, events), _Actor(1, events)]),
+            target,
+            commit_token="skip",
+            skip_resident_fragments=True,
+        )
+        == 2
+    )
     flagged = [operation for operation, arguments in seen if arguments.get("skip_resident") is True]
     assert flagged == ["prepare_full_parameter_chunked_shard"]

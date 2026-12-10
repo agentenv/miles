@@ -77,7 +77,10 @@ def load_plugin(monkeypatch: pytest.MonkeyPatch):
         "megatron.bridge.models.conversion.model_bridge": {
             "MegatronModelBridge": SimpleNamespace(register_bridge=register_bridge)
         },
-        "megatron.bridge.models.conversion.param_mapping": {"AutoMapping": Mapping, "MambaConv1dMapping": MambaMapping},
+        "megatron.bridge.models.conversion.param_mapping": {
+            "AutoMapping": Mapping,
+            "MambaConv1dMapping": MambaMapping,
+        },
         "megatron.bridge.models.nemotronh.nemotron_h_bridge": {"NemotronHBridge": NemotronHBridge},
         "megatron.bridge.models.conversion": {"auto_bridge": auto_bridge},
         # provider_bridge installs the hybrid-layer and loss-mask shims on these classes

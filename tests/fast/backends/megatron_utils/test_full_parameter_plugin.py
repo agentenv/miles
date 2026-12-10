@@ -7,13 +7,23 @@ from miles.backends.megatron_utils import full_parameter_state as state
 
 
 def _actor():
-    return SimpleNamespace(role="critic", args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, start_rollout_id=None))
+    return SimpleNamespace(
+        role="critic",
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
+            start_rollout_id=None,
+        ),
+    )
 
 
 def _patch(monkeypatch, *, topology="t0", calls=None):
     monkeypatch.setattr(state, "full_parameter_topology", lambda: topology)
     monkeypatch.setattr(
-        state, "initialize_full_parameter_tracking", lambda actor, version: setattr(state.full_parameter_rank_state(actor), "policy_version", version)
+        state,
+        "initialize_full_parameter_tracking",
+        lambda actor, version: setattr(state.full_parameter_rank_state(actor), "policy_version", version),
     )
 
     def install(actor, plan, *, role):
@@ -48,6 +58,9 @@ def test_rank_call_returns_failures_instead_of_raising(monkeypatch):
 
     monkeypatch.setitem(plugin._PLAIN_OPERATIONS, "finalize_full_parameter_commit", finalize)
 
-    assert plugin.full_parameter_rank_call(
-        _actor(), operation="finalize_full_parameter_commit", kwargs={"commit_token": "c"}
-    ) is error
+    assert (
+        plugin.full_parameter_rank_call(
+            _actor(), operation="finalize_full_parameter_commit", kwargs={"commit_token": "c"}
+        )
+        is error
+    )

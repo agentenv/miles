@@ -38,7 +38,13 @@ def ref_hl_gauss(target, low, high, bins, sigma_ratio):
     mass = []
     for k in range(bins):
         c = low + k * width
-        mass.append(0.5 * (math.erf((c + width / 2 - mu) / (sigma * math.sqrt(2))) - math.erf((c - width / 2 - mu) / (sigma * math.sqrt(2)))))
+        mass.append(
+            0.5
+            * (
+                math.erf((c + width / 2 - mu) / (sigma * math.sqrt(2)))
+                - math.erf((c - width / 2 - mu) / (sigma * math.sqrt(2)))
+            )
+        )
     z = sum(mass)
     return [m / z for m in mass]
 
@@ -61,7 +67,9 @@ def test_sao_dis_matches_reference_and_rejects_strictly():
         loss, ratio, rejected, below, above = compute_sao_dis_policy_loss(logp, rollout, adv, eps_low, eps_high)
         ref = ref_dis(logp.tolist(), rollout.tolist(), adv.tolist(), eps_low, eps_high)
         torch.testing.assert_close(loss, torch.tensor([r[0] for r in ref], dtype=torch.float64))
-        torch.testing.assert_close(ratio, torch.tensor([r[1] for r in ref], dtype=torch.float32))  # ratio is fp32 by design (_safe_clamp_log_ratio)
+        torch.testing.assert_close(
+            ratio, torch.tensor([r[1] for r in ref], dtype=torch.float32)
+        )  # ratio is fp32 by design (_safe_clamp_log_ratio)
         torch.testing.assert_close(rejected, torch.tensor([r[2] for r in ref], dtype=torch.float32))
         torch.testing.assert_close(rejected, below + above)
         assert 0 < rejected.sum() < 64
@@ -71,13 +79,17 @@ def test_sao_dis_gradient_keeps_ratio_in_graph():
     from miles.backends.training_utils.loss.hub.math_utils import compute_sao_dis_policy_loss
 
     lp = torch.tensor([-1.0], dtype=torch.float64, requires_grad=True)
-    loss, *_ = compute_sao_dis_policy_loss(lp, torch.tensor([-1.2], dtype=torch.float64), torch.tensor([2.0], dtype=torch.float64), 0.3, 5.0)
+    loss, *_ = compute_sao_dis_policy_loss(
+        lp, torch.tensor([-1.2], dtype=torch.float64), torch.tensor([2.0], dtype=torch.float64), 0.3, 5.0
+    )
     loss.sum().backward()
     r = math.exp(0.2)
     # d/dlp [-r(lp) * A * lp] = -A * r * (lp + 1)
     assert lp.grad.item() == pytest.approx(-2.0 * r * (-1.0 + 1.0), abs=1e-6)
     lp2 = torch.tensor([-0.5], dtype=torch.float64, requires_grad=True)
-    loss, *_ = compute_sao_dis_policy_loss(lp2, torch.tensor([-1.0], dtype=torch.float64), torch.tensor([2.0], dtype=torch.float64), 0.3, 5.0)
+    loss, *_ = compute_sao_dis_policy_loss(
+        lp2, torch.tensor([-1.0], dtype=torch.float64), torch.tensor([2.0], dtype=torch.float64), 0.3, 5.0
+    )
     loss.sum().backward()
     r = math.exp(0.5)
     assert lp2.grad.item() == pytest.approx(-2.0 * r * (-0.5 + 1.0), rel=1e-6)
@@ -89,14 +101,24 @@ def test_hl_gauss_projection_matches_reference(target):
 
     support = torch.linspace(0.0, 1.0, 51, dtype=torch.float32)
     got = _hl_gauss_target_distribution(torch.tensor([target]), support, 0.75)[0]
-    torch.testing.assert_close(got, torch.tensor(ref_hl_gauss(target, 0.0, 1.0, 51, 0.75), dtype=torch.float32), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(
+        got, torch.tensor(ref_hl_gauss(target, 0.0, 1.0, 51, 0.75), dtype=torch.float32), atol=1e-6, rtol=1e-5
+    )
 
 
 def _args(**kw):
     base = dict(
-        qkv_format="thd", true_on_policy_mode=False, rollout_temperature=0.7, context_parallel_size=1,
-        allgather_cp=False, value_clip=0.2, value_loss_type="mse", value_num_bins=51,
-        value_reward_range=(0.0, 1.0), value_target_type="hl_gauss", hl_gauss_sigma_ratio=0.75,
+        qkv_format="thd",
+        true_on_policy_mode=False,
+        rollout_temperature=0.7,
+        context_parallel_size=1,
+        allgather_cp=False,
+        value_clip=0.2,
+        value_loss_type="mse",
+        value_num_bins=51,
+        value_reward_range=(0.0, 1.0),
+        value_target_type="hl_gauss",
+        hl_gauss_sigma_ratio=0.75,
         backend=argparse.Namespace(bf16=False, fp16=False, calculate_per_token_loss=False),
     )
     base.update(kw)
@@ -135,8 +157,13 @@ def test_classification_value_loss_matches_reference():
 
     lengths = [4, 2, 5]
     logits, batch = _batch(lengths, 51)
-    args = _args(value_loss_type="classification", value_num_bins=51, value_reward_range=[0.0, 1.0],
-                 value_target_type="hl_gauss", hl_gauss_sigma_ratio=0.75)
+    args = _args(
+        value_loss_type="classification",
+        value_num_bins=51,
+        value_reward_range=[0.0, 1.0],
+        value_target_type="hl_gauss",
+        hl_gauss_sigma_ratio=0.75,
+    )
     mean = lambda x: x.sum() / x.numel()  # noqa: E731
     loss, metrics = value_loss_function(args, batch, logits, mean)
     rows = torch.cat(_response_rows(logits, lengths)).tolist()
@@ -151,12 +178,23 @@ def test_get_values_classification_is_expectation_and_skips_temperature():
 
     lengths = [3, 2]
     logits, batch = _batch(lengths, 51)
-    args = _args(value_loss_type="classification", value_num_bins=51, value_reward_range=[-1.0, 1.0], true_on_policy_mode=True)
-    vals = torch.cat(get_values(logits, args=args, unconcat_tokens=batch["unconcat_tokens"],
-                                total_lengths=batch["total_lengths"], response_lengths=lengths)["values"])
+    args = _args(
+        value_loss_type="classification", value_num_bins=51, value_reward_range=[-1.0, 1.0], true_on_policy_mode=True
+    )
+    vals = torch.cat(
+        get_values(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=lengths,
+        )["values"]
+    )
     ref = []
     for row in torch.cat(_response_rows(logits, lengths)).tolist():
-        m = max(row); e = [math.exp(x - m) for x in row]; z = sum(e)
+        m = max(row)
+        e = [math.exp(x - m) for x in row]
+        z = sum(e)
         ref.append(sum(ei / z * (-1.0 + 2.0 * k / 50) for k, ei in enumerate(e)))
     torch.testing.assert_close(vals, torch.tensor(ref), atol=1e-5, rtol=1e-5)
 
@@ -169,7 +207,8 @@ def test_default_mse_value_path_unchanged():
     mean = lambda x: x.sum() / x.numel()  # noqa: E731
     loss, metrics = value_loss_function(_args(), batch, logits, mean)
     v = torch.cat(_response_rows(logits, lengths))[:, 0]
-    old = torch.cat(batch["values"]); ret = torch.cat(batch["returns"])
+    old = torch.cat(batch["values"])
+    ret = torch.cat(batch["returns"])
     clipped = old + (v - old).clamp(-0.2, 0.2)
     ref = torch.max((clipped - ret) ** 2, (v - ret) ** 2).mean()
     torch.testing.assert_close(loss, ref)

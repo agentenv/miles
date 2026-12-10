@@ -49,17 +49,43 @@ from sglang.srt.parser.reasoning_parser import ReasoningParser  # noqa: E402
 # Codex 0.145 tool shapes (a subset of what `codex exec` sends): function tools
 # with nested JSON schemas, and a namespace tool the adapter leaves out.
 CODEX_TOOLS = [
-    {"type": "function", "name": "exec_command", "strict": False,
-     "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
-     "parameters": {"type": "object", "additionalProperties": False, "required": ["cmd"], "properties": {
-         "cmd": {"type": "string", "description": "Shell command to execute."},
-         "workdir": {"type": "string", "description": "Working directory for the command."},
-         "yield_time_ms": {"type": "number", "description": "Wait before yielding."},
-         "tty": {"type": "boolean", "description": "True allocates a PTY."}}}},
-    {"type": "function", "name": "update_plan", "strict": False, "description": "Updates the task plan.",
-     "parameters": {"type": "object", "additionalProperties": False, "required": ["plan"], "properties": {
-         "plan": {"type": "array", "items": {"type": "object", "properties": {
-             "step": {"type": "string"}, "status": {"type": "string"}}}}}}},
+    {
+        "type": "function",
+        "name": "exec_command",
+        "strict": False,
+        "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["cmd"],
+            "properties": {
+                "cmd": {"type": "string", "description": "Shell command to execute."},
+                "workdir": {"type": "string", "description": "Working directory for the command."},
+                "yield_time_ms": {"type": "number", "description": "Wait before yielding."},
+                "tty": {"type": "boolean", "description": "True allocates a PTY."},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "update_plan",
+        "strict": False,
+        "description": "Updates the task plan.",
+        "parameters": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["plan"],
+            "properties": {
+                "plan": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"step": {"type": "string"}, "status": {"type": "string"}},
+                    },
+                }
+            },
+        },
+    },
     {"type": "namespace", "name": "multi_agent_v1", "tools": []},
 ]
 
@@ -83,44 +109,78 @@ class NemotronMockServer(MockSGLangServer):
         prompt = tok.decode(payload["input_ids"], skip_special_tokens=False)
         text = TURNS[min(prompt.count("<tool_response>"), len(TURNS) - 1)]
         output_ids = tok.encode(text, add_special_tokens=False) + [tok.convert_tokens_to_ids("<|im_end|>")]
-        reasoning, content = ReasoningParser(model_type="nemotron_3", stream_reasoning=False,
-                                             force_reasoning=True).parse_non_stream(text)
+        reasoning, content = ReasoningParser(
+            model_type="nemotron_3", stream_reasoning=False, force_reasoning=True
+        ).parse_non_stream(text)
         tool_calls, finish_reason = None, "stop"
         tools = payload.get("tools")
         if tools:
-            parser = FunctionCallParser(tools=TypeAdapter(list[Tool]).validate_python(tools),
-                                        tool_call_parser="qwen3_coder")
+            parser = FunctionCallParser(
+                tools=TypeAdapter(list[Tool]).validate_python(tools), tool_call_parser="qwen3_coder"
+            )
             if parser.has_tool_call(content):
                 content, calls = parser.parse_non_stream(content)
                 finish_reason = "tool_calls"
-                tool_calls = [{"id": f"call_{uuid.uuid4().hex[:8]}", "index": call.tool_index, "type": "function",
-                               "function": {"name": call.name, "arguments": call.parameters}} for call in calls]
+                tool_calls = [
+                    {
+                        "id": f"call_{uuid.uuid4().hex[:8]}",
+                        "index": call.tool_index,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.parameters},
+                    }
+                    for call in calls
+                ]
         logprobs = [(-0.01 * (i + 1), tid) for i, tid in enumerate(output_ids)]
         return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:8]}", "object": "chat.completion", "created": 1, "model": "mock",
-            "choices": [{
-                "index": 0, "finish_reason": finish_reason,
-                "message": {"role": "assistant", "content": content or None, "reasoning_content": reasoning,
-                            "tool_calls": tool_calls},
-                "logprobs": {"content": [{"token": tok.convert_ids_to_tokens(t), "token_id": t, "logprob": lp}
-                                         for lp, t in logprobs]},
-                "meta_info": {"output_token_logprobs": logprobs, "completion_tokens": len(output_ids)},
-            }],
-            "usage": {"prompt_tokens": len(payload["input_ids"]), "completion_tokens": len(output_ids),
-                      "total_tokens": len(payload["input_ids"]) + len(output_ids)},
+            "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "mock",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": finish_reason,
+                    "message": {
+                        "role": "assistant",
+                        "content": content or None,
+                        "reasoning_content": reasoning,
+                        "tool_calls": tool_calls,
+                    },
+                    "logprobs": {
+                        "content": [
+                            {"token": tok.convert_ids_to_tokens(t), "token_id": t, "logprob": lp} for lp, t in logprobs
+                        ]
+                    },
+                    "meta_info": {"output_token_logprobs": logprobs, "completion_tokens": len(output_ids)},
+                }
+            ],
+            "usage": {
+                "prompt_tokens": len(payload["input_ids"]),
+                "completion_tokens": len(output_ids),
+                "total_tokens": len(payload["input_ids"]) + len(output_ids),
+            },
         }
 
 
 @contextmanager
 def _env():
     try:
-        backend = NemotronMockServer(model_name=NEMOTRON, process_fn=lambda _: ProcessResult(text=""),
-                                     host="127.0.0.1", port=find_available_port(32000))
+        backend = NemotronMockServer(
+            model_name=NEMOTRON,
+            process_fn=lambda _: ProcessResult(text=""),
+            host="127.0.0.1",
+            port=find_available_port(32000),
+        )
     except OSError as exc:  # no network and no cached tokenizer
         pytest.skip(f"Nemotron-3 Nano tokenizer unavailable: {exc}")
     backend.start()
-    config = make_session_server_config(backend_url=backend.url, timeout=30, hf_checkpoint=NEMOTRON,
-                                        tito_model="nemotron3", instance_id=uuid.uuid4().hex)
+    config = make_session_server_config(
+        backend_url=backend.url,
+        timeout=30,
+        hf_checkpoint=NEMOTRON,
+        tito_model="nemotron3",
+        instance_id=uuid.uuid4().hex,
+    )
     port = find_available_port(31200)
     server = UvicornThreadServer(SessionServer(config).app, host="127.0.0.1", port=port)
     server.start()
@@ -139,10 +199,20 @@ def env():
 
 def _codex_request(items: list[dict]) -> dict:
     # The fields Codex 0.145 sends on every call (no max_output_tokens, reasoning {}).
-    return {"model": "model", "instructions": "You are Codex, a coding agent.", "input": items,
-            "tools": CODEX_TOOLS, "tool_choice": "auto", "parallel_tool_calls": False, "reasoning": {},
-            "store": False, "stream": True, "include": ["reasoning.encrypted_content"],
-            "prompt_cache_key": "k", "client_metadata": {"session_id": "s"}}
+    return {
+        "model": "model",
+        "instructions": "You are Codex, a coding agent.",
+        "input": items,
+        "tools": CODEX_TOOLS,
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "reasoning": {},
+        "store": False,
+        "stream": True,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "k",
+        "client_metadata": {"session_id": "s"},
+    }
 
 
 def _codex_replay(item: dict) -> dict:
@@ -181,8 +251,13 @@ def _run_codex(env) -> tuple[str, list[list[dict]]]:
         history += [_codex_replay(item) for item in items]
         for item in items:
             if item["type"] == "function_call":
-                history.append({"type": "function_call_output", "call_id": item["call_id"],
-                                "output": f"Process exited with code 0\nOutput:\nREADME.md (turn {turn})\n"})
+                history.append(
+                    {
+                        "type": "function_call_output",
+                        "call_id": item["call_id"],
+                        "output": f"Process exited with code 0\nOutput:\nREADME.md (turn {turn})\n",
+                    }
+                )
     return sid, outputs
 
 
@@ -192,15 +267,17 @@ def test_codex_trajectory_is_one_growing_session(env):
     # The text after </think> keeps its leading "\n" (also a lone "\n" before a
     # tool call); Codex replays it as it came, so the history still matches.
     assert [[item["type"] for item in items] for items in outputs] == [
-        ["reasoning", "message", "function_call"], ["reasoning", "message", "function_call"],
-        ["reasoning", "message"]]
+        ["reasoning", "message", "function_call"],
+        ["reasoning", "message", "function_call"],
+        ["reasoning", "message"],
+    ]
     assert outputs[1][1]["content"][0]["text"] == "\n"
     assert json.loads(outputs[0][2]["arguments"]) == {"cmd": "ls -la", "yield_time_ms": 1000}
 
     records = requests.get(f"{env.url}/sessions/{sid}", timeout=5.0).json()["records"]
     assert len(records) == len(TURNS)  # no rollback: every call extended the stored trajectory
     newline = env.tokenizer.encode("\n", add_special_tokens=False)
-    for before, after in zip(records, records[1:]):
+    for before, after in zip(records, records[1:], strict=False):
         prompt = before["request"]["input_ids"]
         sampled = [t for _, t in before["response"]["choices"][0]["meta_info"]["output_token_logprobs"]]
         # TITO: the next prompt is the previous prompt, its sampled tokens, the
@@ -210,8 +287,9 @@ def test_codex_trajectory_is_one_growing_session(env):
     # the parser's trailing "\n" in reasoning_content (a diagnostic, Nemotron3TITOTokenizer
     # docstring); the training tokens are the sampled ones, and no
     # non-assistant segment differs.
-    mismatch = requests.get(f"{env.url}/sessions/{sid}", timeout=5.0).json()["metadata"].get(
-        "tito_session_mismatch") or []
+    mismatch = (
+        requests.get(f"{env.url}/sessions/{sid}", timeout=5.0).json()["metadata"].get("tito_session_mismatch") or []
+    )
     assert {m["type"] for m in mismatch} <= {"assistant_text"}
 
 
@@ -235,8 +313,11 @@ def test_collected_sample_trains_every_turn(env):
     for i, record in enumerate(records):
         pairs = record["response"]["choices"][0]["meta_info"]["output_token_logprobs"]
         if i:
-            gap = len(record["request"]["input_ids"]) - len(records[i - 1]["request"]["input_ids"]) - len(
-                records[i - 1]["response"]["choices"][0]["meta_info"]["output_token_logprobs"])
+            gap = (
+                len(record["request"]["input_ids"])
+                - len(records[i - 1]["request"]["input_ids"])
+                - len(records[i - 1]["response"]["choices"][0]["meta_info"]["output_token_logprobs"])
+            )
             expected_mask += [0] * gap
             expected_logprobs += [0.0] * gap
         expected_mask += [1] * len(pairs)
@@ -244,4 +325,5 @@ def test_collected_sample_trains_every_turn(env):
     assert sample.loss_mask == expected_mask
     sampled_positions = [i for i, m in enumerate(expected_mask) if m]
     assert [sample.rollout_log_probs[i] for i in sampled_positions] == pytest.approx(
-        [expected_logprobs[i] for i in sampled_positions])
+        [expected_logprobs[i] for i in sampled_positions]
+    )

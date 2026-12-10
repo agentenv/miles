@@ -53,6 +53,7 @@ from miles.ray.full_parameter_transport import (
 
 pytestmark = pytest.mark.asyncio
 
+
 def _backend(*, global_batch_size: int = 1, swiglu: bool = False) -> SimpleNamespace:
     """The Megatron-owned trainer fields the transport reads through ``args.backend``."""
 
@@ -141,8 +142,15 @@ class _Rank:
                 },
             )
         )
-        self.args = SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
-            lora_rank=0, lora_adapter_path=None, num_steps_per_rollout=1, backend=_backend(global_batch_size=1), start_rollout_id=None
+        self.args = SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
+            lora_rank=0,
+            lora_adapter_path=None,
+            num_steps_per_rollout=1,
+            backend=_backend(global_batch_size=1),
+            start_rollout_id=None,
         )
         self.opt_param_scheduler = SimpleNamespace(num_steps=0)
         self.weights_backuper = SimpleNamespace(backup=lambda role: None, backup_tensors=lambda tag, ids: 0)

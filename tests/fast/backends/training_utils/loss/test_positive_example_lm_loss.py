@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
+from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 from miles.backends.training_utils.loss.objective import (
     compute_advantages_and_returns,
     positive_example_flags,
@@ -20,10 +21,10 @@ from miles.backends.training_utils.loss.objective import (
 )
 from miles.ray.rollout.train_data_conversion import sample_success_flag
 from miles.utils.arguments import validate_positive_example_args
-from miles.backends.training_utils.loss.hub.losses import policy_loss_function
 
-from .loss_test_utils import deep_clone, make_batch, make_inputs, make_parallel_state, make_rollout_data
+from .loss_test_utils import deep_clone
 from .loss_test_utils import make_args as _make_args
+from .loss_test_utils import make_batch, make_inputs, make_parallel_state, make_rollout_data
 
 PROMPTS = [3, 2, 4, 2]
 RESPONSES = [5, 3, 6, 4]
@@ -78,8 +79,9 @@ def _eq9(per_sample, flags):
 def _weights(flags, inputs, per_token, groups=None, num_rollouts=None, reduce=None):
     mask_sums = [float(m.sum()) for m in inputs["loss_masks"]]
     groups = groups or [list(range(len(flags)))]
-    return positive_example_lm_weights(flags, mask_sums, step_groups=groups, per_token=per_token,
-                                       num_rollouts=num_rollouts, all_reduce_sum=reduce)
+    return positive_example_lm_weights(
+        flags, mask_sums, step_groups=groups, per_token=per_token, num_rollouts=num_rollouts, all_reduce_sum=reduce
+    )
 
 
 @pytest.mark.parametrize("per_token", [False, True])
@@ -118,13 +120,25 @@ def test_global_count_across_microbatches_and_ranks(per_token):
 
     local_stats = []
     for rank in range(2):  # pass 1: record each rank's local stats (what all_reduce would sum)
-        _weights(rank_flags(rank), rank_inputs(rank), per_token, groups=[[0, 1, 2, 3]], num_rollouts=[8],
-                 reduce=lambda t: local_stats.append(t.clone()))
+        _weights(
+            rank_flags(rank),
+            rank_inputs(rank),
+            per_token,
+            groups=[[0, 1, 2, 3]],
+            num_rollouts=[8],
+            reduce=lambda t: local_stats.append(t.clone()),
+        )
     total = local_stats[0] + local_stats[1]
     term = 0.0
     for rank in range(2):
-        w = _weights(rank_flags(rank), rank_inputs(rank), per_token, groups=[[0, 1, 2, 3]], num_rollouts=[8],
-                     reduce=lambda t: t.copy_(total))
+        w = _weights(
+            rank_flags(rank),
+            rank_inputs(rank),
+            per_token,
+            groups=[[0, 1, 2, 3]],
+            num_rollouts=[8],
+            reduce=lambda t: t.copy_(total),
+        )
         for j, k in enumerate(ranks[rank]):
             _, metrics, _ = _run(args, mbs[k], w[2 * j : 2 * j + 2])
             term += metrics["positive_lm_loss"].double()
@@ -135,8 +149,9 @@ def test_global_count_across_microbatches_and_ranks(per_token):
 
 
 def test_weights_per_step_groups_independent():
-    w = positive_example_lm_weights([1.0, 0.0, 1.0, 1.0], [2.0, 3.0, 4.0, 0.0], step_groups=[[0, 1], [2, 3]],
-                                    per_token=True, num_rollouts=None)
+    w = positive_example_lm_weights(
+        [1.0, 0.0, 1.0, 1.0], [2.0, 3.0, 4.0, 0.0], step_groups=[[0, 1], [2, 3]], per_token=True, num_rollouts=None
+    )
     assert w == pytest.approx([5.0 / 2.0, 0.0, 5.0 / 4.0, 5.0 / 4.0])  # step 2: D = 4 + max(0, 1) = 5, P = 4
     w = positive_example_lm_weights([1.0, 0.0], [2.0, 3.0], step_groups=[[0, 1]], per_token=False, num_rollouts=[6])
     assert w == pytest.approx([3.0, 0.0])
@@ -180,7 +195,11 @@ def test_success_source_is_default_and_strict():
     args = make_args(positive_example_lm_loss_coef=0.1)
     assert getattr(args, "positive_example_source", "success") == "success"
     rewards = [1.0, 1.0, 0.0]
-    assert positive_example_flags_from_rollout(args, {"positive_example_success": [1, 0, 0]}, rewards) == [1.0, 0.0, 0.0]
+    assert positive_example_flags_from_rollout(args, {"positive_example_success": [1, 0, 0]}, rewards) == [
+        1.0,
+        0.0,
+        0.0,
+    ]
     with pytest.raises(ValueError, match="success"):  # no field at all: no silent reward fallback
         positive_example_flags_from_rollout(args, {}, rewards)
     with pytest.raises(ValueError, match="lack"):
@@ -192,14 +211,18 @@ def test_success_source_is_default_and_strict():
 
 
 def test_validate_args():
-    validate_positive_example_args(make_args(positive_example_source="success", positive_example_reward_threshold=None))
+    validate_positive_example_args(
+        make_args(positive_example_source="success", positive_example_reward_threshold=None)
+    )
     validate_positive_example_args(make_args(positive_example_source="reward", positive_example_reward_threshold=0.0))
     with pytest.raises(ValueError, match="only valid"):
-        validate_positive_example_args(make_args(positive_example_source="success",
-                                                 positive_example_reward_threshold=0.0))
+        validate_positive_example_args(
+            make_args(positive_example_source="success", positive_example_reward_threshold=0.0)
+        )
     with pytest.raises(ValueError):
-        validate_positive_example_args(make_args(positive_example_source="bogus",
-                                                 positive_example_reward_threshold=None))
+        validate_positive_example_args(
+            make_args(positive_example_source="bogus", positive_example_reward_threshold=None)
+        )
 
 
 def test_sample_success_flag():
@@ -216,8 +239,12 @@ def test_sample_success_flag():
 @pytest.mark.parametrize("coef", [0.0, 0.1])
 def test_rollout_data_weights_only_when_enabled(coef):
     make_parallel_state()
-    args = make_args(positive_example_lm_loss_coef=coef, positive_example_source="reward",
-                     positive_example_reward_threshold=0.0, global_batch_size=4)
+    args = make_args(
+        positive_example_lm_loss_coef=coef,
+        positive_example_source="reward",
+        positive_example_reward_threshold=0.0,
+        global_batch_size=4,
+    )
     inputs = make_inputs(4, 4, PROMPTS, RESPONSES, VOCAB, args)
     rollout_data = make_rollout_data(inputs)
     compute_advantages_and_returns(args, rollout_data)

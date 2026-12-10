@@ -2,7 +2,11 @@
 
 import pytest
 import torch
-from tests.fast.miles_plugins.models.kimi_k3.partial_experts_fixtures import make_selection, make_selection_json, write_selection
+from tests.fast.miles_plugins.models.kimi_k3.partial_experts_fixtures import (
+    make_selection,
+    make_selection_json,
+    write_selection,
+)
 
 from miles_plugins.models.kimi_k3.partial_experts import map_replay_ids_to_slots
 from miles_plugins.models.kimi_k3.permute import (
@@ -106,7 +110,9 @@ def test_r3_replay_of_original_ids_matches_the_unpermuted_model():
     layout, params = _layout(4), _params()
     x = torch.randn(24, H, dtype=torch.float64, generator=torch.Generator().manual_seed(3))
     ref, engine_ids = _latent_moe(params, x)  # the inference engine routes the original model
-    replayed, _ = _latent_moe(_to_slots(params, layout), x, replay_ids=map_replay_ids_to_slots(layout, LAYER, engine_ids))
+    replayed, _ = _latent_moe(
+        _to_slots(params, layout), x, replay_ids=map_replay_ids_to_slots(layout, LAYER, engine_ids)
+    )
     assert torch.equal(replayed, ref)
 
 
@@ -134,12 +140,21 @@ def test_prefix_split_grouped_gemm_matches_the_unsplit_one():
     x = torch.randn(int(tokens_per_expert.sum()), LATENT, generator=g, dtype=torch.float64)
 
     def grouped(x, w, counts):
-        return torch.cat([xe @ we.T for xe, we in zip(x.split(counts.tolist()), w, strict=True)]) if len(counts) else x[:0]
+        return (
+            torch.cat([xe @ we.T for xe, we in zip(x.split(counts.tolist()), w, strict=True)])
+            if len(counts)
+            else x[:0]
+        )
 
     ref = grouped(x, w, tokens_per_expert)
     hot = int(tokens_per_expert[:k_local].sum())
     x_hot, x_cold = x.split([hot, x.shape[0] - hot])
-    out = torch.cat([grouped(x_hot, w[:k_local], tokens_per_expert[:k_local]), grouped(x_cold, w[k_local:], tokens_per_expert[k_local:])])
+    out = torch.cat(
+        [
+            grouped(x_hot, w[:k_local], tokens_per_expert[:k_local]),
+            grouped(x_cold, w[k_local:], tokens_per_expert[k_local:]),
+        ]
+    )
     assert torch.equal(out, ref)
 
 
@@ -156,7 +171,9 @@ def test_load_slot_layout_installs_the_active_layout_and_checks_ep(tmp_path):
 
 def test_each_layer_has_its_own_trainable_set_and_tables():
     """92 layers x 128 experts: the selection is per layer; nothing is shared between layers."""
-    layout = SlotLayout.from_selection(make_selection(num_experts=E, num_trainable=K, ep_size=4, layers=[1, 2, 3], seed=7))
+    layout = SlotLayout.from_selection(
+        make_selection(num_experts=E, num_trainable=K, ep_size=4, layers=[1, 2, 3], seed=7)
+    )
     sets = {layer: {e for r in range(4) for e in layout.trainable_original_ids(layer, r)} for layer in (1, 2, 3)}
     assert all(len(s) == K for s in sets.values())
     assert sets[1] != sets[2] and sets[2] != sets[3]

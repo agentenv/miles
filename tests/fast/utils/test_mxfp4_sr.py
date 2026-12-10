@@ -18,11 +18,7 @@ from miles.utils.mxfp4 import (
     quantize_mxfp4_sr_with_dequant,
 )
 from miles.utils.mxfp4_fake_qat import mxfp4_round_trip
-from miles.utils.mxfp4_sr import (
-    apply_mxfp4_sr_after_step,
-    clear_mxfp4_sr_export_cache,
-    get_mxfp4_sr_export_cache,
-)
+from miles.utils.mxfp4_sr import apply_mxfp4_sr_after_step, clear_mxfp4_sr_export_cache, get_mxfp4_sr_export_cache
 
 
 def _load_quantizer_compressed_tensors():
@@ -167,7 +163,9 @@ def test_apply_mxfp4_sr_after_step_unfreezes_low_lr_qat_and_export():
     # Verify RTN on BF16-casted tiny update stays 100% frozen (values unchanged).
     p_rtn0, s_rtn0 = quantize_mxfp4(w1_grid, MXFP4_GROUP_SIZE)
     p_rtn1, s_rtn1 = quantize_mxfp4(fp32_masters[0].to(torch.bfloat16), MXFP4_GROUP_SIZE)
-    assert torch.equal(dequantize_mxfp4(p_rtn0, s_rtn0, MXFP4_GROUP_SIZE), dequantize_mxfp4(p_rtn1, s_rtn1, MXFP4_GROUP_SIZE))
+    assert torch.equal(
+        dequantize_mxfp4(p_rtn0, s_rtn0, MXFP4_GROUP_SIZE), dequantize_mxfp4(p_rtn1, s_rtn1, MXFP4_GROUP_SIZE)
+    )
 
     opt = SimpleNamespace(
         model_float16_groups=[params],
@@ -219,7 +217,17 @@ def test_apply_mxfp4_sr_after_step_export_only_uses_cache():
 
     qcfg = {
         "format": "mxfp4-pack-quantized",
-        "config_groups": {"group_0": {"weights": {"group_size": 32, "symmetric": True, "type": "float", "num_bits": 4, "scale_dtype": "torch.uint8"}}},
+        "config_groups": {
+            "group_0": {
+                "weights": {
+                    "group_size": 32,
+                    "symmetric": True,
+                    "type": "float",
+                    "num_bits": 4,
+                    "scale_dtype": "torch.uint8",
+                }
+            }
+        },
     }
     quantize_params_compressed_tensors = _load_quantizer_compressed_tensors()
     exported = dict(

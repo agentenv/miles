@@ -12,9 +12,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.train.cell import TrainerCell
 from miles.ray.train.cell_state import StateAllocatedAlive
-from miles.ray.rollout.inference_controller import UpdatableEngines
 from miles.ray.train.group import TrainerController
 from miles.ray.train_actor import WeightUpdateOutput
 from miles.utils.async_utils import CancellableTasks
