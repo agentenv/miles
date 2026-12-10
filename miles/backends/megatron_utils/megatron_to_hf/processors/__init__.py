@@ -31,6 +31,10 @@ def quantize_params(args, megatron_name, converted_named_params, quantization_co
             converted_named_params,
             quantization_config,
             packed_weight_basenames,
-            mxfp4_rounding=getattr(args, "mxfp4_rounding", "rtn"),  # config-access-exempt: offline converter callers may pass minimal Namespace
-            mxfp4_sr_scope=getattr(args, "mxfp4_sr_scope", "qat_and_export"),  # config-access-exempt: offline converter callers may pass minimal Namespace
+            mxfp4_rounding=getattr(
+                args, "mxfp4_rounding", "rtn"
+            ),  # config-access-exempt: offline converter callers may pass minimal Namespace
+            mxfp4_sr_scope=getattr(
+                args, "mxfp4_sr_scope", "qat_and_export"
+            ),  # config-access-exempt: offline converter callers may pass minimal Namespace
         )

@@ -100,7 +100,12 @@ class TestKimiK31Registration:
         assert (package / "kimi_k31.py").is_file()
         source = (package / "__init__.py").read_text()
         tree = ast.parse(source)
-        imported = {alias.name for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "kimi_k31" for alias in node.names}
+        imported = {
+            alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "kimi_k31"
+            for alias in node.names
+        }
         assert "KimiK31Bridge" in imported
 
     def test_lora_registries_know_kimi_k31(self) -> None:

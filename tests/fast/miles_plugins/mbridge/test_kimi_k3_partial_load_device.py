@@ -14,8 +14,12 @@ class _Half(torch.nn.Module):
         self.linear_fc1 = torch.nn.Module()
         self.linear_fc2 = torch.nn.Module()
         for i in range(n):
-            self.linear_fc1.register_parameter(f"weight{i}", torch.nn.Parameter(torch.zeros(out1, k1, dtype=torch.bfloat16)))
-            self.linear_fc2.register_parameter(f"weight{i}", torch.nn.Parameter(torch.zeros(out2, k2, dtype=torch.bfloat16)))
+            self.linear_fc1.register_parameter(
+                f"weight{i}", torch.nn.Parameter(torch.zeros(out1, k1, dtype=torch.bfloat16))
+            )
+            self.linear_fc2.register_parameter(
+                f"weight{i}", torch.nn.Parameter(torch.zeros(out2, k2, dtype=torch.bfloat16))
+            )
 
 
 def test_expert_device_is_the_halfs_parameter_device():

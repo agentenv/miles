@@ -11,6 +11,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_state import _chunked_actor, _split_plan
 
 from miles.backends.megatron_utils import full_parameter_state as fps
 from miles.backends.megatron_utils.full_parameter_state import (
@@ -23,7 +24,6 @@ from miles.backends.megatron_utils.full_parameter_state import (
     prepare_full_parameter_chunked_shard,
 )
 from miles.ray.full_parameter_transport import FullParameterChunkedCut, store_full_parameter_fragment_payload
-from tests.fast.backends.megatron_utils.test_full_parameter_state import _chunked_actor, _split_plan
 
 
 class _CountingRay:
@@ -60,24 +60,28 @@ def _model_bits(named):
 def _target(exported, ray, policy_version, replaced):
     """``exported`` promoted to ``policy_version`` with ``replaced`` {fragment: values}."""
 
-    cut = FullParameterChunkedCut(policy_version=exported.policy_version,
-                                  local_step_generation=exported.local_step_generation,
-                                  parameter_layout_hash=exported.parameter_layout_hash, shards=(exported,))
+    cut = FullParameterChunkedCut(
+        policy_version=exported.policy_version,
+        local_step_generation=exported.local_step_generation,
+        parameter_layout_hash=exported.parameter_layout_hash,
+        shards=(exported,),
+    )
     fragments, refs = list(exported.fragments), [list(row) for row in exported.chunk_refs]
     for index, descriptor in enumerate(exported.fragments):
         values = replaced.get(descriptor.fragment_id)
         if values is not None:
             payload = torch.tensor(values, dtype=torch.float32).numpy().tobytes()
             fragments[index], refs[index] = store_full_parameter_fragment_payload(
-                cut, descriptor.fragment_id, payload, ray_module=ray)
-    return replace(exported, policy_version=policy_version, local_step_generation=0,
-                   fragments=tuple(fragments), chunk_refs=refs)
+                cut, descriptor.fragment_id, payload, ray_module=ray
+            )
+    return replace(
+        exported, policy_version=policy_version, local_step_generation=0, fragments=tuple(fragments), chunk_refs=refs
+    )
 
 
 def _apply(actor, target, ray, token, *, skip):
     before = ray.gets
-    count = prepare_full_parameter_chunked_shard(actor, target, commit_token=token, ray_module=ray,
-                                                 skip_resident=skip)
+    count = prepare_full_parameter_chunked_shard(actor, target, commit_token=token, ray_module=ray, skip_resident=skip)
     assert commit_prepared_full_parameter_shard(actor, commit_token=token, ray_module=ray) == count
     assert finalize_full_parameter_commit(actor, commit_token=token) == count
     return count, ray.gets - before
@@ -200,8 +204,13 @@ def test_parallel_export_hashes_match_the_serial_definition(monkeypatch):
         for chunk, ref in zip(descriptor.chunks, refs, strict=True):
             value = ray.objects[ref]
             assert chunk.payload_hash == fps._chunk_hash(
-                descriptor.fragment_id, chunk.chunk_index, chunk.flat_offset, value,
-                parameter_layout_hash=exported.parameter_layout_hash, plan_hash=exported.plan_hash)
+                descriptor.fragment_id,
+                chunk.chunk_index,
+                chunk.flat_offset,
+                value,
+                parameter_layout_hash=exported.parameter_layout_hash,
+                plan_hash=exported.plan_hash,
+            )
             digest.update(fps._tensor_bytes(value))
         assert descriptor.payload_hash == digest.hexdigest()
 

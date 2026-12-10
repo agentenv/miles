@@ -559,7 +559,9 @@ def _classification_value_loss(
     probs = log_probs.exp()
     reported_loss = {
         "value_loss": loss.clone().detach(),
-        "value_accuracy": sum_of_sample_mean((raw_logits.argmax(dim=-1) == target_dist.argmax(dim=-1)).float()).detach(),
+        "value_accuracy": sum_of_sample_mean(
+            (raw_logits.argmax(dim=-1) == target_dist.argmax(dim=-1)).float()
+        ).detach(),
         "value_entropy": sum_of_sample_mean(-(probs * log_probs).sum(dim=-1)).detach(),
         "value_confidence": sum_of_sample_mean(probs.max(dim=-1).values).detach(),
     }

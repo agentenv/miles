@@ -95,14 +95,28 @@ class FullParameterTopology:
 
     def __post_init__(self) -> None:
         for prefix in ("tp", "pp", "ep", "cp", "dp"):
-            rank = getattr(self, f"{prefix}_rank")  # config-access-exempt: attribute selected at runtime from field name
-            size = getattr(self, f"{prefix}_size")  # config-access-exempt: attribute selected at runtime from field name
-            if isinstance(rank, bool) or not isinstance(rank, int) or isinstance(size, bool) or not isinstance(size, int) or size < 1 or not 0 <= rank < size:
+            rank = getattr(
+                self, f"{prefix}_rank"
+            )  # config-access-exempt: attribute selected at runtime from field name
+            size = getattr(
+                self, f"{prefix}_size"
+            )  # config-access-exempt: attribute selected at runtime from field name
+            if (
+                isinstance(rank, bool)
+                or not isinstance(rank, int)
+                or isinstance(size, bool)
+                or not isinstance(size, int)
+                or size < 1
+                or not 0 <= rank < size
+            ):
                 raise ValueError(f"invalid {prefix} topology coordinates")
 
     @property
     def shard_id(self) -> str:
-        return ".".join(f"{prefix}{getattr(self, f'{prefix}_rank')}-of-{getattr(self, f'{prefix}_size')}" for prefix in ("tp", "pp", "ep", "cp", "dp"))  # config-access-exempt: attribute selected at runtime from field name
+        return ".".join(
+            f"{prefix}{getattr(self, f'{prefix}_rank')}-of-{getattr(self, f'{prefix}_size')}"
+            for prefix in ("tp", "pp", "ep", "cp", "dp")
+        )  # config-access-exempt: attribute selected at runtime from field name
 
 
 @dataclass(frozen=True, order=True)
@@ -143,9 +157,17 @@ class FullParameterShardState:
     local_step_generation: int = 0
 
     def __post_init__(self) -> None:
-        if isinstance(self.policy_version, bool) or not isinstance(self.policy_version, int) or self.policy_version < 0:
+        if (
+            isinstance(self.policy_version, bool)
+            or not isinstance(self.policy_version, int)
+            or self.policy_version < 0
+        ):
             raise ValueError("full-parameter policy version must be non-negative")
-        if isinstance(self.local_step_generation, bool) or not isinstance(self.local_step_generation, int) or self.local_step_generation < 0:
+        if (
+            isinstance(self.local_step_generation, bool)
+            or not isinstance(self.local_step_generation, int)
+            or self.local_step_generation < 0
+        ):
             raise ValueError("full-parameter local-step generation must be non-negative")
         if not _SHA256.fullmatch(self.layout_hash):
             raise ValueError("full-parameter layout hash must be a lowercase SHA256")
@@ -277,7 +299,9 @@ class FullParameterReplication:
                 raise ValueError(f"full-parameter {name.replace('_', ' ')} do not contain this rank")
 
     def ranks_for(self, name: str, parameter: torch.Tensor) -> tuple[int, ...]:
-        if getattr(parameter, "allreduce", True):  # config-access-exempt: allreduce is optional expert-parallel tensor metadata
+        if getattr(
+            parameter, "allreduce", True
+        ):  # config-access-exempt: allreduce is optional expert-parallel tensor metadata
             return self.dense_ranks
         if self.expert_ranks is None:
             raise RuntimeError(f"{name!r} is an expert parameter but Megatron has no expert data-parallel group")
@@ -300,8 +324,13 @@ class FullParameterHolding:
     def __post_init__(self) -> None:
         if not _PARAMETER_NAME.fullmatch(self.name) or "::" in self.name:
             raise ValueError(f"invalid full-parameter name: {self.name!r}")
-        if not isinstance(self.shape, tuple) or not self.shape or any(
-            isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0 for dimension in self.shape
+        if (
+            not isinstance(self.shape, tuple)
+            or not self.shape
+            or any(
+                isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0
+                for dimension in self.shape
+            )
         ):
             raise ValueError(f"invalid shape for full-parameter holding {self.name!r}")
         _validate_non_negative_integer(self.owner_rank, "owner rank")
@@ -331,15 +360,24 @@ class FullParameterPartition:
     def __post_init__(self) -> None:
         if not _PARAMETER_NAME.fullmatch(self.name) or "::" in self.name:
             raise ValueError(f"invalid full-parameter name: {self.name!r}")
-        if not isinstance(self.shape, tuple) or not self.shape or any(
-            isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0 for dimension in self.shape
+        if (
+            not isinstance(self.shape, tuple)
+            or not self.shape
+            or any(
+                isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0
+                for dimension in self.shape
+            )
         ):
             raise ValueError(f"invalid shape for full-parameter partition {self.name!r}")
         if self.partition_dim is None:
             if self.partition_sizes:
                 raise ValueError(f"{self.name!r} has partition sizes but no partition dimension")
             return
-        if isinstance(self.partition_dim, bool) or not isinstance(self.partition_dim, int) or not 0 <= self.partition_dim < len(self.shape):
+        if (
+            isinstance(self.partition_dim, bool)
+            or not isinstance(self.partition_dim, int)
+            or not 0 <= self.partition_dim < len(self.shape)
+        ):
             raise ValueError(f"invalid partition dimension of {self.name!r}")
         if (
             not self.partition_sizes
@@ -373,15 +411,30 @@ class FullParameterPartitionReport:
             raise ValueError(f"invalid full-parameter role: {self.role!r}")
         _validate_non_negative_integer(self.global_rank, "global rank")
         for name in ("dense_ranks", "tensor_parallel_ranks"):
-            if self.global_rank not in _validate_rank_tuple(getattr(self, name), name.replace("_", " ")):  # config-access-exempt: attribute selected at runtime from field name
+            if self.global_rank not in _validate_rank_tuple(
+                getattr(self, name), name.replace("_", " ")
+            ):  # config-access-exempt: attribute selected at runtime from field name
                 raise ValueError(f"full-parameter {name.replace('_', ' ')} do not contain this rank")
-        if self.expert_ranks is not None and self.global_rank not in _validate_rank_tuple(self.expert_ranks, "expert ranks"):
+        if self.expert_ranks is not None and self.global_rank not in _validate_rank_tuple(
+            self.expert_ranks, "expert ranks"
+        ):
             raise ValueError("full-parameter expert ranks do not contain this rank")
-        if len(self.tensor_parallel_ranks) != self.topology.tp_size or self.tensor_parallel_ranks[self.topology.tp_rank] != self.global_rank:
+        if (
+            len(self.tensor_parallel_ranks) != self.topology.tp_size
+            or self.tensor_parallel_ranks[self.topology.tp_rank] != self.global_rank
+        ):
             raise ValueError("full-parameter tensor-parallel ranks disagree with the topology")
-        if isinstance(self.expert_tensor_parallel_size, bool) or not isinstance(self.expert_tensor_parallel_size, int) or self.expert_tensor_parallel_size < 1:
+        if (
+            isinstance(self.expert_tensor_parallel_size, bool)
+            or not isinstance(self.expert_tensor_parallel_size, int)
+            or self.expert_tensor_parallel_size < 1
+        ):
             raise ValueError("full-parameter expert tensor-parallel size is malformed")
-        if not self.parameters or self.parameters != tuple(sorted(self.parameters)) or len({item.name for item in self.parameters}) != len(self.parameters):
+        if (
+            not self.parameters
+            or self.parameters != tuple(sorted(self.parameters))
+            or len({item.name for item in self.parameters}) != len(self.parameters)
+        ):
             raise ValueError("full-parameter partition report is not canonical")
 
 
@@ -426,11 +479,15 @@ class FullParameterShardManifest:
         if self.sharded_masters and not self.replicated_holdings():
             raise ValueError("full-parameter manifest has sharded masters but no data-parallel replica")
         if self.holdings:
-            if self.holdings != tuple(sorted(self.holdings)) or len({holding.name for holding in self.holdings}) != len(self.holdings):
+            if self.holdings != tuple(sorted(self.holdings)) or len(
+                {holding.name for holding in self.holdings}
+            ) != len(self.holdings):
                 raise ValueError("full-parameter manifest holdings are not canonical")
             if any(self.global_rank not in holding.replica_ranks for holding in self.holdings):
                 raise ValueError("full-parameter manifest holds a parameter outside its replica group")
-            owned = {holding.name: holding.shape for holding in self.holdings if holding.owner_rank == self.global_rank}
+            owned = {
+                holding.name: holding.shape for holding in self.holdings if holding.owner_rank == self.global_rank
+            }
             if owned != {spec.name: spec.shape for spec in self.specs}:
                 raise ValueError("full-parameter manifest specs differ from its owned holdings")
 
@@ -484,13 +541,19 @@ class FullParameterFragmentPlan:
         """``(wire_name, start, stop)`` flat element range of every member."""
 
         if self.flat_ranges:
-            return tuple((name, start, stop) for name, (start, stop) in zip(self.wire_names, self.flat_ranges, strict=True))
+            return tuple(
+                (name, start, stop) for name, (start, stop) in zip(self.wire_names, self.flat_ranges, strict=True)
+            )
         return tuple((name, 0, numel_by_name[name]) for name in self.wire_names)
 
     def identity(self) -> dict[str, object]:
         """Hash payload; a plan without split parameters keeps its old bytes."""
 
-        payload: dict[str, object] = {"fragment_id": self.fragment_id, "wire_names": list(self.wire_names), "numel": self.numel}
+        payload: dict[str, object] = {
+            "fragment_id": self.fragment_id,
+            "wire_names": list(self.wire_names),
+            "numel": self.numel,
+        }
         if self.flat_ranges:
             payload["flat_ranges"] = [list(item) for item in self.flat_ranges]
         return payload
@@ -514,7 +577,9 @@ class FullParameterOwnerFragmentPlan:
     def __post_init__(self) -> None:
         if not _SHA256.fullmatch(self.parameter_layout_hash):
             raise ValueError("full-parameter global layout hash is malformed")
-        if not self.fragments or self.fragments != tuple(sorted(self.fragments, key=lambda fragment: fragment.fragment_id)):
+        if not self.fragments or self.fragments != tuple(
+            sorted(self.fragments, key=lambda fragment: fragment.fragment_id)
+        ):
             raise ValueError("full-parameter owner fragments are not canonical")
         fragment_ids = [fragment.fragment_id for fragment in self.fragments]
         if len(set(fragment_ids)) != len(fragment_ids):
@@ -569,7 +634,14 @@ class FullParameterFragmentDescriptor:
     chunks: tuple[FullParameterChunkDescriptor, ...]
 
     def __post_init__(self) -> None:
-        if isinstance(self.fragment_id, bool) or not isinstance(self.fragment_id, int) or self.fragment_id < 0 or isinstance(self.numel, bool) or not isinstance(self.numel, int) or self.numel < 1:
+        if (
+            isinstance(self.fragment_id, bool)
+            or not isinstance(self.fragment_id, int)
+            or self.fragment_id < 0
+            or isinstance(self.numel, bool)
+            or not isinstance(self.numel, int)
+            or self.numel < 1
+        ):
             raise ValueError("full-parameter fragment descriptor is malformed")
         if not _SHA256.fullmatch(self.payload_hash):
             raise ValueError("full-parameter fragment hash is malformed")
@@ -606,7 +678,9 @@ class FullParameterChunkedShardState:
             raise ValueError("full-parameter global layout hash is malformed")
         if not _SHA256.fullmatch(self.plan_hash):
             raise ValueError("full-parameter owner plan hash is malformed")
-        if not self.fragments or self.fragments != tuple(sorted(self.fragments, key=lambda fragment: fragment.fragment_id)):
+        if not self.fragments or self.fragments != tuple(
+            sorted(self.fragments, key=lambda fragment: fragment.fragment_id)
+        ):
             raise ValueError("full-parameter shard fragments are not canonical")
         if len({fragment.fragment_id for fragment in self.fragments}) != len(self.fragments):
             raise ValueError("full-parameter shard has duplicate fragments")
@@ -686,7 +760,11 @@ class FullParameterCommitStatus:
         if self.status not in {"ABSENT", "PREPARED", "COMMITTING", "COMMITTED", "FINALIZED"}:
             raise ValueError("full-parameter commit status is invalid")
         _validate_non_negative_integer(self.policy_version, "policy version")
-        if isinstance(self.parameter_tensor_count, bool) or not isinstance(self.parameter_tensor_count, int) or self.parameter_tensor_count < 0:
+        if (
+            isinstance(self.parameter_tensor_count, bool)
+            or not isinstance(self.parameter_tensor_count, int)
+            or self.parameter_tensor_count < 0
+        ):
             raise ValueError("full-parameter commit parameter count is invalid")
         if not _SHA256.fullmatch(self.state_identity_hash):
             raise ValueError("full-parameter commit state identity is malformed")
@@ -754,15 +832,27 @@ def _resolve_master(
     ``full_parameter_sharded_masters`` instead.
     """
 
-    sharded = bool(getattr(parameter, "main_param_sharded", False))  # config-access-exempt: main_param_sharded is optional backend-attached tensor metadata
-    owned = getattr(parameter, "main_param", None)  # config-access-exempt: main_param is optional backend-attached tensor metadata
+    sharded = bool(
+        getattr(parameter, "main_param_sharded", False)
+    )  # config-access-exempt: main_param_sharded is optional backend-attached tensor metadata
+    owned = getattr(
+        parameter, "main_param", None
+    )  # config-access-exempt: main_param is optional backend-attached tensor metadata
     fp32 = owned
     if owned is None:
-        distributed = optimizer_owned_parameter_ids.distributed_masters if isinstance(optimizer_owned_parameter_ids, _OptimizerOwnedParameters) else {}
+        distributed = (
+            optimizer_owned_parameter_ids.distributed_masters
+            if isinstance(optimizer_owned_parameter_ids, _OptimizerOwnedParameters)
+            else {}
+        )
         if id(parameter) in distributed:
             owned, fp32 = distributed[id(parameter)]
             sharded = True
-        elif parameter.dtype == torch.float32 and optimizer_owned_parameter_ids is not None and id(parameter) in optimizer_owned_parameter_ids:
+        elif (
+            parameter.dtype == torch.float32
+            and optimizer_owned_parameter_ids is not None
+            and id(parameter) in optimizer_owned_parameter_ids
+        ):
             # Megatron keeps parameters such as Qwen3.5 ``A_log`` natively in
             # FP32 and places that same object directly in the base optimizer.
             owned = fp32 = parameter
@@ -849,18 +939,19 @@ def full_parameter_replication() -> FullParameterReplication:
 
     if not dist.is_available() or not dist.is_initialized():
         return FullParameterReplication(global_rank=0, dense_ranks=(0,), expert_ranks=(0,))
-    from megatron.core import mpu
+    from miles.backends.training_utils.parallel import get_parallel_state
 
     def ranks(group) -> tuple[int, ...]:
         return tuple(int(rank) for rank in dist.get_process_group_ranks(group))
 
+    state = get_parallel_state()
     try:
-        expert_ranks = ranks(mpu.get_expert_data_parallel_group())
+        expert_ranks = ranks(state.edp.group) if state.edp is not None and state.edp.group is not None else None
     except (AssertionError, RuntimeError):  # Megatron built no expert groups
         expert_ranks = None
     return FullParameterReplication(
         global_rank=int(dist.get_rank()),
-        dense_ranks=ranks(mpu.get_data_parallel_group(with_context_parallel=True)),
+        dense_ranks=ranks(state.intra_dp_cp.group),
         expert_ranks=expert_ranks,
     )
 
@@ -889,7 +980,6 @@ def _replica_owners(
             load[index] += numel
             owners[name] = (ranks[index], ranks)
     return owners
-
 
 
 def _installed_owners(
@@ -958,13 +1048,19 @@ def _local_layout(
     for name, parameter in ordered:
         if not isinstance(parameter, torch.nn.Parameter):
             raise TypeError(f"{name!r} is not a trainable parameter")
-    owners = _replica_owners(ordered, replication) if owner_map is None else _installed_owners(ordered, replication, owner_map)
+    owners = (
+        _replica_owners(ordered, replication)
+        if owner_map is None
+        else _installed_owners(ordered, replication, owner_map)
+    )
     ranges = sharded.master_ranges(ordered, replication, optimizer_owned_parameter_ids)
     specs, masters, holdings, replica_masters = [], {}, [], {}
     for name, parameter in ordered:
         # A sharded master has the parameter's shape (it is a range of it).
-        master = None if ranges is not None else _master_parameter(
-            parameter, name, optimizer_owned_parameter_ids=optimizer_owned_parameter_ids
+        master = (
+            None
+            if ranges is not None
+            else _master_parameter(parameter, name, optimizer_owned_parameter_ids=optimizer_owned_parameter_ids)
         )
         shape = tuple(int(dimension) for dimension in (parameter if master is None else master).shape)
         owner, ranks = owners[name]
@@ -1028,7 +1124,12 @@ def _validate_commit_token(commit_token: object) -> str:
 
 
 def _validate_chunk_byte_limit(max_chunk_bytes: object) -> int:
-    if isinstance(max_chunk_bytes, bool) or not isinstance(max_chunk_bytes, int) or max_chunk_bytes < _FP32_BYTES or max_chunk_bytes >= FULL_PARAMETER_MAX_CHUNK_BYTES:
+    if (
+        isinstance(max_chunk_bytes, bool)
+        or not isinstance(max_chunk_bytes, int)
+        or max_chunk_bytes < _FP32_BYTES
+        or max_chunk_bytes >= FULL_PARAMETER_MAX_CHUNK_BYTES
+    ):
         raise ValueError("full-parameter chunk bytes must be in [4, 1 GiB)")
     return max_chunk_bytes // _FP32_BYTES
 
@@ -1065,7 +1166,9 @@ def validate_full_parameter_chunked_shard_state(
     )
     if not _SHA256.fullmatch(state.parameter_layout_hash) or not _SHA256.fullmatch(state.plan_hash):
         raise ValueError("full-parameter chunked shard identity is malformed")
-    if not state.fragments or state.fragments != tuple(sorted(state.fragments, key=lambda fragment: fragment.fragment_id)):
+    if not state.fragments or state.fragments != tuple(
+        sorted(state.fragments, key=lambda fragment: fragment.fragment_id)
+    ):
         raise ValueError("full-parameter shard fragments are not canonical")
     for fragment in state.fragments:
         FullParameterFragmentDescriptor(
@@ -1255,6 +1358,8 @@ def forget_full_parameter_resident_fragments(actor) -> None:
 
     full_parameter_rank_state(actor).resident = None
     full_parameter_rank_state(actor).replica_resident = None
+
+
 def _record_resident_fragments(
     actor,
     *,
@@ -1404,7 +1509,14 @@ def validate_full_parameter_shard_state(
         raise ValueError("full-parameter state layout hash changed")
     for spec in state.specs:
         tensor = state.tensors[spec.wire_name]
-        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu" or tensor.dtype != torch.float32 or not tensor.is_contiguous() or tuple(tensor.shape) != spec.shape or not _all_finite(tensor):
+        if (
+            not isinstance(tensor, torch.Tensor)
+            or tensor.device.type != "cpu"
+            or tensor.dtype != torch.float32
+            or not tensor.is_contiguous()
+            or tuple(tensor.shape) != spec.shape
+            or not _all_finite(tensor)
+        ):
             raise ValueError(f"malformed full-parameter tensor {spec.wire_name!r}")
     return state
 
@@ -1526,9 +1638,7 @@ def require_full_parameter_actor(args, action: str) -> None:
             raise RuntimeError("--full-parameter-lora-hybrid requires a LoRA actor (--lora-rank > 0)")
         return
     if not hybrid:
-        raise RuntimeError(
-            f"full-parameter DiLoCo cannot {action} a LoRA actor without --full-parameter-lora-hybrid"
-        )
+        raise RuntimeError(f"full-parameter DiLoCo cannot {action} a LoRA actor without --full-parameter-lora-hybrid")
     if args.lora_base_cpu_backup:
         raise RuntimeError("--full-parameter-lora-hybrid is incompatible with --lora-base-cpu-backup")
 
@@ -1574,7 +1684,9 @@ def _optimizer_owned_parameter_ids(optimizer) -> frozenset[int]:
     bases = _optimizer_bases(optimizer)
     owned: set[int] = set()
     for base in bases:
-        groups = getattr(base, "param_groups", None)  # config-access-exempt: base optimizers are duck-typed torch optimizers
+        groups = getattr(
+            base, "param_groups", None
+        )  # config-access-exempt: base optimizers are duck-typed torch optimizers
         if not isinstance(groups, list):
             raise RuntimeError("full-parameter optimizer has no parameter groups")
         for group in groups:
@@ -1594,7 +1706,9 @@ def _optimizer_owned_parameter_ids(optimizer) -> frozenset[int]:
         owned,
         _distributed_masters(optimizer),
         distributed_views=_distributed_views(optimizer),
-        hybrid_copies=any(getattr(base, "param_to_inner_param", None) for base in bases),  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
+        hybrid_copies=any(
+            getattr(base, "param_to_inner_param", None) for base in bases
+        ),  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
     )
 
 
@@ -1610,10 +1724,14 @@ def _optimizer_wrappers(optimizer) -> tuple[object, ...]:
     own; it carries no state, so every traversal skips it.
     """
 
-    wrappers = getattr(optimizer, "chained_optimizers", None)  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
+    wrappers = getattr(
+        optimizer, "chained_optimizers", None
+    )  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
     children = tuple((optimizer,) if wrappers is None else wrappers)
     _log_optimizer_layout(children)
-    return tuple(child for child in children if not getattr(child, "is_stub_optimizer", False))  # config-access-exempt: is_stub_optimizer exists only on Megatron optimizer wrappers
+    return tuple(
+        child for child in children if not getattr(child, "is_stub_optimizer", False)
+    )  # config-access-exempt: is_stub_optimizer exists only on Megatron optimizer wrappers
 
 
 def _log_optimizer_layout(children: tuple[object, ...]) -> None:
@@ -1621,7 +1739,9 @@ def _log_optimizer_layout(children: tuple[object, ...]) -> None:
         (
             type(child).__name__,
             bool(getattr(child, "is_stub_optimizer", False)),  # config-access-exempt: Megatron wrapper flag
-            len(getattr(getattr(child, "optimizer", child), "param_groups", None) or ()),  # config-access-exempt: duck-typed torch optimizer
+            len(
+                getattr(getattr(child, "optimizer", child), "param_groups", None) or ()
+            ),  # config-access-exempt: duck-typed torch optimizer
         )
         for child in children
     )
@@ -1635,8 +1755,12 @@ def _log_optimizer_layout(children: tuple[object, ...]) -> None:
 
 
 def _paired_groups(wrapper, model_attribute: str, shard_attribute: str):
-    model_groups = getattr(wrapper, model_attribute, None)  # config-access-exempt: distributed-optimizer group attribute selected by name
-    shard_groups = getattr(wrapper, shard_attribute, None)  # config-access-exempt: distributed-optimizer group attribute selected by name
+    model_groups = getattr(
+        wrapper, model_attribute, None
+    )  # config-access-exempt: distributed-optimizer group attribute selected by name
+    shard_groups = getattr(
+        wrapper, shard_attribute, None
+    )  # config-access-exempt: distributed-optimizer group attribute selected by name
     if model_groups is None and shard_groups is None:
         return
     if model_groups is None or shard_groups is None:
@@ -1658,9 +1782,13 @@ def _distributed_masters(optimizer) -> dict[int, tuple[torch.Tensor, torch.Tenso
     for wrapper in _optimizer_wrappers(optimizer):
         for model_param, shard in _paired_groups(wrapper, "model_fp32_groups", "shard_fp32_groups"):
             add(model_param, (shard, shard))
-        inner = getattr(getattr(wrapper, "optimizer", None), "param_to_inner_param", None)  # config-access-exempt: param_to_inner_param exists only on a HybridDeviceOptimizer base
+        inner = getattr(
+            getattr(wrapper, "optimizer", None), "param_to_inner_param", None
+        )  # config-access-exempt: param_to_inner_param exists only on a HybridDeviceOptimizer base
         for model_param, shard in _paired_groups(wrapper, "model_float16_groups", "shard_float16_groups"):
-            if getattr(model_param, "main_param", None) is not None:  # config-access-exempt: main_param is optional backend-attached tensor metadata
+            if (
+                getattr(model_param, "main_param", None) is not None
+            ):  # config-access-exempt: main_param is optional backend-attached tensor metadata
                 continue  # read through main_param
             fp32 = None if inner is None or shard is None else inner.get(shard)
             if fp32 is not None and fp32.dtype == torch.float32:
@@ -1679,11 +1807,15 @@ def _distributed_views(optimizer) -> dict[int, tuple[torch.Tensor | None, torch.
 
     views: dict[int, tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]] = {}
     for wrapper in _optimizer_wrappers(optimizer):
-        inner = getattr(getattr(wrapper, "optimizer", None), "param_to_inner_param", None) or {}  # config-access-exempt: param_to_inner_param exists only on a HybridDeviceOptimizer base
+        inner = (
+            getattr(getattr(wrapper, "optimizer", None), "param_to_inner_param", None) or {}
+        )  # config-access-exempt: param_to_inner_param exists only on a HybridDeviceOptimizer base
         for model_param, view in _paired_groups(wrapper, "model_fp32_groups", "shard_fp32_groups"):
             views[id(model_param)] = (view, view, view)
         for model_param, view in _paired_groups(wrapper, "model_float16_groups", "shard_float16_groups"):
-            main = getattr(model_param, "main_param", None)  # config-access-exempt: main_param is optional backend-attached tensor metadata
+            main = getattr(
+                model_param, "main_param", None
+            )  # config-access-exempt: main_param is optional backend-attached tensor metadata
             if main is not None:
                 views[id(model_param)] = (view, main, main)
             else:
@@ -1713,7 +1845,9 @@ def _propagate_master_writes(actor, *, owned_ids: frozenset[int] | set[int] | No
 
     pairs = 0
     for base in _optimizer_bases(actor.optimizer):
-        inner = getattr(base, "param_to_inner_param", None)  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
+        inner = getattr(
+            base, "param_to_inner_param", None
+        )  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
         if inner is None:
             continue
         for owned, copy in inner.items():
@@ -1732,7 +1866,9 @@ def _propagate_master_writes(actor, *, owned_ids: frozenset[int] | set[int] | No
 def _optimizer_bases(optimizer) -> tuple[object, ...]:
     bases = []
     for wrapper in _optimizer_wrappers(optimizer):
-        base = getattr(wrapper, "optimizer", wrapper)  # config-access-exempt: Megatron optimizer wrappers expose .optimizer; a bare torch optimizer is its own base
+        base = getattr(
+            wrapper, "optimizer", wrapper
+        )  # config-access-exempt: Megatron optimizer wrappers expose .optimizer; a bare torch optimizer is its own base
         if any(base is existing for existing in bases):
             raise RuntimeError("full-parameter optimizer base is duplicated")
         bases.append(base)
@@ -1776,11 +1912,12 @@ def _tensor_parallel_ranks() -> tuple[tuple[int, ...], int]:
 
     if not dist.is_available() or not dist.is_initialized():
         return (0,), 1
-    from megatron.core import mpu
+    from miles.backends.training_utils.parallel import get_parallel_state
 
-    ranks = tuple(int(rank) for rank in dist.get_process_group_ranks(mpu.get_tensor_model_parallel_group()))
+    state = get_parallel_state()
+    ranks = tuple(int(rank) for rank in dist.get_process_group_ranks(state.tp.group))
     try:
-        expert_tp = int(mpu.get_expert_tensor_parallel_world_size())
+        expert_tp = int(state.etp.size) if state.etp is not None else 1
     except (AssertionError, RuntimeError, AttributeError):  # no expert groups
         expert_tp = 1
     return ranks, expert_tp
@@ -1795,13 +1932,23 @@ def _parameter_partition(name: str, parameter: torch.nn.Parameter, *, gated: boo
     factory), so its local rows are two blocks."""
 
     shape = tuple(int(dimension) for dimension in parameter.shape)
-    expert = not bool(getattr(parameter, "allreduce", True))  # config-access-exempt: allreduce is optional expert-parallel tensor metadata
-    if expert or not bool(getattr(parameter, "tensor_model_parallel", False)):  # config-access-exempt: tensor_model_parallel is optional tensor-parallel metadata
+    expert = not bool(
+        getattr(parameter, "allreduce", True)
+    )  # config-access-exempt: allreduce is optional expert-parallel tensor metadata
+    if expert or not bool(
+        getattr(parameter, "tensor_model_parallel", False)
+    ):  # config-access-exempt: tensor_model_parallel is optional tensor-parallel metadata
         return FullParameterPartition(name=name, shape=shape, expert=expert)
-    if int(getattr(parameter, "partition_stride", 1)) != 1:  # config-access-exempt: partition_stride is optional tensor-parallel metadata
+    if (
+        int(getattr(parameter, "partition_stride", 1)) != 1
+    ):  # config-access-exempt: partition_stride is optional tensor-parallel metadata
         raise RuntimeError(f"{name!r} has a strided tensor-parallel partition; a shape-free layout needs stride 1")
-    dim = int(getattr(parameter, "partition_dim", 0))  # config-access-exempt: partition_dim is optional tensor-parallel metadata
-    sizes = getattr(parameter, "partition_sizes", None)  # config-access-exempt: partition_sizes is optional Mamba tensor-parallel metadata
+    dim = int(
+        getattr(parameter, "partition_dim", 0)
+    )  # config-access-exempt: partition_dim is optional tensor-parallel metadata
+    sizes = getattr(
+        parameter, "partition_sizes", None
+    )  # config-access-exempt: partition_sizes is optional Mamba tensor-parallel metadata
     if sizes is None and gated and dim == 0 and name.endswith("linear_fc1.weight") and shape[0] % 2 == 0:
         sizes = (shape[0] // 2, shape[0] // 2)
     sizes = (shape[dim],) if sizes is None else tuple(int(size) for size in sizes)
@@ -1857,9 +2004,15 @@ def install_full_parameter_owner_map(
         str(name): (int(owner), tuple(int(rank) for rank in writers)) for name, (owner, writers) in owner_map.items()
     }
     named_parameters, _optimizer_owned = _actor_parameter_context(actor)
-    _installed_owners(tuple(sorted(named_parameters, key=lambda value: value[0])), full_parameter_replication(), normalized)
+    _installed_owners(
+        tuple(sorted(named_parameters, key=lambda value: value[0])), full_parameter_replication(), normalized
+    )
     installed = full_parameter_rank_state(actor).owner_map
-    if installed is not None and installed != normalized and full_parameter_rank_state(actor).fragment_plan is not None:
+    if (
+        installed is not None
+        and installed != normalized
+        and full_parameter_rank_state(actor).fragment_plan is not None
+    ):
         raise RuntimeError("full-parameter owners cannot change after the fragment plan is installed")
     full_parameter_rank_state(actor).owner_map = normalized
     return len(normalized)
@@ -2176,7 +2329,9 @@ def _optimizer_owned_names(
     }
 
 
-def _local_spec(role: str, topology: FullParameterTopology, name: str, parameter: torch.Tensor) -> FullParameterShardSpec:
+def _local_spec(
+    role: str, topology: FullParameterTopology, name: str, parameter: torch.Tensor
+) -> FullParameterShardSpec:
     shape = tuple(int(dimension) for dimension in parameter.shape)
     return FullParameterShardSpec(role, topology.shard_id, name, shape, "float32", math.prod(shape))
 
@@ -2330,7 +2485,9 @@ def _require_full_parameter_tracking(actor) -> tuple[int, int, int, int]:
     if exported > generation:
         raise RuntimeError("full-parameter exported generation is ahead of local progress")
     last_rollout = full_parameter_rank_state(actor).last_local_rollout_id
-    if last_rollout is not None and (isinstance(last_rollout, bool) or not isinstance(last_rollout, int) or last_rollout < 0):
+    if last_rollout is not None and (
+        isinstance(last_rollout, bool) or not isinstance(last_rollout, int) or last_rollout < 0
+    ):
         raise RuntimeError("full-parameter local rollout progress is unavailable")
     return installed, generation, exported, anchor
 
@@ -2376,11 +2533,25 @@ def record_full_parameter_local_step(
     if previous_receipt is not None:
         if not isinstance(previous_receipt, FullParameterLocalStepReceipt):
             raise RuntimeError("full-parameter local-step journal is malformed")
-        if previous_receipt.base_policy_version == base_policy_version and previous_receipt.rollout_id == rollout_id and previous_receipt.role == role:
-            if generation != previous_receipt.local_step_generation or previous_rollout != rollout_id or _scheduler_num_steps(actor) != previous_receipt.scheduler_end_steps:
+        if (
+            previous_receipt.base_policy_version == base_policy_version
+            and previous_receipt.rollout_id == rollout_id
+            and previous_receipt.role == role
+        ):
+            if (
+                generation != previous_receipt.local_step_generation
+                or previous_rollout != rollout_id
+                or _scheduler_num_steps(actor) != previous_receipt.scheduler_end_steps
+            ):
                 raise RuntimeError("full-parameter local-step journal disagrees with actor")
             return previous_receipt
-    if isinstance(rollout_id, bool) or not isinstance(rollout_id, int) or rollout_id < 0 or actor._last_rollout_id != rollout_id or (previous_rollout is not None and rollout_id <= previous_rollout):
+    if (
+        isinstance(rollout_id, bool)
+        or not isinstance(rollout_id, int)
+        or rollout_id < 0
+        or actor._last_rollout_id != rollout_id
+        or (previous_rollout is not None and rollout_id <= previous_rollout)
+    ):
         raise RuntimeError("full-parameter local step has invalid rollout progress")
     optimizer_steps, scheduler_increment = _optimizer_steps_per_local_round(
         actor,
@@ -2526,7 +2697,9 @@ def _resolve_ray_module(ray_module):
         import ray as ray_module
 
     for name in ("put", "get"):
-        if not callable(getattr(ray_module, name, None)):  # config-access-exempt: ray may be an in-process stand-in lacking put/get
+        if not callable(
+            getattr(ray_module, name, None)
+        ):  # config-access-exempt: ray may be an in-process stand-in lacking put/get
             raise TypeError(f"full-parameter Ray module has no {name} operation")
     return ray_module
 
@@ -2566,7 +2739,9 @@ def put_full_parameter_chunk(ray_module, value: torch.Tensor):
     real Ray module (``MILES_FULL_PARAMETER_ZERO_COPY_CHUNKS=0`` keeps the
     tensor pickling).  An in-process stand-in stores the tensor itself."""
 
-    if getattr(ray_module, "__name__", None) == "ray" and os.environ.get(_ZERO_COPY_ENV, "1") != "0":  # config-access-exempt: ray may be a test double without __name__
+    if (
+        getattr(ray_module, "__name__", None) == "ray" and os.environ.get(_ZERO_COPY_ENV, "1") != "0"
+    ):  # config-access-exempt: ray may be a test double without __name__
         return ray_module.put(_ObjectStoreChunk(value))
     return ray_module.put(value)
 
@@ -2580,7 +2755,14 @@ def _validate_cpu_chunk(
     parameter_layout_hash: str,
     plan_hash: str,
 ) -> torch.Tensor:
-    if not isinstance(value, torch.Tensor) or value.device.type != "cpu" or value.dtype != torch.float32 or value.ndim != 1 or not value.is_contiguous() or value.numel() != descriptor.numel:
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.device.type != "cpu"
+        or value.dtype != torch.float32
+        or value.ndim != 1
+        or not value.is_contiguous()
+        or value.numel() != descriptor.numel
+    ):
         raise ValueError("full-parameter Ray chunk is malformed")
     if verify_values:
         if not _all_finite(value):
@@ -3128,6 +3310,7 @@ def full_parameter_master_contributions(
     whole masters there is nothing to contribute and ``requests`` must be empty."""
 
     from miles.backends.megatron_utils import full_parameter_replicas as replicas  # import cycle
+
     require_full_parameter_actor(actor.args, "contribute")
     assert_full_parameter_boundary_clear(actor)
     _validate_scheduler_tracking_congruence(actor, role=role)
@@ -3210,7 +3393,9 @@ def materialize_full_parameter_fragments(
         return ()
     started = time.monotonic()
     ray_module = _resolve_ray_module(ray_module)
-    plan, manifest, _replica_plan, named_parameters, optimizer_owned, layout = _require_installed_layout(actor, role=role)
+    plan, manifest, _replica_plan, named_parameters, optimizer_owned, layout = _require_installed_layout(
+        actor, role=role
+    )
     _validate_chunked_shard_against_plan(state, plan, manifest)
     descriptors = {descriptor.fragment_id: descriptor for descriptor in state.fragments}
     fragments = {fragment.fragment_id: fragment for fragment in plan.fragments}
@@ -3219,10 +3404,14 @@ def materialize_full_parameter_fragments(
     resident, _record = _resident_fragment_ids(actor, state, honor_kill_switch=False)
     stale = sorted(fragment_id for fragment_id in requested if fragment_id not in resident)
     if stale:
-        raise RuntimeError(f"full-parameter fragments {stale} are no longer held by the masters; a deferred export cannot be materialized after they changed")
+        raise RuntimeError(
+            f"full-parameter fragments {stale} are no longer held by the masters; a deferred export cannot be materialized after they changed"
+        )
     lazy = _lazy_fragment_ids(actor, state) & frozenset(requested)
     if lazy and not return_descriptors:
-        raise RuntimeError(f"full-parameter fragments {sorted(lazy)} come from a lazy export: materialize them with return_descriptors=True")
+        raise RuntimeError(
+            f"full-parameter fragments {sorted(lazy)} come from a lazy export: materialize them with return_descriptors=True"
+        )
     contributed = _contributions_by_fragment(
         actor, layout, contributions, owner=manifest.topology, fragment_ids=requested
     )
@@ -3346,7 +3535,13 @@ def verify_stored_fragment_chunks(
             parameter_layout_hash=parameter_layout_hash,
             plan_hash=plan_hash,
         )
-        if isinstance(raw, torch.Tensor) and raw.device.type == "cpu" and raw.dtype == torch.float32 and raw.ndim == 1 and raw.is_contiguous():
+        if (
+            isinstance(raw, torch.Tensor)
+            and raw.device.type == "cpu"
+            and raw.dtype == torch.float32
+            and raw.ndim == 1
+            and raw.is_contiguous()
+        ):
             fragment_digest.update(_tensor_bytes(raw))
             checked.result()
         else:
@@ -3421,10 +3616,18 @@ def prepare_full_parameter_chunked_shard(
         if outcome is not None and not isinstance(outcome, _FullParameterCommitOutcome):
             raise RuntimeError("full-parameter commit journal is malformed")
     if isinstance(committed, _FullParameterCommitOutcome):
-        if committed.commit_token == token and committed.policy_version == state.policy_version and committed.state_identity_hash == state_identity_hash:
+        if (
+            committed.commit_token == token
+            and committed.policy_version == state.policy_version
+            and committed.state_identity_hash == state_identity_hash
+        ):
             return committed.parameter_tensor_count
         raise RuntimeError("an unfinalized full-parameter commit must be reconciled")
-    if isinstance(finalized, _FullParameterCommitOutcome) and (finalized.commit_token == token and finalized.policy_version == state.policy_version and finalized.state_identity_hash == state_identity_hash):
+    if isinstance(finalized, _FullParameterCommitOutcome) and (
+        finalized.commit_token == token
+        and finalized.policy_version == state.policy_version
+        and finalized.state_identity_hash == state_identity_hash
+    ):
         installed, _generation, _exported, _anchor = _require_full_parameter_tracking(actor)
         if installed != finalized.policy_version:
             raise RuntimeError("finalized full-parameter commit journal is stale")
@@ -3458,14 +3661,14 @@ def prepare_full_parameter_chunked_shard(
     # their residency does not depend on the skip switch.
     deferred = _deferred_fragment_ids(state)
     lazy = _lazy_fragment_ids(actor, state)
-    resident, resident_record = (
-        _resident_fragment_ids(actor, state) if skip_resident else (frozenset(), None)
-    )
+    resident, resident_record = _resident_fragment_ids(actor, state) if skip_resident else (frozenset(), None)
     if (deferred | lazy) - resident:
         forced, forced_record = _resident_fragment_ids(actor, state, honor_kill_switch=False)
         missing = sorted((deferred | lazy) - forced)
         if missing:
-            raise RuntimeError(f"deferred or lazy full-parameter fragments {missing} are not held by the masters and have no checkable stored bytes")
+            raise RuntimeError(
+                f"deferred or lazy full-parameter fragments {missing} are not held by the masters and have no checkable stored bytes"
+            )
         if resident_record is None:
             resident_record = forced_record
         resident = resident | deferred | lazy
@@ -3660,10 +3863,19 @@ def commit_prepared_full_parameter_shard(
         raise RuntimeError("full-parameter commit token does not match prepared state")
     state = prepared.state
     installed, generation, exported, _anchor = _require_full_parameter_tracking(actor)
-    if installed != prepared.base_policy_version or generation != prepared.base_local_step_generation or exported != prepared.base_exported_local_step_generation or exported != generation or _scheduler_num_steps(actor) != prepared.scheduler_num_steps or state.policy_version <= installed:
+    if (
+        installed != prepared.base_policy_version
+        or generation != prepared.base_local_step_generation
+        or exported != prepared.base_exported_local_step_generation
+        or exported != generation
+        or _scheduler_num_steps(actor) != prepared.scheduler_num_steps
+        or state.policy_version <= installed
+    ):
         raise RuntimeError("prepared full-parameter cut became stale")
     ray_module = _resolve_ray_module(ray_module)
-    plan, manifest, replica_plan, named_parameters, optimizer_owned, layout = _require_installed_layout(actor, role=role)
+    plan, manifest, replica_plan, named_parameters, optimizer_owned, layout = _require_installed_layout(
+        actor, role=role
+    )
     _validate_chunked_shard_against_plan(state, plan, manifest)
     specs = layout.specs
     numel_by_wire = {spec.wire_name: spec.numel for spec in specs}
@@ -3855,18 +4067,26 @@ def _partial_commit_refusal(
     for _name, parameter in named_parameters:
         if type(parameter.data) is not torch.Tensor or parameter.dtype not in _DENSE_MODEL_DTYPES:
             return "a model parameter is not a dense tensor"
-    for child in getattr(actor.optimizer, "chained_optimizers", (actor.optimizer,)):  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
-        ddp_config = getattr(child, "ddp_config", None)  # config-access-exempt: only Megatron DDP-aware optimizer wrappers carry ddp_config
+    for child in getattr(
+        actor.optimizer, "chained_optimizers", (actor.optimizer,)
+    ):  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
+        ddp_config = getattr(
+            child, "ddp_config", None
+        )  # config-access-exempt: only Megatron DDP-aware optimizer wrappers carry ddp_config
         if ddp_config is not None and (ddp_config.use_megatron_fsdp or ddp_config.fp4_param_gather):
             return "Megatron-FSDP or a quantized parameter gather"
-        if getattr(child, "_layer_wise_non_distopt_child", False):  # config-access-exempt: layer-wise optimizer children carry this marker only
+        if getattr(
+            child, "_layer_wise_non_distopt_child", False
+        ):  # config-access-exempt: layer-wise optimizer children carry this marker only
             return "layer-wise FP8 optimizer"
     owned = {
         id(_resolve_master(parameter, name, optimizer_owned_parameter_ids=optimizer_owned)[0])
         for name, parameter in named_parameters
     }
     for base in _optimizer_bases(actor.optimizer):
-        inner = getattr(base, "param_to_inner_param", None) or {}  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
+        inner = (
+            getattr(base, "param_to_inner_param", None) or {}
+        )  # config-access-exempt: param_to_inner_param exists only on HybridDeviceOptimizer
         if any(key is not copy and id(key) not in owned for key, copy in inner.items()):
             return "a hybrid optimizer copy belongs to no named parameter"
     return None
@@ -3963,7 +4183,11 @@ def _finish_commit_writes(
         if rows:
             _validate_model_matches_masters(rows, optimizer_owned_parameter_ids=optimizer_owned)
         lap("check_seconds")
-        backup = _backup_written_actor_weights(actor, [parameter for _name, parameter in rows]) if role == "actor" and rows else "none"
+        backup = (
+            _backup_written_actor_weights(actor, [parameter for _name, parameter in rows])
+            if role == "actor" and rows
+            else "none"
+        )
     else:
         _propagate_master_writes(actor)
         lap("propagate_seconds")
@@ -3996,7 +4220,11 @@ def _finish_sharded_commit_writes(
     if rows:
         sharded.check_model(rows, ranges)
     checked = time.monotonic()
-    backup = _backup_written_actor_weights(actor, [parameter for _name, parameter in rows]) if role == "actor" and rows else "none"
+    backup = (
+        _backup_written_actor_weights(actor, [parameter for _name, parameter in rows])
+        if role == "actor" and rows
+        else "none"
+    )
     return {
         "partial": True,
         "sharded": True,
@@ -4011,7 +4239,9 @@ def _assert_masters_resident(actor) -> None:
     """Megatron's precondition of a main-to-model copy (no-op without an
     optimizer-state offloader)."""
 
-    check = getattr(actor.optimizer, "assert_master_weights_resident", None)  # config-access-exempt: only optimizers with a state offloader define this check
+    check = getattr(
+        actor.optimizer, "assert_master_weights_resident", None
+    )  # config-access-exempt: only optimizers with a state offloader define this check
     if callable(check):
         check("full-parameter partial commit")
 
@@ -4118,7 +4348,11 @@ def full_parameter_commit_status(
     if prepared is not None:
         if not isinstance(prepared, _PreparedFullParameterChunkedShard):
             raise RuntimeError("full-parameter prepared context is malformed")
-        if prepared.commit_token != token or prepared.state.policy_version != policy_version or prepared.state_identity_hash != state_identity_hash:
+        if (
+            prepared.commit_token != token
+            or prepared.state.policy_version != policy_version
+            or prepared.state_identity_hash != state_identity_hash
+        ):
             raise RuntimeError("another full-parameter transaction is active")
         return FullParameterCommitStatus(
             token,
@@ -4130,7 +4364,11 @@ def full_parameter_commit_status(
     if committed is not None:
         if not isinstance(committed, _FullParameterCommitOutcome):
             raise RuntimeError("full-parameter commit journal is malformed")
-        if committed.commit_token != token or committed.policy_version != policy_version or committed.state_identity_hash != state_identity_hash:
+        if (
+            committed.commit_token != token
+            or committed.policy_version != policy_version
+            or committed.state_identity_hash != state_identity_hash
+        ):
             raise RuntimeError("another full-parameter transaction is active")
         return FullParameterCommitStatus(
             token,
@@ -4139,7 +4377,11 @@ def full_parameter_commit_status(
             committed.parameter_tensor_count,
             state_identity_hash,
         )
-    if isinstance(finalized, _FullParameterCommitOutcome) and (finalized.commit_token == token and finalized.policy_version == policy_version and finalized.state_identity_hash == state_identity_hash):
+    if isinstance(finalized, _FullParameterCommitOutcome) and (
+        finalized.commit_token == token
+        and finalized.policy_version == policy_version
+        and finalized.state_identity_hash == state_identity_hash
+    ):
         return FullParameterCommitStatus(
             token,
             "FINALIZED",
@@ -4187,9 +4429,13 @@ def abort_prepared_full_parameter_shard(
 def _copy_masters_to_model(actor) -> None:
     """Copy every FP32 optimizer master back into its model parameter."""
 
-    children = getattr(actor.optimizer, "chained_optimizers", (actor.optimizer,))  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
+    children = getattr(
+        actor.optimizer, "chained_optimizers", (actor.optimizer,)
+    )  # config-access-exempt: chained_optimizers exists only on Megatron ChainedOptimizer
     for child in children:
-        copy = getattr(child, "_copy_main_params_to_model_params", None)  # config-access-exempt: only Megatron mixed-precision optimizers define the main-to-model copy
+        copy = getattr(
+            child, "_copy_main_params_to_model_params", None
+        )  # config-access-exempt: only Megatron mixed-precision optimizers define the main-to-model copy
         if copy is None:
             raise RuntimeError("Megatron optimizer lacks main-to-model copy")
         copy()

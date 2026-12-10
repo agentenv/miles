@@ -21,12 +21,6 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 import torch
-
-from miles.backends.megatron_utils import full_parameter_chunk_reader as reader_module
-from miles.backends.megatron_utils import full_parameter_sharded_masters as sharded
-from miles.backends.megatron_utils.full_parameter_chunk_reader import CommitChunkReader, prefetch_enabled, touch_pages
-from miles.backends.megatron_utils.full_parameter_state import full_parameter_rank_state
-from miles.ray.full_parameter_transport import apply_chunked_cut, export_chunked_cut
 from tests.fast.backends.megatron_utils.test_full_parameter_dp_sharded_masters import (  # noqa: F401 - fixture
     _CHUNK_BYTES,
     _assert_same_bits,
@@ -36,6 +30,12 @@ from tests.fast.backends.megatron_utils.test_full_parameter_dp_sharded_masters i
     _target,
     cluster,
 )
+
+from miles.backends.megatron_utils import full_parameter_chunk_reader as reader_module
+from miles.backends.megatron_utils import full_parameter_sharded_masters as sharded
+from miles.backends.megatron_utils.full_parameter_chunk_reader import CommitChunkReader, prefetch_enabled, touch_pages
+from miles.backends.megatron_utils.full_parameter_state import full_parameter_rank_state
+from miles.ray.full_parameter_transport import apply_chunked_cut, export_chunked_cut
 
 pytestmark = pytest.mark.asyncio
 
@@ -144,7 +144,9 @@ def test_reader_returns_every_chunk_once_in_copy_order():
 def test_reader_window_bounds_reads_ahead():
     gate = threading.Event()
     ray = _Ray(_values(12), gate=gate)
-    reader = CommitChunkReader([(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(8), window=3)
+    reader = CommitChunkReader(
+        [(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(8), window=3
+    )
     try:
         assert len(reader._inflight) == 3 and len(reader._pending) == 9
         gate.set()
@@ -157,7 +159,9 @@ def test_reader_window_bounds_reads_ahead():
 
 def test_reader_falls_back_for_a_chunk_out_of_order():
     ray = _Ray(_values(6))
-    reader = CommitChunkReader([(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(2), window=2)
+    reader = CommitChunkReader(
+        [(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(2), window=2
+    )
     try:
         last = ray.order[-1]  # not read ahead yet: read here and never again
         assert reader.get(last) is ray.objects[last]
@@ -172,7 +176,9 @@ def test_reader_falls_back_for_a_chunk_out_of_order():
 def test_reader_error_surfaces_at_the_failing_chunk():
     ray = _Ray(_values(5))
     ray.fail = ray.order[2]
-    reader = CommitChunkReader([(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(2))
+    reader = CommitChunkReader(
+        [(reference, None) for reference in ray.order], ray_module=ray, pool=ThreadPoolExecutor(2)
+    )
     try:
         reader.get(ray.order[0])
         reader.get(ray.order[1])
@@ -236,13 +242,17 @@ async def _apply_sequence(cluster, pair):  # noqa: F811 - the cluster fixture
 
 def _snapshot(pair):
     return {
-        "masters": {name: value.view(torch.int32).clone() for name, value in _full_masters(pair["sharded"].ranks).items()},
+        "masters": {
+            name: value.view(torch.int32).clone() for name, value in _full_masters(pair["sharded"].ranks).items()
+        },
         "models": [rank.model_bits() for rank in pair["sharded"].ranks],
     }
 
 
 @pytest.mark.parametrize(("world", "ep"), [(2, 2), (4, 2), (4, 1)])
-async def test_read_ahead_and_device_cast_apply_the_same_bits(cluster, monkeypatch, world, ep):  # noqa: F811 - the cluster fixture
+async def test_read_ahead_and_device_cast_apply_the_same_bits(
+    cluster, monkeypatch, world, ep  # noqa: F811 - the cluster fixture
+):
     snapshots = {}
     for prefetch, device_cast in ((0, "0"), (1, "1"), (0, "1"), (1, "0")):
         monkeypatch.setattr(reader_module, "_PREFETCH_STANDINS", prefetch > 0)
@@ -260,7 +270,13 @@ async def test_read_ahead_and_device_cast_apply_the_same_bits(cluster, monkeypat
             if not prefetch:
                 assert commit["prefetched_chunks"] == 0
         if prefetch:
-            assert sum(full_parameter_rank_state(rank).apply_stats["commit"]["prefetched_chunks"] for rank in pair["sharded"].ranks) > 0
+            assert (
+                sum(
+                    full_parameter_rank_state(rank).apply_stats["commit"]["prefetched_chunks"]
+                    for rank in pair["sharded"].ranks
+                )
+                > 0
+            )
     reference = snapshots[(0, "0")]
     for key, snapshot in snapshots.items():
         assert snapshot["masters"].keys() == reference["masters"].keys()
@@ -271,7 +287,9 @@ async def test_read_ahead_and_device_cast_apply_the_same_bits(cluster, monkeypat
                 assert torch.equal(got[name], want[name]), (key, name)
 
 
-async def test_read_ahead_reads_each_chunk_as_often_as_the_plain_commit(cluster, monkeypatch):  # noqa: F811 - the cluster fixture
+async def test_read_ahead_reads_each_chunk_as_often_as_the_plain_commit(
+    cluster, monkeypatch  # noqa: F811 - the cluster fixture
+):
     totals = {}
     for prefetch in (0, 1):
         monkeypatch.setattr(reader_module, "_PREFETCH_STANDINS", prefetch > 0)
@@ -293,7 +311,9 @@ async def test_read_ahead_reads_each_chunk_as_often_as_the_plain_commit(cluster,
 
         monkeypatch.setattr(side.ray, "get", counting_get)
         await apply_chunked_cut(side.group, target, commit_token="apply-1")
-        prefetched = sum(full_parameter_rank_state(rank).apply_stats["commit"]["prefetched_chunks"] for rank in side.ranks)
+        prefetched = sum(
+            full_parameter_rank_state(rank).apply_stats["commit"]["prefetched_chunks"] for rank in side.ranks
+        )
         assert (prefetched > 0) == (prefetch > 0)
         totals[prefetch] = counts
     assert totals[0] == totals[1]

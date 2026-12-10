@@ -389,9 +389,14 @@ def test_is_clipped_marks_the_tokens_tis_truncates() -> None:
     head = torch.full((3, 1), -0.1, dtype=torch.float64)
     _, metrics = score_centering_loss(
         ScoreCenteringInputs(
-            train_log_probs=train, train_head_log_probs=head, rollout_log_probs=rollout,
-            rollout_head_log_probs=head, head_mask=torch.ones(3, 1, dtype=torch.bool),
-            advantages=torch.tensor([1.0, 1.0, 0.0]), mode="tis", tis_clip=2.0,
+            train_log_probs=train,
+            train_head_log_probs=head,
+            rollout_log_probs=rollout,
+            rollout_head_log_probs=head,
+            head_mask=torch.ones(3, 1, dtype=torch.bool),
+            advantages=torch.tensor([1.0, 1.0, 0.0]),
+            mode="tis",
+            tis_clip=2.0,
         ),
     )
     assert metrics.is_clipped.tolist() == [1.0, 0.0, 0.0]  # the inactive third token never counts

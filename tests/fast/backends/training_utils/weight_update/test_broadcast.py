@@ -9,10 +9,10 @@ import pytest
 import torch
 
 from miles.backends.training_utils.weight_update.protocols.broadcast import (
+    RolloutEngineJoinError,
     UpdateWeightFromDistributed,
     connect_rollout_engines_from_distributed,
     disconnect_rollout_engines_from_distributed,
-    RolloutEngineJoinError,
     update_weights_from_distributed,
 )
 from miles.utils import async_utils

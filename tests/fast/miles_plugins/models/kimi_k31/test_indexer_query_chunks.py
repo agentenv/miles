@@ -25,7 +25,9 @@ def _cpu_indexer(monkeypatch):
     monkeypatch.setattr(indexer_mod, "_write_logits", _reference_write_logits)
     monkeypatch.setattr(indexer_mod, "_default_config", lambda q: None)
     # the backward-only autograd wrapper needs TileLang; the selection path never differentiates
-    monkeypatch.setattr(indexer_mod, "indexer_topk_scores", lambda q, k, w, logits, idx: indexer_mod.gather_topk_scores(logits, idx))
+    monkeypatch.setattr(
+        indexer_mod, "indexer_topk_scores", lambda q, k, w, logits, idx: indexer_mod.gather_topk_scores(logits, idx)
+    )
 
 
 def _inputs(cu, positions=None, heads=4, dim=16, seed=0):

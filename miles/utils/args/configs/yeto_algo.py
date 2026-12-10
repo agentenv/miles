@@ -32,7 +32,13 @@ class YetoAlgoConfig(BaseConfig):
     gae_variant: A[
         str,
         Arg(
-            choices=["vanilla", "length_adaptive", "decoupled", "cross_segment_whole_rollout", "cross_segment_per_sample"],
+            choices=[
+                "vanilla",
+                "length_adaptive",
+                "decoupled",
+                "cross_segment_whole_rollout",
+                "cross_segment_per_sample",
+            ],
             help=(
                 "PPO GAE variant. cross_segment_per_sample (CompactionRL, one sample per compaction segment) runs "
                 "local GAE per sample and multiplies the advantage by (gamma*lambda)^tokens_after from "
@@ -128,4 +134,6 @@ _DEFAULTS = {name: field.default for name, field in YetoAlgoConfig.model_fields.
 
 def yeto_algo_option(args, name: str):
     """A YetoAlgoConfig field, or its upstream-preserving default on a hand-built namespace without it."""
-    return getattr(args, name, _DEFAULTS[name])  # config-access-exempt: fork-only fields default when a hand-built namespace (upstream tests) omits them
+    return getattr(
+        args, name, _DEFAULTS[name]
+    )  # config-access-exempt: fork-only fields default when a hand-built namespace (upstream tests) omits them

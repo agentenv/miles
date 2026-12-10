@@ -111,8 +111,12 @@ def _messages(body: dict[str, Any]) -> list[dict[str, Any]]:
             role = item.get("role")
             if role in ("user", "system", "developer"):
                 flush()
-                messages.append({"role": "user" if role == "user" else "system",
-                                 "content": _text(item.get("content"), ("input_text", "text"))})
+                messages.append(
+                    {
+                        "role": "user" if role == "user" else "system",
+                        "content": _text(item.get("content"), ("input_text", "text")),
+                    }
+                )
             elif role == "assistant":
                 open_assistant()["content"] += _text(item.get("content"), ("output_text", "text"))
             else:
@@ -125,13 +129,22 @@ def _messages(body: dict[str, Any]) -> list[dict[str, Any]]:
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments)
             open_assistant().setdefault("tool_calls", []).append(
-                {"id": str(item["call_id"]), "type": "function",
-                 "function": {"name": str(item["name"]), "arguments": arguments}})
+                {
+                    "id": str(item["call_id"]),
+                    "type": "function",
+                    "function": {"name": str(item["name"]), "arguments": arguments},
+                }
+            )
         elif kind == "function_call_output":
             flush()
             output = item.get("output")
-            messages.append({"role": "tool", "tool_call_id": str(item["call_id"]),
-                             "content": output if isinstance(output, str) else json.dumps(output)})
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(item["call_id"]),
+                    "content": output if isinstance(output, str) else json.dumps(output),
+                }
+            )
         else:
             raise ResponsesRequestError(f"unsupported Responses input item {kind!r}")
     flush()
@@ -169,15 +182,35 @@ def to_response(completion: dict[str, Any], request: dict[str, Any]) -> dict[str
     rid = str(completion.get("id") or f"resp_{int(time.time() * 1000)}")
     output: list[dict[str, Any]] = []
     if message.get("reasoning_content"):
-        output.append({"type": "reasoning", "id": f"rs_{rid}", "summary": [],
-                       "content": [{"type": "reasoning_text", "text": message["reasoning_content"]}]})
+        output.append(
+            {
+                "type": "reasoning",
+                "id": f"rs_{rid}",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": message["reasoning_content"]}],
+            }
+        )
     if message.get("content"):
-        output.append({"type": "message", "id": f"msg_{rid}", "role": "assistant", "status": "completed",
-                       "content": [{"type": "output_text", "text": message["content"], "annotations": []}]})
+        output.append(
+            {
+                "type": "message",
+                "id": f"msg_{rid}",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": message["content"], "annotations": []}],
+            }
+        )
     for call in message.get("tool_calls") or []:
-        output.append({"type": "function_call", "id": f"fc_{call['id']}", "call_id": call["id"],
-                       "status": "completed", "name": call["function"]["name"],
-                       "arguments": call["function"]["arguments"]})
+        output.append(
+            {
+                "type": "function_call",
+                "id": f"fc_{call['id']}",
+                "call_id": call["id"],
+                "status": "completed",
+                "name": call["function"]["name"],
+                "arguments": call["function"]["arguments"],
+            }
+        )
     usage = completion.get("usage") or {}
     incomplete = choice.get("finish_reason") == "length"
     return {
@@ -194,9 +227,11 @@ def to_response(completion: dict[str, Any], request: dict[str, Any]) -> dict[str
         "tool_choice": request.get("tool_choice", "auto"),
         "tools": request.get("tools") or [],
         "store": False,
-        "usage": {"input_tokens": usage.get("prompt_tokens", 0),
-                  "output_tokens": usage.get("completion_tokens", 0),
-                  "total_tokens": usage.get("total_tokens", 0)},
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+            "total_tokens": usage.get("total_tokens", 0),
+        },
     }
 
 
@@ -204,7 +239,8 @@ def to_sse(response: dict[str, Any]) -> bytes:
     """Responses event stream for a finished response: created, per item added/(arguments)/done, completed."""
     final_type = "response.completed" if response["status"] == "completed" else "response.incomplete"
     events: list[dict[str, Any]] = [
-        {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}}]
+        {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}}
+    ]
     for index, item in enumerate(response["output"]):
         added = copy.deepcopy(item)
         added["status"] = "in_progress"
@@ -212,10 +248,22 @@ def to_sse(response: dict[str, Any]) -> bytes:
             added["arguments"] = ""
         events.append({"type": "response.output_item.added", "output_index": index, "item": added})
         if item["type"] == "function_call":
-            events.append({"type": "response.function_call_arguments.delta", "item_id": item["id"],
-                           "output_index": index, "delta": item["arguments"]})
-            events.append({"type": "response.function_call_arguments.done", "item_id": item["id"],
-                           "output_index": index, "arguments": item["arguments"]})
+            events.append(
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": item["id"],
+                    "output_index": index,
+                    "delta": item["arguments"],
+                }
+            )
+            events.append(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "item_id": item["id"],
+                    "output_index": index,
+                    "arguments": item["arguments"],
+                }
+            )
         events.append({"type": "response.output_item.done", "output_index": index, "item": item})
     events.append({"type": final_type, "response": response})
     for number, event in enumerate(events):

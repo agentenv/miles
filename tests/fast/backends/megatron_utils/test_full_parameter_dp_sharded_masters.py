@@ -53,6 +53,7 @@ from miles.ray.full_parameter_transport import (
 
 pytestmark = pytest.mark.asyncio
 
+
 def _backend(*, global_batch_size: int = 1, swiglu: bool = False) -> SimpleNamespace:
     """The Megatron-owned trainer fields the transport reads through ``args.backend``."""
 
@@ -115,8 +116,15 @@ class _Rank:
             "dense": (self.replication.dense_ranks, dict(_DENSE)),
             "expert": (self.replication.expert_ranks, _expert_names(rank % ep)),
         }
-        self.args = SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
-            lora_rank=0, lora_adapter_path=None, num_steps_per_rollout=1, backend=_backend(global_batch_size=1), start_rollout_id=None
+        self.args = SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
+            lora_rank=0,
+            lora_adapter_path=None,
+            num_steps_per_rollout=1,
+            backend=_backend(global_batch_size=1),
+            start_rollout_id=None,
         )
         self.opt_param_scheduler = SimpleNamespace(num_steps=0)
         self.weights_backuper = SimpleNamespace(backup=lambda role: None, backup_tensors=lambda tag, ids: 0)
@@ -215,7 +223,9 @@ class _Rank:
 def _base(owned):
     return SimpleNamespace(
         param_groups=[{"params": owned}],
-        state={tensor: {"exp_avg": torch.ones_like(tensor), "exp_avg_sq": torch.ones_like(tensor)} for tensor in owned},
+        state={
+            tensor: {"exp_avg": torch.ones_like(tensor), "exp_avg_sq": torch.ones_like(tensor)} for tensor in owned
+        },
     )
 
 
@@ -374,7 +384,13 @@ def _target(cut, ray, policy_version, values_for):
                     cut, descriptor.fragment_id, values.numpy().tobytes(), ray_module=ray
                 )
         shards.append(
-            replace(shard, policy_version=policy_version, local_step_generation=0, fragments=tuple(fragments), chunk_refs=refs)
+            replace(
+                shard,
+                policy_version=policy_version,
+                local_step_generation=0,
+                fragments=tuple(fragments),
+                chunk_refs=refs,
+            )
         )
     return FullParameterChunkedCut(
         policy_version=policy_version,
@@ -453,7 +469,11 @@ async def test_sharded_masters_keep_the_layout_and_plans(cluster, world, ep):
     ]
     # Some parameter really is split across ranks, and some rank holds none of one.
     ranks = pair["sharded"].ranks
-    assert any(0 < stop - start < dict(rank.named)[name].numel() for rank in ranks for name, (start, stop) in rank.ranges.items())
+    assert any(
+        0 < stop - start < dict(rank.named)[name].numel()
+        for rank in ranks
+        for name, (start, stop) in rank.ranges.items()
+    )
     assert any(start == stop for rank in ranks for start, stop in rank.ranges.values())
 
 
@@ -489,7 +509,10 @@ async def test_exports_are_byte_identical_to_whole_masters(cluster, mode, world,
             if mode == "lazy":
                 descriptors = {fragment_id: row[0] for fragment_id, row in materialized.items()}
         stored[name] = (cut, _fragment_bytes(cut, side.ray, descriptors), descriptors)
-    (whole_cut, whole_bytes, whole_lazy), (sharded_cut, sharded_bytes, sharded_lazy) = stored["whole"], stored["sharded"]
+    (whole_cut, whole_bytes, whole_lazy), (sharded_cut, sharded_bytes, sharded_lazy) = (
+        stored["whole"],
+        stored["sharded"],
+    )
     assert whole_bytes == sharded_bytes
     if mode == "lazy":
         assert whole_lazy == sharded_lazy  # the same content descriptors
@@ -519,7 +542,11 @@ async def test_applies_are_bit_identical_to_whole_masters(cluster, world, ep):
         await apply_chunked_cut(side.group, target, commit_token="apply-2", skip_resident_fragments=True)
     _assert_same_bits(pair)
     for whole_rank, sharded_rank in zip(pair["whole"].ranks, pair["sharded"].ranks, strict=True):
-        for phase, key in (("prepare", "read_fragments"), ("prepare", "replica_read_fragments"), ("commit", "replica_copied_fragments")):
+        for phase, key in (
+            ("prepare", "read_fragments"),
+            ("prepare", "replica_read_fragments"),
+            ("commit", "replica_copied_fragments"),
+        ):
             assert (
                 full_parameter_rank_state(whole_rank).apply_stats[phase][key]
                 == full_parameter_rank_state(sharded_rank).apply_stats[phase][key]
@@ -550,7 +577,9 @@ async def test_an_export_without_every_contribution_is_refused(cluster, monkeypa
 
     async def drop_one_contributor(*args, **kwargs):
         by_owner = await real(*args, **kwargs)
-        return {owner: tuple(c for c in values if c.contributor != ranks[1].topology) for owner, values in by_owner.items()}
+        return {
+            owner: tuple(c for c in values if c.contributor != ranks[1].topology) for owner, values in by_owner.items()
+        }
 
     monkeypatch.setattr(transport, "_master_contributions", drop_one_contributor)
     with pytest.raises(RuntimeError, match="incomplete chunked cut") as error:
@@ -603,10 +632,16 @@ def test_offload_precision_aware_and_param_gather_are_refused(monkeypatch):
         sharded.master_ranges(named, rank.replication, without_main)
 
     with pytest.raises(RuntimeError, match="overlap_param_gather"):
-        sharded.refuse_unsupported_args(SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=True, num_distributed_optimizer_instances=1)))
+        sharded.refuse_unsupported_args(
+            SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=True, num_distributed_optimizer_instances=1))
+        )
     with pytest.raises(RuntimeError, match="num_distributed_optimizer_instances"):
-        sharded.refuse_unsupported_args(SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False, num_distributed_optimizer_instances=2)))
-    sharded.refuse_unsupported_args(SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False, num_distributed_optimizer_instances=1)))
+        sharded.refuse_unsupported_args(
+            SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False, num_distributed_optimizer_instances=2))
+        )
+    sharded.refuse_unsupported_args(
+        SimpleNamespace(backend=SimpleNamespace(overlap_param_gather=False, num_distributed_optimizer_instances=1))
+    )
 
 
 async def test_a_group_mixing_whole_and_sharded_masters_is_refused(cluster):

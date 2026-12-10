@@ -1,4 +1,5 @@
 """Frozen pre-change GAE (yeto/ports 039471508, math_utils.py) for the default-unchanged test."""
+
 import torch
 import torch.nn.functional as F
 from miles.backends.training_utils.data.context_parallel import all_gather_with_cp, slice_log_prob_with_cp
@@ -340,4 +341,3 @@ def chunked_gae(
     returns = advantages + values
 
     return advantages, returns
-

@@ -41,9 +41,9 @@ from miles_plugins.models import fla_cp_block
 from miles_plugins.models.cp_utils import (
     CORE_RELAYOUT_OVERLAP_ENV,
     OUT_PROJ_RS_CHUNKS_ENV,
+    RELAYOUT_BWD_REDUCE_ENV,
     SP_RELAYOUT_FUSED_ENV,
     build_fla_cp_context,
-    RELAYOUT_BWD_REDUCE_ENV,
     core_relayout_overlap_on,
     cp_relayout_a2a_on,
     linear_reduce_scatter_chunked,
@@ -321,6 +321,22 @@ class LinearAttention(MegatronModule, ABC):
             config.output_layer_init_method(self.out_proj.weight)
         self._mark_sharded("out_proj.weight", self.out_proj.weight, dim=1)
 
+        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(
+            config, "enable_block_fp8", False
+        ):  # config-access-exempt: Megatron TransformerConfig carries optional enable_block_fp8 flag
+            self.convert_frozen_projections_to_block_fp8()
+
+    def convert_frozen_projections_to_block_fp8(self, block_size: int = 128) -> None:
+        """Convert frozen linear projections to FrozenBlockFP8Linear while protecting conv and recurrence."""
+        from miles_plugins.kernels.frozen_block_fp8 import FrozenBlockFP8Linear
+
+        for attr in ("q_proj", "k_proj", "v_proj", "g_proj", "b_proj", "f_a_proj", "f_b_proj", "out_proj"):
+            proj = getattr(
+                self, attr, None
+            )  # config-access-exempt: projection set differs between KDA and GDN subclasses
+            if isinstance(proj, nn.Linear) and not isinstance(proj, FrozenBlockFP8Linear):
+                setattr(self, attr, FrozenBlockFP8Linear.from_linear(proj, block_size=block_size))
+
     def sharded_conv(self, channels: int) -> ShardedShortConv:
         return ShardedShortConv(
             channels, self.conv_kernel_size, self.tp_group, torch.cuda.current_device(), self.config.params_dtype
@@ -461,6 +477,10 @@ class KimiDeltaAttention(LinearAttention):
     def __init__(self, config, heads, conv_kernel_size, norm_eps, tp_group, gate_lower_bound: float):
         super().__init__(config, heads, conv_kernel_size, norm_eps, tp_group, norm_activation="sigmoid")
         self.gate_lower_bound = gate_lower_bound
+        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(
+            config, "enable_block_fp8", False
+        ):  # config-access-exempt: Megatron TransformerConfig carries optional enable_block_fp8 flag
+            self.convert_frozen_projections_to_block_fp8()
 
     def _build_projections(self):
         hidden, local = self.config.hidden_size, self.local
@@ -580,7 +600,9 @@ def _out_proj_rs_chunks() -> int:
     chunks = out_proj_rs_chunks()
     if chunks > 1 and not _OUT_PROJ_RS_CHUNKS_LOGGED:
         _OUT_PROJ_RS_CHUNKS_LOGGED = True
-        print(f"[k31] {OUT_PROJ_RS_CHUNKS_ENV}={chunks}: KDA out_proj + SP reduce-scatter in {chunks} chunks", flush=True)
+        print(
+            f"[k31] {OUT_PROJ_RS_CHUNKS_ENV}={chunks}: KDA out_proj + SP reduce-scatter in {chunks} chunks", flush=True
+        )
     return chunks
 
 

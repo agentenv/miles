@@ -968,8 +968,10 @@ def get_advantages_and_returns_batch(
                 lengths = list(response_lengths)
                 if per_sample and gae_length_list is not None:
                     assert B == len(gae_length_list)
-                    lengths = [response_lengths[i] if gae_length_list[i] is None else int(gae_length_list[i])
-                               for i in range(B)]
+                    lengths = [
+                        response_lengths[i] if gae_length_list[i] is None else int(gae_length_list[i])
+                        for i in range(B)
+                    ]
                 lam_list = [length_adaptive_lambda(lengths[i], gae_length_alpha) for i in range(B)]
             else:
                 lam_list = [float(lambd)] * B

@@ -104,7 +104,9 @@ def test_apply_changes_masters_but_preserves_optimizer_state_objects():
         state.specs,
         changed,
     )
-    optimizer_state = {parameter.main_param: {"exp_avg": torch.ones_like(parameter.main_param)} for _name, parameter in named}
+    optimizer_state = {
+        parameter.main_param: {"exp_avg": torch.ones_like(parameter.main_param)} for _name, parameter in named
+    }
     before_ids = {id(parameter): id(value["exp_avg"]) for parameter, value in optimizer_state.items()}
     before_masters = {name: parameter.main_param.clone() for name, parameter in named}
 
@@ -161,7 +163,9 @@ def test_apply_rejects_topology_layout_and_value_drift_before_copy():
             topology=topology(),
             named_parameters=named,
         )
-    assert all(torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True))
+    assert all(
+        torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True)
+    )
 
 
 def test_initial_profile_rejects_dp_sharded_or_missing_optimizer_masters():
@@ -240,7 +244,10 @@ def test_optimizer_state_proof_binds_progress_and_survives_parameter_apply(
         state=states,
     )
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=1,
@@ -293,7 +300,10 @@ def test_local_step_generation_keeps_global_base_until_complete_apply(monkeypatc
     base = SimpleNamespace(param_groups=[{"params": masters}], state={})
     backups = []
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=1,
@@ -398,7 +408,10 @@ def test_local_step_receipt_uses_role_aware_optimizer_progress(
         parameter.data.copy_(parameter.main_param.to(dtype=parameter.dtype))
     masters = [parameter.main_param for _name, parameter in named]
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=2,
@@ -450,7 +463,10 @@ def test_local_step_receipt_rejects_normal_without_scheduler_progress(monkeypatc
     named = parameters()
     masters = [parameter.main_param for _name, parameter in named]
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=1,
@@ -537,7 +553,10 @@ def test_local_step_receipt_does_not_advance_when_topology_proof_fails(
         parameter.data.copy_(parameter.main_param.to(dtype=parameter.dtype))
     masters = [parameter.main_param for _name, parameter in named]
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=1,
@@ -595,7 +614,10 @@ def _chunked_actor(monkeypatch):
         for master in masters
     }
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, 
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
             lora_rank=0,
             lora_adapter_path=None,
             num_steps_per_rollout=1,
@@ -608,7 +630,9 @@ def _chunked_actor(monkeypatch):
             )
         ),
         opt_param_scheduler=SimpleNamespace(num_steps=0),
-        weights_backuper=SimpleNamespace(calls=[], backup=lambda role: actor.weights_backuper.calls.append(role), backup_tensors=lambda tag, ids: 0),
+        weights_backuper=SimpleNamespace(
+            calls=[], backup=lambda role: actor.weights_backuper.calls.append(role), backup_tensors=lambda tag, ids: 0
+        ),
         _enable_weight_backup=True,
     )
     monkeypatch.setattr(
@@ -653,8 +677,17 @@ def _copy_chunk_refs(state):
 def test_chunked_export_splits_tensors_and_commit_preserves_optimizer(monkeypatch):
     actor, named, optimizer_state, manifest, plan = _chunked_actor(monkeypatch)
     fake_ray = _FakeRay()
-    expected = torch.cat([parameter.main_param.detach().reshape(-1).clone() for spec in manifest.specs for name, parameter in named if name == spec.name])
-    before_optimizer_ids = {id(parameter): tuple(id(value) for value in state.values()) for parameter, state in optimizer_state.items()}
+    expected = torch.cat(
+        [
+            parameter.main_param.detach().reshape(-1).clone()
+            for spec in manifest.specs
+            for name, parameter in named
+            if name == spec.name
+        ]
+    )
+    before_optimizer_ids = {
+        id(parameter): tuple(id(value) for value in state.values()) for parameter, state in optimizer_state.items()
+    }
 
     exported = export_full_parameter_chunked_shard(
         actor,
@@ -688,19 +721,31 @@ def test_chunked_export_splits_tensors_and_commit_preserves_optimizer(monkeypatc
         commit_token="commit-1",
         ray_module=fake_ray,
     ) == len(named)
-    assert all(torch.equal(parameter.main_param, before) for (_name, parameter), before in zip(named, before_prepare, strict=True))
+    assert all(
+        torch.equal(parameter.main_param, before)
+        for (_name, parameter), before in zip(named, before_prepare, strict=True)
+    )
 
     assert commit_prepared_full_parameter_shard(
         actor,
         commit_token="commit-1",
         ray_module=fake_ray,
     ) == len(named)
-    actual = torch.cat([parameter.main_param.detach().reshape(-1) for spec in manifest.specs for name, parameter in named if name == spec.name])
+    actual = torch.cat(
+        [
+            parameter.main_param.detach().reshape(-1)
+            for spec in manifest.specs
+            for name, parameter in named
+            if name == spec.name
+        ]
+    )
     assert torch.equal(actual, expected)
     assert full_parameter_rank_state(actor).policy_version == 1
     assert full_parameter_rank_state(actor).local_step_generation == 0
     assert actor.weights_backuper.calls == ["actor"]
-    assert {id(parameter): tuple(id(value) for value in state.values()) for parameter, state in optimizer_state.items()} == before_optimizer_ids
+    assert {
+        id(parameter): tuple(id(value) for value in state.values()) for parameter, state in optimizer_state.items()
+    } == before_optimizer_ids
     with pytest.raises(RuntimeError, match="unfinalized"):
         record_full_parameter_local_step(
             actor,
@@ -848,7 +893,9 @@ def test_chunked_prepare_rejects_corrupt_late_chunk_before_mutation(monkeypatch)
         )
 
     assert full_parameter_rank_state(actor).prepared_cut is None
-    assert all(torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True))
+    assert all(
+        torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True)
+    )
 
 
 def test_chunked_prepared_context_and_tokens_fail_closed(monkeypatch):
@@ -938,7 +985,9 @@ def test_chunked_commit_rejects_boundary_drift_before_mutation(monkeypatch):
             commit_token="commit-drift",
             ray_module=fake_ray,
         )
-    assert all(torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True))
+    assert all(
+        torch.equal(parameter.main_param, value) for (_name, parameter), value in zip(named, before, strict=True)
+    )
     with pytest.raises(RuntimeError, match="blocks boundary mutation"):
         record_full_parameter_local_step(
             actor,
@@ -1014,7 +1063,16 @@ def _manifest_actor(**args):
     named = parameters()
     masters = [parameter.main_param for _name, parameter in named]
     actor = SimpleNamespace(
-        args=SimpleNamespace(**{"full_parameter_lora_hybrid": False, "lora_rank": 0, "lora_adapter_path": None, "rematerialize_param_from_master_weight": False, "stream_optimizer_state_to_disk": False, **args}),
+        args=SimpleNamespace(
+            **{
+                "full_parameter_lora_hybrid": False,
+                "lora_rank": 0,
+                "lora_adapter_path": None,
+                "rematerialize_param_from_master_weight": False,
+                "stream_optimizer_state_to_disk": False,
+                **args,
+            }
+        ),
         optimizer=SimpleNamespace(optimizer=SimpleNamespace(param_groups=[{"params": masters}], state={})),
     )
     return actor, named
@@ -1059,7 +1117,6 @@ def test_lora_hybrid_actor_streams_every_trainable_parameter(monkeypatch):
     assert [spec.name for spec in manifest.specs] == sorted(name for name, _parameter in named)
 
 
-
 def _stub_megatron_argument_imports(monkeypatch):
     import sys
     import types
@@ -1076,11 +1133,25 @@ def _megatron_default_args(**overrides):
     """Every field ``set_default_megatron_args`` reads, for a non-DSV4 Adam run."""
 
     values = dict(
-        optimizer="adam", fp16=False, seq_length=128, multi_latent_attention=False, rope_type="rope",
-        vocab_size=0, padded_vocab_size=None, tokenizer_model="tok", tokenizer_type="HuggingFaceTokenizer",
-        hf_checkpoint="/models/x", spec=None,
-        true_on_policy_mode=False, debug_disable_optimizer=False, multi_lora_n_adapters=0,
-        full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, dsa_impl=None, cp_comm_type=None,
+        optimizer="adam",
+        fp16=False,
+        seq_length=128,
+        multi_latent_attention=False,
+        rope_type="rope",
+        vocab_size=0,
+        padded_vocab_size=None,
+        tokenizer_model="tok",
+        tokenizer_type="HuggingFaceTokenizer",
+        hf_checkpoint="/models/x",
+        spec=None,
+        true_on_policy_mode=False,
+        debug_disable_optimizer=False,
+        multi_lora_n_adapters=0,
+        full_parameter_lora_hybrid=False,
+        rematerialize_param_from_master_weight=False,
+        stream_optimizer_state_to_disk=False,
+        dsa_impl=None,
+        cp_comm_type=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -1156,7 +1227,15 @@ def _distopt_actor(monkeypatch, *, mode: str):
         shard_float16_groups=[bf16_views or [first.detach().view(-1), second.detach().view(-1)]],
     )
     actor = SimpleNamespace(
-        args=SimpleNamespace(full_parameter_lora_hybrid=False, rematerialize_param_from_master_weight=False, stream_optimizer_state_to_disk=False, lora_rank=0, lora_adapter_path=None, num_steps_per_rollout=1, backend=_backend(global_batch_size=1)),
+        args=SimpleNamespace(
+            full_parameter_lora_hybrid=False,
+            rematerialize_param_from_master_weight=False,
+            stream_optimizer_state_to_disk=False,
+            lora_rank=0,
+            lora_adapter_path=None,
+            num_steps_per_rollout=1,
+            backend=_backend(global_batch_size=1),
+        ),
         optimizer=wrapper,
         opt_param_scheduler=SimpleNamespace(num_steps=0),
         weights_backuper=SimpleNamespace(backup=lambda role: None, backup_tensors=lambda tag, ids: 0),
@@ -1238,7 +1317,11 @@ def test_distributed_optimizer_chunked_commit_writes_the_stepped_copies(monkeypa
     plan = FullParameterOwnerFragmentPlan(
         topology=manifest.topology,
         parameter_layout_hash="9" * 64,
-        fragments=(FullParameterFragmentPlan(fragment_id=0, wire_names=names, numel=sum(spec.numel for spec in manifest.specs)),),
+        fragments=(
+            FullParameterFragmentPlan(
+                fragment_id=0, wire_names=names, numel=sum(spec.numel for spec in manifest.specs)
+            ),
+        ),
     )
     install_full_parameter_fragment_plan(actor, plan)
     fake_ray = _FakeRay()
@@ -1309,7 +1392,10 @@ def test_plan_hash_of_whole_parameter_plans_is_unchanged():
         "fragments": [asdict(fragment) for fragment in plan.fragments],
     }
     del legacy["fragments"][0]["flat_ranges"]
-    assert plan.plan_hash == hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert (
+        plan.plan_hash
+        == hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    )
 
 
 def test_split_parameter_round_trips_through_chunked_commit(monkeypatch):
@@ -1318,7 +1404,14 @@ def test_split_parameter_round_trips_through_chunked_commit(monkeypatch):
     plan = _split_plan(manifest)
     assert install_full_parameter_fragment_plan(actor, plan) == 3
     fake_ray = _FakeRay()
-    expected = torch.cat([parameter.main_param.detach().reshape(-1).clone() for spec in manifest.specs for name, parameter in named if name == spec.name])
+    expected = torch.cat(
+        [
+            parameter.main_param.detach().reshape(-1).clone()
+            for spec in manifest.specs
+            for name, parameter in named
+            if name == spec.name
+        ]
+    )
     exported = export_full_parameter_chunked_shard(actor, policy_version=0, max_chunk_bytes=8, ray_module=fake_ray)
     assert [fragment.numel for fragment in exported.fragments] == [fragment.numel for fragment in plan.fragments]
     flat = torch.cat([fake_ray.get(reference) for references in exported.chunk_refs for reference in references])
@@ -1330,7 +1423,14 @@ def test_split_parameter_round_trips_through_chunked_commit(monkeypatch):
     prepare_full_parameter_chunked_shard(actor, target, commit_token="split", ray_module=fake_ray)
     # The split parameter counts once.
     assert commit_prepared_full_parameter_shard(actor, commit_token="split", ray_module=fake_ray) == len(named)
-    actual = torch.cat([parameter.main_param.detach().reshape(-1) for spec in manifest.specs for name, parameter in named if name == spec.name])
+    actual = torch.cat(
+        [
+            parameter.main_param.detach().reshape(-1)
+            for spec in manifest.specs
+            for name, parameter in named
+            if name == spec.name
+        ]
+    )
     assert torch.equal(actual, expected)
 
 
@@ -1356,7 +1456,9 @@ def _restore_donor_scheduler(actor, num_steps):
 
 def _chunked_target(actor, fake_ray, policy_version):
     exported = export_full_parameter_chunked_shard(actor, policy_version=0, max_chunk_bytes=16, ray_module=fake_ray)
-    return replace(exported, policy_version=policy_version, local_step_generation=0, chunk_refs=_copy_chunk_refs(exported))
+    return replace(
+        exported, policy_version=policy_version, local_step_generation=0, chunk_refs=_copy_chunk_refs(exported)
+    )
 
 
 def test_restored_scheduler_progress_without_rebase_has_no_receipt(monkeypatch):
@@ -1374,7 +1476,9 @@ def test_rebase_after_restore_lets_first_apply_through(monkeypatch):
     target = _chunked_target(actor, fake_ray, 1)
     _restore_donor_scheduler(actor, 7)
     assert rebase_full_parameter_scheduler_anchor(actor, reason="peer snapshot restore") == 7
-    assert prepare_full_parameter_chunked_shard(actor, target, commit_token="commit-1", ray_module=fake_ray) == len(named)
+    assert prepare_full_parameter_chunked_shard(actor, target, commit_token="commit-1", ray_module=fake_ray) == len(
+        named
+    )
     assert commit_prepared_full_parameter_shard(actor, commit_token="commit-1", ray_module=fake_ray) == len(named)
     assert finalize_full_parameter_commit(actor, commit_token="commit-1") == len(named)
     assert full_parameter_rank_state(actor).scheduler_anchor_steps == 7

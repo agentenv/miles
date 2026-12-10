@@ -2028,11 +2028,20 @@ def validate_routed_expert_qat_args(args) -> None:
         raise ValueError("--routed-expert-qat requires the Megatron backend.")
     if args.megatron_to_hf_mode != "raw":
         raise ValueError("--routed-expert-qat is installed on the raw GPTModel path; use --megatron-to-hf-mode raw.")
-    if not (getattr(args, "bf16", False) or getattr(args, "fp16", False)):
+    if not (
+        getattr(args, "bf16", False)  # config-access-exempt: Megatron precision arg only populated on Megatron parser
+        or getattr(
+            args, "fp16", False
+        )  # config-access-exempt: Megatron precision arg only populated on Megatron parser
+    ):
         raise ValueError("--routed-expert-qat requires --bf16 or --fp16 training with fp32 master weights.")
-    if getattr(args, "use_precision_aware_optimizer", False) and str(args.main_params_dtype) not in ("fp32", "torch.float32"):
+    if getattr(
+        args,
+        "use_precision_aware_optimizer",
+        False,  # config-access-exempt: optional Megatron optimizer precision flag
+    ) and str(args.main_params_dtype) not in ("fp32", "torch.float32"):
         raise ValueError("--routed-expert-qat requires fp32 master weights (--main-params-dtype fp32).")
-    if getattr(args, "fp8_param_gather", False):
+    if getattr(args, "fp8_param_gather", False):  # config-access-exempt: optional Megatron FP8 weight-gather flag
         raise ValueError("--routed-expert-qat does not support FP8 primary weights (--fp8-param-gather).")
     if is_lora_enabled(args):
         raise ValueError("--routed-expert-qat does not support LoRA.")
@@ -2052,9 +2061,13 @@ def validate_mxfp4_rounding_args(args) -> None:
         raise ValueError("--mxfp4-rounding sr requires the Megatron backend.")
     if args.megatron_to_hf_mode != "raw":
         raise ValueError("--mxfp4-rounding sr requires --megatron-to-hf-mode raw.")
-    if not (getattr(args, "bf16", False) or getattr(args, "fp16", False)):  # config-access-exempt: Megatron backend arg
+    if not (
+        getattr(args, "bf16", False) or getattr(args, "fp16", False)
+    ):  # config-access-exempt: Megatron backend arg
         raise ValueError("--mxfp4-rounding sr requires --bf16 or --fp16 training with fp32 master weights.")
-    if getattr(args, "use_precision_aware_optimizer", False) and str(args.main_params_dtype) not in (  # config-access-exempt: Megatron backend arg
+    if getattr(args, "use_precision_aware_optimizer", False) and str(
+        args.main_params_dtype
+    ) not in (  # config-access-exempt: Megatron backend arg
         "fp32",
         "torch.float32",
     ):

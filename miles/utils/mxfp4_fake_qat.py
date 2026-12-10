@@ -129,7 +129,9 @@ def validate_mxfp4_qat_config(config) -> None:
 
 def _is_trainable_grouped_linear(module: torch.nn.Module) -> bool:
     num_gemms = getattr(module, "num_gemms", None)  # config-access-exempt: TE GroupedLinear attribute
-    if not isinstance(num_gemms, int) or not callable(getattr(module, "_get_weight_tensors", None)):
+    if not isinstance(num_gemms, int) or not callable(
+        getattr(module, "_get_weight_tensors", None)  # config-access-exempt: TE GroupedLinear internal hook
+    ):
         return False
     weights = [getattr(module, f"weight{i}", None) for i in range(num_gemms)]  # config-access-exempt: TE names
     return all(

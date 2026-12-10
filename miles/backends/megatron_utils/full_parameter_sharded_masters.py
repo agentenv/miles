@@ -67,7 +67,6 @@ def _require_host_cast_bits(model: torch.Tensor, values: torch.Tensor) -> None:
         raise RuntimeError("full-parameter device cast of the master differs from the host cast")
 
 
-
 @dataclass(frozen=True, eq=False)
 class MasterRange:
     """This rank's part of one parameter's FP32 master.
@@ -159,13 +158,19 @@ def master_ranges(
     and some parameter is replicated on more than one rank.  Every rank of a
     replica group sees the same groups, so all of them decide alike."""
 
-    views = getattr(optimizer_owned_parameter_ids, "distributed_views", None) or {}  # config-access-exempt: a plain frozenset of ids (non-distributed optimizer) has no master views
-    if not views and not any(getattr(parameter, "main_param_sharded", False) for _name, parameter in named_parameters):  # config-access-exempt: main_param_sharded is optional backend-attached tensor metadata
+    views = (
+        getattr(optimizer_owned_parameter_ids, "distributed_views", None) or {}
+    )  # config-access-exempt: a plain frozenset of ids (non-distributed optimizer) has no master views
+    if not views and not any(
+        getattr(parameter, "main_param_sharded", False) for _name, parameter in named_parameters
+    ):  # config-access-exempt: main_param_sharded is optional backend-attached tensor metadata
         return None  # the non-distributed optimizer: whole masters
     group_sizes = {name: len(replication.ranks_for(name, parameter)) for name, parameter in named_parameters}
     if all(size == 1 for size in group_sizes.values()):
         return None  # DP=1: every range is the whole parameter
-    if getattr(optimizer_owned_parameter_ids, "hybrid_copies", False):  # config-access-exempt: a plain frozenset of ids has no HybridDeviceOptimizer copies
+    if getattr(
+        optimizer_owned_parameter_ids, "hybrid_copies", False
+    ):  # config-access-exempt: a plain frozenset of ids has no HybridDeviceOptimizer copies
         raise RuntimeError(
             "full-parameter sync at DP>1 with the distributed optimizer needs its FP32 masters on the "
             "device: no optimizer CPU offload (HybridDeviceOptimizer)"
@@ -371,7 +376,9 @@ def _local_pieces(fragment, ranges: Mapping[str, MasterRange]) -> list[tuple[int
 
     pieces = []
     for copy in fragment.copies:
-        if not getattr(copy, "contributes", True):  # config-access-exempt: contributes is set only on master copies that opt out
+        if not getattr(
+            copy, "contributes", True
+        ):  # config-access-exempt: contributes is set only on master copies that opt out
             continue  # another tensor-parallel rank's group holds the owner's master ranges
         inside = ranges[copy.name].overlap(copy.start, copy.stop)
         if inside is not None:
@@ -460,14 +467,17 @@ def fragment_sources(
 
 def _contributed_pieces(contribution: FullParameterMasterContribution, ray_module) -> list[tuple[int, torch.Tensor]]:
     parts = [ray_module.get(reference) for reference in contribution.refs]
-    if any(
-        not isinstance(part, torch.Tensor)
-        or part.device.type != "cpu"
-        or part.dtype != torch.float32
-        or part.ndim != 1
-        or not part.is_contiguous()
-        for part in parts
-    ) or sum(part.numel() for part in parts) != contribution.numel:
+    if (
+        any(
+            not isinstance(part, torch.Tensor)
+            or part.device.type != "cpu"
+            or part.dtype != torch.float32
+            or part.ndim != 1
+            or not part.is_contiguous()
+            for part in parts
+        )
+        or sum(part.numel() for part in parts) != contribution.numel
+    ):
         raise ValueError("full-parameter contribution payload is malformed")
     pieces, part_index, part_offset = [], 0, 0
     for span_offset, numel in contribution.spans:

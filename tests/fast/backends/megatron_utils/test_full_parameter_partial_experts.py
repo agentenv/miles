@@ -16,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_state import _backend, _FakeRay, topology
+from tests.fast.miles_plugins.models.kimi_k3.test_partial_experts_freeze_export import _fake_model
 
 from miles.backends.megatron_utils.full_parameter_state import (
     FullParameterFragmentPlan,
@@ -35,8 +37,6 @@ from miles_plugins.models.kimi_k3.partial_experts import (
     freeze_all_but_trainable_experts,
     is_trainable_expert_param_name,
 )
-from tests.fast.backends.megatron_utils.test_full_parameter_state import _backend, _FakeRay, topology
-from tests.fast.miles_plugins.models.kimi_k3.test_partial_experts_freeze_export import _fake_model
 
 PREFIX = "module.module."
 
@@ -51,7 +51,10 @@ class _Optimizer:
         self._pairs = [(parameter, parameter.main_param) for parameter in trainable]
         self.optimizer = SimpleNamespace(
             param_groups=[{"params": masters}],
-            state={master: {"exp_avg": torch.zeros_like(master), "exp_avg_sq": torch.zeros_like(master)} for master in masters},
+            state={
+                master: {"exp_avg": torch.zeros_like(master), "exp_avg_sq": torch.zeros_like(master)}
+                for master in masters
+            },
         )
 
     def _copy_main_params_to_model_params(self) -> None:
@@ -76,7 +79,9 @@ def actor(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "miles.backends.megatron_utils.named_weights", stub)
     monkeypatch.setattr("miles.backends.megatron_utils.full_parameter_state.full_parameter_topology", topology)
-    monkeypatch.setattr("miles.backends.megatron_utils.full_parameter_state._tensor_parallel_ranks", lambda: ((0, 1), 1))
+    monkeypatch.setattr(
+        "miles.backends.megatron_utils.full_parameter_state._tensor_parallel_ranks", lambda: ((0, 1), 1)
+    )
 
     actor = SimpleNamespace(
         role="actor",
@@ -128,19 +133,30 @@ def test_apply_writes_the_trainable_experts_and_leaves_frozen_parameters_bit_ide
     plan = FullParameterOwnerFragmentPlan(
         topology=manifest.topology,
         parameter_layout_hash="9" * 64,
-        fragments=(FullParameterFragmentPlan(fragment_id=0, wire_names=names, numel=sum(spec.numel for spec in manifest.specs)),),
+        fragments=(
+            FullParameterFragmentPlan(
+                fragment_id=0, wire_names=names, numel=sum(spec.numel for spec in manifest.specs)
+            ),
+        ),
     )
     assert install_full_parameter_fragment_plan(actor, plan, role="actor") == 1
-    assert {name for fragment in full_parameter_rank_state(actor).fragment_plan.fragments for name in fragment.wire_names} == set(names)
+    assert {
+        name for fragment in full_parameter_rank_state(actor).fragment_plan.fragments for name in fragment.wire_names
+    } == set(names)
 
     ray = _FakeRay()
-    exported = export_full_parameter_chunked_shard(actor, policy_version=0, max_chunk_bytes=64, ray_module=ray, role="actor")
+    exported = export_full_parameter_chunked_shard(
+        actor, policy_version=0, max_chunk_bytes=64, ray_module=ray, role="actor"
+    )
     exported_numel = sum(ray.get(reference).numel() for references in exported.chunk_refs for reference in references)
     assert exported_numel == sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
 
     # A merged policy: every exported value plus one, stored as a fresh authoritative fragment.
     cut = FullParameterChunkedCut(
-        policy_version=0, local_step_generation=0, parameter_layout_hash=exported.parameter_layout_hash, shards=(exported,)
+        policy_version=0,
+        local_step_generation=0,
+        parameter_layout_hash=exported.parameter_layout_hash,
+        shards=(exported,),
     )
     merged = torch.cat([ray.get(reference) for reference in exported.chunk_refs[0]]) + 1.0
     descriptor, refs = store_full_parameter_fragment_payload(cut, 0, merged.numpy().tobytes(), ray_module=ray)
@@ -149,7 +165,9 @@ def test_apply_writes_the_trainable_experts_and_leaves_frozen_parameters_bit_ide
     frozen = {name for name, parameter in model.named_parameters() if not parameter.requires_grad}
 
     count = len(names)
-    assert prepare_full_parameter_chunked_shard(actor, target, commit_token="c1", ray_module=ray, role="actor") == count
+    assert (
+        prepare_full_parameter_chunked_shard(actor, target, commit_token="c1", ray_module=ray, role="actor") == count
+    )
     assert commit_prepared_full_parameter_shard(actor, commit_token="c1", ray_module=ray, role="actor") == count
     assert finalize_full_parameter_commit(actor, commit_token="c1") == count
 

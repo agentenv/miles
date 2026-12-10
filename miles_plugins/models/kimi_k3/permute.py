@@ -128,9 +128,9 @@ def get_active_slot_layout() -> SlotLayout | None:
 def load_slot_layout(path: str, *, num_experts: int, ep_size: int) -> SlotLayout:
     """Load and validate a selection against the run's expert count and EP size; installs it as active."""
     selection = load_expert_selection(path)
-    assert selection.num_experts == num_experts, (
-        f"{path}: selection has {selection.num_experts} experts, the model {num_experts}"
-    )
+    assert (
+        selection.num_experts == num_experts
+    ), f"{path}: selection has {selection.num_experts} experts, the model {num_experts}"
     assert selection.ep_size == ep_size, (
         f"{path}: slot_order was built for ep_size {selection.ep_size}, the run uses {ep_size}; regenerate "
         "the selection for this EP size (the trainable set does not change)"

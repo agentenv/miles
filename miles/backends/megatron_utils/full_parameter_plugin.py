@@ -45,9 +45,7 @@ def ensure_full_parameter_tracking(actor) -> None:
     """Bind the global-version boundary once, from the configured start."""
 
     if state.full_parameter_rank_state(actor).policy_version is None:
-        state.initialize_full_parameter_tracking(
-            actor, state.full_parameter_initial_policy_version(actor.args, -1)
-        )
+        state.initialize_full_parameter_tracking(actor, state.full_parameter_initial_policy_version(actor.args, -1))
 
 
 def full_parameter_rank_call(

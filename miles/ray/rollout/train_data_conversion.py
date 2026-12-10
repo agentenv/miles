@@ -134,9 +134,9 @@ def convert_samples_to_train_data(
             seg = (sample.metadata or {}).get("segment_ids")
             if seg is None:
                 seg = [0] * sample.response_length
-            assert len(seg) == sample.response_length, (
-                f"segment_ids length {len(seg)} != response length {sample.response_length}"
-            )
+            assert (
+                len(seg) == sample.response_length
+            ), f"segment_ids length {len(seg)} != response length {sample.response_length}"
             segment_ids.append(list(seg))
         train_data["segment_ids"] = segment_ids
 
@@ -145,9 +145,7 @@ def convert_samples_to_train_data(
     if any(s.metadata and "tokens_after" in s.metadata for s in samples):
         train_data["tokens_after"] = [int((s.metadata or {}).get("tokens_after", 0)) for s in samples]
     if any(s.metadata and "gae_length" in s.metadata for s in samples):
-        train_data["gae_length"] = [
-            int((s.metadata or {}).get("gae_length") or s.response_length) for s in samples
-        ]
+        train_data["gae_length"] = [int((s.metadata or {}).get("gae_length") or s.response_length) for s in samples]
 
     # VAPO positive-example LM loss: explicit success judgement from the reward function
     # (sample.metadata['success'] / 'is_correct'); 1 / 0, -1 = missing (error at use).
@@ -339,6 +337,8 @@ def _get_training_sample_identity_columns(samples: list[Sample]) -> dict[str, li
         "lineage_output_indices": [x.output_index if (x := sample.lineage) is not None else 0 for sample in samples],
         "lineage_output_counts": [x.output_count if (x := sample.lineage) is not None else 1 for sample in samples],
     }
+
+
 SUCCESS_KEYS = ("success", "is_correct")
 
 

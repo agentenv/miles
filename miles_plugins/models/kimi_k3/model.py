@@ -95,12 +95,19 @@ def _check_cp_layout(args) -> None:
 
 def frozen_experts_are_mxfp4(args) -> bool:
     """The trainer keeps the routed experts as the checkpoint's MXFP4 bytes when it loads a compressed-tensors
-    MXFP4 checkpoint. Only a run whose experts stay frozen can: LoRA, or partial expert training, where the
+    MXFP4 checkpoint. Only a run whose experts stay frozen can: LoRA, partial expert training, or PRM-V6, where the
     selected experts get a BF16 master and every other expert stays MXFP4."""
     mxfp4 = hf_checkpoint_has_mxfp4_experts(args.backend.load)
-    assert not mxfp4 or is_lora_enabled(args) or args.partial_experts_selection is not None, (
-        f"{args.backend.load} keeps its routed experts as MXFP4, which only a LoRA run or --partial-experts-selection "
-        "(frozen experts) trains from; convert it with tools/convert_mxfp4_to_bf16.py for full-parameter training"
+    assert (
+        not mxfp4
+        or is_lora_enabled(args)
+        or args.partial_experts_selection is not None
+        or getattr(
+            args, "enable_prm_v6", False
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+    ), (
+        f"{args.backend.load} keeps its routed experts as MXFP4, which only a LoRA run, --partial-experts-selection, "
+        "or --enable-prm-v6 (frozen experts) trains from; convert it with tools/convert_mxfp4_to_bf16.py for full-parameter training"
     )
     return mxfp4
 
@@ -121,12 +128,39 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
         )
         # every MoE layer has its own trainable set: the selection must name exactly the model's MoE layers
         moe_layers = [i for i, is_moe in enumerate(config.moe_layer_freq) if is_moe]
-        assert layout.moe_layers == moe_layers, (
-            f"--partial-experts-selection covers layers {layout.moe_layers}, the model's MoE layers are {moe_layers}"
-        )
+        assert (
+            layout.moe_layers == moe_layers
+        ), f"--partial-experts-selection covers layers {layout.moe_layers}, the model's MoE layers are {moe_layers}"
         # the mbridge loader reads the table from the model config; the converter and R3 read the active layout
         config.partial_experts_layout = layout
         num_local_trainable = layout.num_local_trainable
+
+    if getattr(
+        args, "enable_prm_v6", False
+    ):  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.enable_prm_v6 = True
+        config.prm_mount_layers = getattr(
+            args, "prm_mount_layers", None
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_total_banks = getattr(
+            args, "prm_total_banks", 256
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_top_m = getattr(
+            args, "prm_top_m", 4
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_turn_window = getattr(
+            args, "prm_turn_window", 2048
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_pkm_heads = getattr(
+            args, "prm_pkm_heads", 8
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_pkm_grid_size = getattr(
+            args, "prm_pkm_grid_size", 194
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.freeze_mem_dense_opd = getattr(
+            args, "freeze_mem_dense_opd", False
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+
     block_spec = build_kimi_k3_spec(
         config,
         vp_stage=vp_stage,
@@ -137,3 +171,57 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
     # MILES_K31_RECOMPUTE_NUM_LAYERS_PER_STAGE: this stage's --recompute-method block layer count
     apply_stage_recompute(config, stage_layers=len(block_spec.layer_specs))
     return block_spec
+
+
+def add_prm_v6_args(parser) -> None:
+    """Register PRM-V6 sparse memory command-line flags on the argument parser."""
+    group = parser.add_argument_group("PRM-V6 Sparse Memory Layer")
+    group.add_argument(
+        "--enable-prm-v6",
+        action="store_true",
+        default=False,
+        help="Enable PRM-V6 sparse memory layer mounted at deep MLA layers.",
+    )
+    group.add_argument(
+        "--prm-stage",
+        type=str,
+        default="fill",
+        choices=["fill", "wave1_polish", "wave2_4_cpt", "wave1_opd", "wave2_4_opd"],
+        help="PRM-V6 trainable parameter stage.",
+    )
+    group.add_argument(
+        "--prm-total-banks",
+        type=int,
+        default=256,
+        help="Total number of memory banks (default: 256).",
+    )
+    group.add_argument(
+        "--prm-top-m",
+        type=int,
+        default=4,
+        help="Number of active banks routed per turn (default: 4).",
+    )
+    group.add_argument(
+        "--prm-turn-window",
+        type=int,
+        default=2048,
+        help="Maximum content tokens pooled per turn (default: 2048).",
+    )
+    group.add_argument(
+        "--prm-pkm-heads",
+        type=int,
+        default=8,
+        help="Number of PKM addressing heads (default: 8).",
+    )
+    group.add_argument(
+        "--prm-pkm-grid-size",
+        type=int,
+        default=194,
+        help="PKM 2D grid dimension (194x194 = 37636 slots/bank).",
+    )
+    group.add_argument(
+        "--freeze-mem-dense-opd",
+        action="store_true",
+        default=False,
+        help="Permanently freeze dense PRM reader during OPD.",
+    )

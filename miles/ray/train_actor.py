@@ -25,9 +25,9 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.distributed_utils import init_gloo_group, one_rank_at_a_time
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.flops_utils import ModelFlops, model_flops_from_hf_config
-from miles.utils.function_registry import load_function
 from miles.utils.ft_utils.heartbeat_utils import HeartbeatStatus, SimpleHeartbeat
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
+from miles.utils.function_registry import load_function
 from miles.utils.hf_utils.config import load_hf_config
 from miles.utils.init_once import InitOnce, init_once
 from miles.utils.logging_utils import configure_logger, rebind_env_reporting

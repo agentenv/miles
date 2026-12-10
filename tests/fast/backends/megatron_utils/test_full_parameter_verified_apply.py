@@ -12,6 +12,21 @@ from __future__ import annotations
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_dp_replicas import cluster  # noqa: F401 - fixture
+from tests.fast.backends.megatron_utils.test_full_parameter_dp_replicas import (  # noqa: F401 - fixture
+    _assert_replicas_identical,
+    _install,
+    _merged,
+)
+from tests.fast.backends.megatron_utils.test_full_parameter_dp_replicas import _target as _dp_target
+from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
+    _apply,
+    _CountingRay,
+    _master_bits,
+    _model_bits,
+    _split_actor,
+    _target,
+)
 
 from miles.backends.megatron_utils.full_parameter_state import (
     export_full_parameter_chunked_shard,
@@ -24,21 +39,6 @@ from miles.ray.full_parameter_transport import (
     apply_chunked_cut,
     export_chunked_cut,
     record_local_step,
-)
-from tests.fast.backends.megatron_utils.test_full_parameter_dp_replicas import (  # noqa: F401 - fixture
-    _assert_replicas_identical,
-    _install,
-    _merged,
-    cluster,
-)
-from tests.fast.backends.megatron_utils.test_full_parameter_dp_replicas import _target as _dp_target
-from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
-    _apply,
-    _CountingRay,
-    _master_bits,
-    _model_bits,
-    _split_actor,
-    _target,
 )
 
 
@@ -77,8 +77,12 @@ def _two_applies(monkeypatch, *, ahead):
             for descriptor, refs in zip(target.fragments, target.chunk_refs, strict=True):
                 if descriptor.fragment_id in replaced:
                     verify_stored_fragment_chunks(
-                        descriptor, refs, parameter_layout_hash=target.parameter_layout_hash,
-                        plan_hash=target.plan_hash, ray_module=ray)
+                        descriptor,
+                        refs,
+                        parameter_layout_hash=target.parameter_layout_hash,
+                        plan_hash=target.plan_hash,
+                        ray_module=ray,
+                    )
             results.append(_apply_verified(actor, target, ray, token, _verified(target, replaced)))
         else:
             results.append(_apply(actor, target, ray, token, skip=True))
@@ -141,7 +145,8 @@ def test_a_malformed_verified_mapping_is_refused(monkeypatch):
     target = _target(exported, ray, 1, {1: [30.5, -1.25, 1e-30]})
     with pytest.raises(ValueError, match="verified fragments"):
         prepare_full_parameter_chunked_shard(
-            actor, target, commit_token="bad", ray_module=ray, verified_fragments={"1": "x"})
+            actor, target, commit_token="bad", ray_module=ray, verified_fragments={"1": "x"}
+        )
 
 
 def test_the_transport_advertises_the_verified_apply():
@@ -159,8 +164,7 @@ async def test_replica_ranks_skip_the_checks_of_verified_fragments(cluster):  # 
         await record_local_step(group, base_policy_version=1, rollout_id=1)
         deferred = await export_chunked_cut(group, 1, 1, max_chunk_bytes=16, defer_payload=True)
         changed = 0
-        target = _dp_target(
-            deferred, ray, 2, lambda d: _merged(d) * 3 if d.fragment_id == changed else None)
+        target = _dp_target(deferred, ray, 2, lambda d: _merged(d) * 3 if d.fragment_id == changed else None)
         claim = None
         if verified:
             claim = {}
@@ -168,11 +172,16 @@ async def test_replica_ranks_skip_the_checks_of_verified_fragments(cluster):  # 
                 for descriptor, refs in zip(shard.fragments, shard.chunk_refs, strict=True):
                     if descriptor.fragment_id == changed:
                         verify_stored_fragment_chunks(
-                            descriptor, refs, parameter_layout_hash=shard.parameter_layout_hash,
-                            plan_hash=shard.plan_hash, ray_module=ray)
+                            descriptor,
+                            refs,
+                            parameter_layout_hash=shard.parameter_layout_hash,
+                            plan_hash=shard.plan_hash,
+                            ray_module=ray,
+                        )
                         claim[changed] = descriptor.payload_hash
-        await apply_chunked_cut(group, target, commit_token="dp-apply-2", skip_resident_fragments=True,
-                                verified_fragments=claim)
+        await apply_chunked_cut(
+            group, target, commit_token="dp-apply-2", skip_resident_fragments=True, verified_fragments=claim
+        )
         stats = [full_parameter_rank_state(rank).apply_stats for rank in ranks]
         return _assert_replicas_identical(ranks), stats
 
@@ -189,4 +198,5 @@ async def test_replica_ranks_skip_the_checks_of_verified_fragments(cluster):  # 
     assert sum(s["prepare"]["verified_ahead_fragments"] for s in ahead_stats) == 1
     # The commits still copy the changed fragment into the owner and its replicas.
     assert [s["commit"]["replica_copied_fragments"] for s in ahead_stats] == [
-        s["commit"]["replica_copied_fragments"] for s in checked_stats]
+        s["commit"]["replica_copied_fragments"] for s in checked_stats
+    ]

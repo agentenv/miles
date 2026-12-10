@@ -46,7 +46,7 @@ NAMES = ("out", "d_prefix_sum", "d_block_residual", "d_score_proj", "d_score_nor
 def test_fp32_blocks_match_one_call(tokens, blocks, chunk):
     whole = _run(tokens, blocks, 0, torch.float32)
     parts = _run(tokens, blocks, chunk, torch.float32)
-    for name, a, b in zip(NAMES, whole, parts):
+    for name, a, b in zip(NAMES, whole, parts, strict=True):
         assert a.shape == b.shape, name
         err, scale = _max_err(a, b)
         print(f"fp32 T={tokens} blocks={blocks} chunk={chunk} {name} max_abs_err={err:.3e} max_ref={scale:.3e}")
@@ -58,7 +58,7 @@ def test_fp32_blocks_match_one_call(tokens, blocks, chunk):
 def test_bf16_blocks_match_one_call(blocks):
     whole = _run(100, blocks, 0, torch.bfloat16)
     parts = _run(100, blocks, 32, torch.bfloat16)
-    for name, a, b in zip(NAMES, whole, parts):
+    for name, a, b in zip(NAMES, whole, parts, strict=True):
         err, scale = _max_err(a, b)
         print(f"bf16 blocks={blocks} {name} max_abs_err={err:.3e} max_ref={scale:.3e}")
         # per-token math is unchanged in blocks; only the fp32 weight-grad sum over tokens reorders

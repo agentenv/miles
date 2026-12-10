@@ -57,7 +57,6 @@ class TestAbort:
         assert sample.metadata["start_rollout_id"] == 17
         assert "Failed to abort worker at http://unresponsive: worker cannot answer" in caplog.text
 
-
     async def test_discarded_groups_are_tallied_without_partial_rollout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Without partial rollout the drained groups are counted for the all-samples hook; a drained group that
         raised counts as unknown and does not fail the abort."""
@@ -102,6 +101,7 @@ class TestAbort:
             "response_tokens": 17,
             "unknown_groups": 1,
         }
+
 
 class TestGroupErrors:
     async def test_a_non_retryable_group_error_stops_the_rollout(self, monkeypatch: pytest.MonkeyPatch) -> None:

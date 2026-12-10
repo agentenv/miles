@@ -23,8 +23,12 @@ from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 
 _TOOL_CALL_TEXT = '<tool_call>\n{"name": "exec_command", "arguments": {"cmd": "ls"}}\n</tool_call>'
 _TOOLS = [
-    {"type": "function", "name": "exec_command", "description": "run a shell command",
-     "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}},
+    {
+        "type": "function",
+        "name": "exec_command",
+        "description": "run a shell command",
+        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]},
+    },
     {"type": "namespace", "name": "subagents", "tools": []},  # Codex sends these; the policy is not offered them
 ]
 
@@ -48,9 +52,13 @@ _V2_ARGS = {
 def _env(extra: dict | None = None):
     with with_mock_server(process_fn=_process_fn) as backend:
         config = make_session_server_config(
-            backend_url=backend.url, timeout=30, hf_checkpoint="Qwen/Qwen3-0.6B",
-            apply_chat_template_kwargs={"enable_thinking": False}, tito_model="default",
-            instance_id=uuid.uuid4().hex, **({"pause_generation_mode": "retract"} | (extra or {})),
+            backend_url=backend.url,
+            timeout=30,
+            hf_checkpoint="Qwen/Qwen3-0.6B",
+            apply_chat_template_kwargs={"enable_thinking": False},
+            tito_model="default",
+            instance_id=uuid.uuid4().hex,
+            **({"pause_generation_mode": "retract"} | (extra or {})),
         )
         port = find_available_port(31000)
         server = UvicornThreadServer(SessionServer(config).app, host="127.0.0.1", port=port)
@@ -80,8 +88,17 @@ def _records(url: str, sid: str) -> list[dict]:
 
 
 def _codex_request(items: list[dict], **extra) -> dict:
-    return {"model": "policy", "instructions": "You are Codex.", "input": items, "tools": _TOOLS,
-            "tool_choice": "auto", "parallel_tool_calls": False, "store": False, "stream": False, **extra}
+    return {
+        "model": "policy",
+        "instructions": "You are Codex.",
+        "input": items,
+        "tools": _TOOLS,
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "store": False,
+        "stream": False,
+        **extra,
+    }
 
 
 def _user(text: str) -> dict:
@@ -93,52 +110,103 @@ def _sse(body: str) -> list[tuple[str, dict]]:
     for block in body.split("\n\n"):
         if block.strip():
             event, data = block.split("\n", 1)
-            out.append((event[len("event: "):], json.loads(data[len("data: "):])))
+            out.append((event[len("event: ") :], json.loads(data[len("data: ") :])))
     return out
 
 
 class TestTranslation:
     def test_codex_history_becomes_chat_messages(self):
-        chat = ra.to_chat_request(_codex_request([
-            _user("list files"),
-            {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": '{"cmd":"ls"}'},
-            {"type": "function_call_output", "call_id": "call_1", "output": "file-a"},
-        ], max_output_tokens=64, temperature=1.0))
+        chat = ra.to_chat_request(
+            _codex_request(
+                [
+                    _user("list files"),
+                    {
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "exec_command",
+                        "arguments": '{"cmd":"ls"}',
+                    },
+                    {"type": "function_call_output", "call_id": "call_1", "output": "file-a"},
+                ],
+                max_output_tokens=64,
+                temperature=1.0,
+            )
+        )
         assert chat["messages"] == [
             {"role": "system", "content": "You are Codex."},
             {"role": "user", "content": "list files"},
-            {"role": "assistant", "content": "",
-             "tool_calls": [{"id": "call_1", "type": "function",
-                             "function": {"name": "exec_command", "arguments": '{"cmd":"ls"}'}}]},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "exec_command", "arguments": '{"cmd":"ls"}'},
+                    }
+                ],
+            },
             {"role": "tool", "tool_call_id": "call_1", "content": "file-a"},
         ]
         assert [t["function"]["name"] for t in chat["tools"]] == ["exec_command"]  # namespace left out
         assert chat["stream"] is False and chat["max_tokens"] == 64 and chat["temperature"] == 1.0
 
-    @pytest.mark.parametrize("bad", [
-        {"previous_response_id": "resp_1"},
-        {"input": []},
-        {"input": [{"type": "compaction"}]},
-        {"tools": [{"type": "custom", "name": "x"}]},
-    ])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"previous_response_id": "resp_1"},
+            {"input": []},
+            {"input": [{"type": "compaction"}]},
+            {"tools": [{"type": "custom", "name": "x"}]},
+        ],
+    )
     def test_unsupported_shapes_are_refused(self, bad):
         with pytest.raises(ra.ResponsesRequestError):
             ra.to_chat_request({**_codex_request([_user("hi")]), **bad})
 
     def test_completion_renders_as_response_items_and_events(self):
-        completion = {"id": "chatcmpl-1", "created": 1, "usage": {"prompt_tokens": 5, "completion_tokens": 2,
-                                                                     "total_tokens": 7},
-                      "choices": [{"finish_reason": "tool_calls", "message": {
-                          "role": "assistant", "content": None, "tool_calls": [
-                              {"id": "call_9", "type": "function",
-                               "function": {"name": "exec_command", "arguments": '{"cmd":"ls"}'}}]}}]}
+        completion = {
+            "id": "chatcmpl-1",
+            "created": 1,
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_9",
+                                "type": "function",
+                                "function": {"name": "exec_command", "arguments": '{"cmd":"ls"}'},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
         response = ra.to_response(completion, _codex_request([_user("x")]))
         assert response["status"] == "completed" and response["usage"]["output_tokens"] == 2
-        assert response["output"] == [{"type": "function_call", "id": "fc_call_9", "call_id": "call_9",
-                                       "status": "completed", "name": "exec_command", "arguments": '{"cmd":"ls"}'}]
+        assert response["output"] == [
+            {
+                "type": "function_call",
+                "id": "fc_call_9",
+                "call_id": "call_9",
+                "status": "completed",
+                "name": "exec_command",
+                "arguments": '{"cmd":"ls"}',
+            }
+        ]
         events = [e for e, _ in _sse(ra.to_sse(response).decode())]
-        assert events == ["response.created", "response.output_item.added", "response.function_call_arguments.delta",
-                          "response.function_call_arguments.done", "response.output_item.done", "response.completed"]
+        assert events == [
+            "response.created",
+            "response.output_item.added",
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
 
     def test_length_cut_is_incomplete(self):
         completion = {"id": "c", "choices": [{"finish_reason": "length", "message": {"content": "par"}}]}
@@ -169,11 +237,22 @@ class TestRoute:
         assert call["type"] == "function_call" and call["name"] == "exec_command"
 
         # Codex replays the whole history with store:false.
-        second = _post(env.url, sid, _codex_request([
-            _user("list files"),
-            {"type": "function_call", "call_id": call["call_id"], "name": call["name"], "arguments": call["arguments"]},
-            {"type": "function_call_output", "call_id": call["call_id"], "output": "file-a"},
-        ]))
+        second = _post(
+            env.url,
+            sid,
+            _codex_request(
+                [
+                    _user("list files"),
+                    {
+                        "type": "function_call",
+                        "call_id": call["call_id"],
+                        "name": call["name"],
+                        "arguments": call["arguments"],
+                    },
+                    {"type": "function_call_output", "call_id": call["call_id"], "output": "file-a"},
+                ]
+            ),
+        )
         assert second.status_code == 200, second.text
         assert second.json()["output"][0]["content"][0]["text"] == "done"
         records = _records(env.url, sid)

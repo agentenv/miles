@@ -19,7 +19,9 @@ SOURCE = REPO / "miles/backends/megatron_utils/model_provider.py"
 
 def _freeze_fn():
     tree = ast.parse(SOURCE.read_text())
-    (node,) = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_freeze_for_partial_experts"]
+    (node,) = [
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_freeze_for_partial_experts"
+    ]
     module = ast.Module(body=[node], type_ignores=[])
     namespace = {"TrainerConfig": object, "GPTModel": object, "logger": logging.getLogger(__name__)}
     exec(compile(module, str(SOURCE), "exec"), namespace)
@@ -86,7 +88,9 @@ def _expert_grad(model):
 
 
 def _args():
-    return SimpleNamespace(partial_experts_selection="selection.json", backend=SimpleNamespace(moe_router_bias_update_rate=0))
+    return SimpleNamespace(
+        partial_experts_selection="selection.json", backend=SimpleNamespace(moe_router_bias_update_rate=0)
+    )
 
 
 def test_reentrant_recompute_loses_first_stage_expert_grad_without_the_hook():

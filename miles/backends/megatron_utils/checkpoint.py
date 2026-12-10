@@ -232,9 +232,7 @@ def _is_megatron_checkpoint(path: str | Path) -> bool:
 
 @contextmanager
 def _hide_critic_value_head_from_hf_load(ddp_model):
-    value_heads = [
-        head for chunk in unwrap_model(ddp_model) for head in iter_value_heads(chunk, LinearForLastLayer)
-    ]
+    value_heads = [head for chunk in unwrap_model(ddp_model) for head in iter_value_heads(chunk, LinearForLastLayer)]
     for chunk, name, _ in value_heads:
         delattr(chunk, name)
     try:

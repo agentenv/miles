@@ -1,7 +1,8 @@
 """segment_ids (CompactionRL cross-segment GAE) flow from Sample.metadata into train shards. No Ray needed."""
 
-from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp_raw
 from tests.fast.ray.rollout.conftest import make_args, make_sample
+
+from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp_raw
 
 
 def _convert(samples):

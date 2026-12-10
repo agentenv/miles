@@ -15,6 +15,14 @@ from dataclasses import replace
 
 import pytest
 import torch
+from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
+    _apply,
+    _CountingRay,
+    _master_bits,
+    _model_bits,
+    _split_actor,
+    _target,
+)
 
 from miles.backends.megatron_utils import full_parameter_state as fps
 from miles.backends.megatron_utils.full_parameter_plugin import PLUGIN_PATH, full_parameter_rank_call
@@ -36,26 +44,25 @@ from miles.ray.full_parameter_transport import (
     materialize_chunked_fragments,
     optimizer_states,
 )
-from tests.fast.backends.megatron_utils.test_full_parameter_resident_apply import (
-    _apply,
-    _CountingRay,
-    _master_bits,
-    _model_bits,
-    _split_actor,
-    _target,
-)
 
 
 def _export(actor, ray, *, defer, policy_version=0, generation=0):
-    return export_full_parameter_chunked_shard(actor, policy_version=policy_version,
-                                               local_step_generation=generation, max_chunk_bytes=8,
-                                               ray_module=ray, defer_payload=defer)
+    return export_full_parameter_chunked_shard(
+        actor,
+        policy_version=policy_version,
+        local_step_generation=generation,
+        max_chunk_bytes=8,
+        ray_module=ray,
+        defer_payload=defer,
+    )
 
 
 def _values(state, ray):
     """Each fragment's stored float bits, in chunk order."""
-    return {descriptor.fragment_id: [ray.objects[ref].view(torch.int32) for ref in refs]
-            for descriptor, refs in zip(state.fragments, state.chunk_refs, strict=True)}
+    return {
+        descriptor.fragment_id: [ray.objects[ref].view(torch.int32) for ref in refs]
+        for descriptor, refs in zip(state.fragments, state.chunk_refs, strict=True)
+    }
 
 
 @pytest.mark.parametrize("block, threads", [(1, 1), (2, 4), (1 << 21, 8)])
@@ -245,10 +252,13 @@ def test_the_transport_defers_and_materializes_through_the_plugin(monkeypatch):
     assert isinstance(cut, FullParameterChunkedCut)
     operations = [operation for operation, _kwargs in group.calls]
     assert operations.count("materialize_full_parameter_fragments") == 1
-    export_kwargs = next(kwargs for operation, kwargs in group.calls if operation == "export_full_parameter_chunked_shard")
+    export_kwargs = next(
+        kwargs for operation, kwargs in group.calls if operation == "export_full_parameter_chunked_shard"
+    )
     assert export_kwargs["defer_payload"] is True
-    assert [kwargs.get("check_model") for operation, kwargs in group.calls
-            if operation == "full_parameter_optimizer_state"] == [False, None]
+    assert [
+        kwargs.get("check_model") for operation, kwargs in group.calls if operation == "full_parameter_optimizer_state"
+    ] == [False, None]
 
 
 def test_a_plain_export_keeps_its_kwargs(monkeypatch):
@@ -257,6 +267,6 @@ def test_a_plain_export_keeps_its_kwargs(monkeypatch):
     monkeypatch.setattr(fps, "_resolve_ray_module", lambda _module: _CountingRay())
     group = _PluginGroup(actor)
     asyncio.run(export_chunked_cut(group, 0, 0, max_chunk_bytes=8))
-    (operation, kwargs), = [call for call in group.calls if call[0] == "export_full_parameter_chunked_shard"]
+    ((operation, kwargs),) = [call for call in group.calls if call[0] == "export_full_parameter_chunked_shard"]
     assert "defer_payload" not in kwargs
     assert replace  # keep the import for helpers that build variants
