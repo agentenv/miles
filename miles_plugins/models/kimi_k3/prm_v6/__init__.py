@@ -15,18 +15,9 @@ from .peer_swiglu import (
     apply_single_layer_softcap,
 )
 from .pkm_lookahead import PKMLookaheadReader, unit_rms
-from .quant_int4_g32 import (
-    dequantize_int4_sym_g32,
-    export_prm_manifest_and_archive,
-    quantize_int4_sym_g32,
-)
+from .quant_int4_g32 import dequantize_int4_sym_g32, export_prm_manifest_and_archive, quantize_int4_sym_g32
 from .router_hyb13 import Hyb13Router
-from .sharding import (
-    IntraNodeBankSharder,
-    ShardedRankMemorySlice,
-    get_edp_host_ownership,
-    snake_pair_banks,
-)
+from .sharding import IntraNodeBankSharder, ShardedRankMemorySlice, get_edp_host_ownership, snake_pair_banks
 
 __all__ = [
     "BankSlotTable",

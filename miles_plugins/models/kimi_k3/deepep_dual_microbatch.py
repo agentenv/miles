@@ -15,16 +15,13 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from miles_plugins.kernels.mxfp4_transpose_mxfp8 import (
-    dequantize_from_mxfp8,
-    quantize_to_mxfp8,
-)
+from miles_plugins.kernels.mxfp4_transpose_mxfp8 import dequantize_from_mxfp8, quantize_to_mxfp8
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +54,7 @@ class PRMDeepEPHierarchicalDispatcher:
         self.ep_size = ep_size
         self.num_sms = num_sms
         self.group = group
-        self.device = device or (
-            torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
-        )
+        self.device = device or (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
 
         self.buffer = None
         if deep_ep is not None and self.device.type == "cuda":
@@ -68,15 +63,15 @@ class PRMDeepEPHierarchicalDispatcher:
                 self.buffer = deep_ep.Buffer(group=group)
                 self.buffer.set_num_sms(num_sms)
             except Exception as e:
-                logger.warning(
-                    "DeepEP buffer initialization failed, using simulation: %s", e
-                )
+                logger.warning("DeepEP buffer initialization failed, using simulation: %s", e)
                 self.buffer = None
 
     def set_num_sms(self, num_sms: int) -> None:
         """Dynamically set the number of SMs dedicated to communication."""
         self.num_sms = num_sms
-        if self.buffer is not None and hasattr(self.buffer, "set_num_sms"):
+        if self.buffer is not None and hasattr(
+            self.buffer, "set_num_sms"
+        ):  # config-access-exempt: DeepEP buffer version varies across optional native builds
             self.buffer.set_num_sms(num_sms)
 
     def get_num_sms(self) -> int:
@@ -103,9 +98,7 @@ class PRMDeepEPHierarchicalDispatcher:
         # In simulation: simulate FP8 wire dispatch and intra-node routing
         tokens_2d = tokens.reshape(-1, hidden_dim)
         fp8_tokens, scale = quantize_to_mxfp8(tokens_2d, group_size=32)
-        sim_tokens = dequantize_from_mxfp8(
-            fp8_tokens, scale, group_size=32, dtype=tokens.dtype
-        )
+        sim_tokens = dequantize_from_mxfp8(fp8_tokens, scale, group_size=32, dtype=tokens.dtype)
 
         meta = {
             "orig_shape": orig_shape,
@@ -126,13 +119,8 @@ class PRMDeepEPHierarchicalDispatcher:
         topk_weights = meta.get("topk_weights")
 
         out = expert_outputs.view(*orig_shape)
-        if topk_weights is not None:
-            # If topk has multiple experts per token, apply weights
-            if topk_weights.dim() == 2 and topk_weights.shape[-1] > 1:
-                weight_sum = topk_weights.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-                norm_weights = topk_weights / weight_sum
-                # In single-process simulation, expert_outputs already correspond to token outputs
-                pass
+        if topk_weights is not None and topk_weights.dim() == 2 and topk_weights.shape[-1] == 1:
+            out = out * topk_weights.to(out.dtype)
 
         return out
 
@@ -258,7 +246,6 @@ class DualMicrobatchOverlapScheduler:
             assert saved_inp0 is not None
 
             # Backward step on layer l for MB0
-            saved_inp0_requires_grad = saved_inp0.requires_grad
             saved_inp0_leaf = saved_inp0.detach().requires_grad_(True)
             out_l0 = layer(saved_inp0_leaf)
 

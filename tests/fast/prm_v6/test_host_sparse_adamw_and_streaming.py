@@ -3,27 +3,22 @@
 
 import json
 import os
-import shutil
 import tempfile
+
 import pytest
 import torch
 import torch.nn as nn
+from tools.preprocess_prm_uint32_shards import preprocess_jsonl
 
-from miles_plugins.optim.host_sparse_adamw import (
-    HostSparseAdamW,
-    parse_cpulist,
-    get_numa_topology,
-    partition_slots_proportional,
-)
-from miles_plugins.optim.nvme_dual_slot_ckpt import DualSlotNVMeCheckpointer
+from miles.data.streaming_uint32_mmap import RollingShardPrefetchManager, StreamingUint32MmapDataset
 from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import (
-    quantize_int4_sym_g32,
-    dequantize_int4_sym_g32,
     compute_sqnr,
+    dequantize_int4_sym_g32,
     export_prm_manifest_and_archive,
+    quantize_int4_sym_g32,
 )
-from tools.preprocess_prm_uint32_shards import preprocess_jsonl, ShardWriter
-from miles.data.streaming_uint32_mmap import StreamingUint32MmapDataset, RollingShardPrefetchManager
+from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW, parse_cpulist, partition_slots_proportional
+from miles_plugins.optim.nvme_dual_slot_ckpt import DualSlotNVMeCheckpointer
 
 
 def test_sparse_adamw_weight_decay_zero_enforced():
@@ -46,7 +41,7 @@ def test_sparse_adamw_cold_slots_unmoved_and_active_matches_pytorch():
 
     active_slots = [2, 7, 19, 28]
 
-    for step in range(6):
+    for _step in range(6):
         grads = torch.randn(len(active_slots), slot_dim)
 
         # Sparse step

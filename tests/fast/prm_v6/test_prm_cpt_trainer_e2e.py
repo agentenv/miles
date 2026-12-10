@@ -16,31 +16,22 @@ import copy
 import hashlib
 import json
 import os
-import shutil
-import tempfile
-from typing import Any, Dict, List
+from typing import Any
 
 import pytest
 import torch
 import torch.nn as nn
 
-from miles.backends.megatron_utils.prm_cpt_trainer import (
-    PRMCPTConfig,
-    PRMCPTTrainer,
-    compute_pre_attn_sha256,
-)
-from miles_plugins.models.kimi_k3.prm_v6 import (
-    IsomorphicKimiK31BlockAttnResModel,
-    compute_param_sha256,
-)
+from miles.backends.megatron_utils.prm_cpt_trainer import PRMCPTConfig, PRMCPTTrainer, compute_pre_attn_sha256
+from miles_plugins.models.kimi_k3.prm_v6 import IsomorphicKimiK31BlockAttnResModel, compute_param_sha256
 
 
 def _make_sample(
     seq_len: int,
     dim: int,
-    active_banks: List[int],
+    active_banks: list[int],
     doc_hash: int,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Create synthetic CPT and OPD training sample."""
     b_tensor = torch.tensor(active_banks, dtype=torch.int64).unsqueeze(0).repeat(seq_len, 1)
     mask = torch.ones(seq_len, dtype=torch.bool)
@@ -122,7 +113,7 @@ def test_wave1_full_lifecycle_and_exact_teacher(tmp_path) -> None:
     # 2. Verify int4_sym_g32 manifest and exported shards
     manifest_file = os.path.join(export_dir, "prm_manifest.json")
     assert os.path.isfile(manifest_file), "prm_manifest.json was not generated!"
-    with open(manifest_file, "r", encoding="utf-8") as f:
+    with open(manifest_file, encoding="utf-8") as f:
         manifest = json.load(f)
     assert manifest["wave_id"] == 1
     assert manifest["active_bank_ids"] == [0, 1, 2, 3]
@@ -134,7 +125,7 @@ def test_wave1_full_lifecycle_and_exact_teacher(tmp_path) -> None:
 
     # 3. Verify sealed pre_attn JSON
     assert os.path.isfile(sealed_path), "sealed_pre_attn_sha256.json was not created!"
-    with open(sealed_path, "r", encoding="utf-8") as f:
+    with open(sealed_path, encoding="utf-8") as f:
         sealed_data = json.load(f)
     assert sealed_data["wave_id"] == 1
     actual_pre_attn_hashes = compute_pre_attn_sha256(model, (2, 3))
@@ -255,8 +246,10 @@ def test_wave2_transition_frozen_banks_and_tamper_breaker(tmp_path) -> None:
     # Snapshot sealed pre_attn and Wave 1 bank weights
     sealed_pre_attn_before = compute_pre_attn_sha256(model, (2, 3))
     wave1_bank_hashes_before = {
-        b: (compute_param_sha256(model.shared_memory_table.banks[b].u),
-            compute_param_sha256(model.shared_memory_table.banks[b].v))
+        b: (
+            compute_param_sha256(model.shared_memory_table.banks[b].u),
+            compute_param_sha256(model.shared_memory_table.banks[b].v),
+        )
         for b in [0, 1, 2, 3]
     }
 

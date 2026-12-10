@@ -3,7 +3,8 @@
 
 import contextlib
 import logging
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
+from collections.abc import Callable
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -24,18 +25,18 @@ class PointerSwapWhiteBoxTeacher:
     def __init__(
         self,
         model: nn.Module,
-        mounted_layers: Optional[List[int]] = None,
+        mounted_layers: list[int] | None = None,
     ):
         self.model = model
         self.mounted_layers = mounted_layers or DEFAULT_MOUNTED_LAYERS
-        self.teacher_snapshots: Dict[str, torch.Tensor] = {}
-        self.student_ptrs: Dict[str, torch.Tensor] = {}
+        self.teacher_snapshots: dict[str, torch.Tensor] = {}
+        self.student_ptrs: dict[str, torch.Tensor] = {}
 
         self._snapshot_pre_attn_params()
 
-    def _get_pre_attn_params(self) -> Dict[str, torch.nn.Parameter]:
+    def _get_pre_attn_params(self) -> dict[str, torch.nn.Parameter]:
         """Find pre_attn parameters in the mounted layers of the model."""
-        params: Dict[str, torch.nn.Parameter] = {}
+        params: dict[str, torch.nn.Parameter] = {}
         for name, param in self.model.named_parameters():
             for l_idx in self.mounted_layers:
                 layer_tag = f"layers.{l_idx}."
@@ -65,14 +66,22 @@ class PointerSwapWhiteBoxTeacher:
                 self.student_ptrs[name] = param.data
                 param.data = self.teacher_snapshots[name]
 
-        if hasattr(self.model, "set_prm_enabled"):
+        if hasattr(
+            self.model, "set_prm_enabled"
+        ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.set_prm_enabled(False)
-        elif hasattr(self.model, "prm_enabled"):
+        elif hasattr(
+            self.model, "prm_enabled"
+        ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.prm_enabled = False
 
-        if hasattr(self.model, "set_moe_r3_replay_enabled"):
+        if hasattr(
+            self.model, "set_moe_r3_replay_enabled"
+        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
             self.model.set_moe_r3_replay_enabled(False)
-        elif hasattr(self.model, "moe_r3_replay_enabled"):
+        elif hasattr(
+            self.model, "moe_r3_replay_enabled"
+        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
             self.model.moe_r3_replay_enabled = False
 
     def restore_to_student(self) -> None:
@@ -83,14 +92,22 @@ class PointerSwapWhiteBoxTeacher:
                 param.data = self.student_ptrs[name]
         self.student_ptrs.clear()
 
-        if hasattr(self.model, "set_prm_enabled"):
+        if hasattr(
+            self.model, "set_prm_enabled"
+        ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.set_prm_enabled(True)
-        elif hasattr(self.model, "prm_enabled"):
+        elif hasattr(
+            self.model, "prm_enabled"
+        ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.prm_enabled = True
 
-        if hasattr(self.model, "set_moe_r3_replay_enabled"):
+        if hasattr(
+            self.model, "set_moe_r3_replay_enabled"
+        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
             self.model.set_moe_r3_replay_enabled(True)
-        elif hasattr(self.model, "moe_r3_replay_enabled"):
+        elif hasattr(
+            self.model, "moe_r3_replay_enabled"
+        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
             self.model.moe_r3_replay_enabled = True
 
     @contextlib.contextmanager
@@ -105,10 +122,10 @@ class PointerSwapWhiteBoxTeacher:
 
 def apply_freeze_mem_dense_opd(
     model: nn.Module,
-    sparse_optimizer: Optional[Any] = None,
+    sparse_optimizer: Any | None = None,
     reset_optimizer_moments: bool = True,
     is_wave1: bool = True,
-    mounted_layers: Optional[List[int]] = None,
+    mounted_layers: list[int] | None = None,
 ) -> None:
     """Enforce OPD freeze rules: lock dense Reader weights and EMA, reset sparse optimizer.
 
@@ -127,11 +144,7 @@ def apply_freeze_mem_dense_opd(
 
         is_pre_attn = any(
             f"layers.{l_idx}." in name
-            and (
-                "pre_attn" in name
-                or "self_attention." in name
-                or "input_layernorm." in name
-            )
+            and ("pre_attn" in name or "self_attention." in name or "input_layernorm." in name)
             for l_idx in mounted
         )
         if is_pre_attn:
@@ -139,17 +152,26 @@ def apply_freeze_mem_dense_opd(
 
     # Freeze CausalMeanCenterer EMA buffers
     for module in model.modules():
-        if module.__class__.__name__ == "CausalMeanCenterer" or hasattr(module, "freeze_ema"):
-            if callable(getattr(module, "freeze_ema", None)):
-                module.freeze_ema()
+        if module.__class__.__name__ == "CausalMeanCenterer" or hasattr(
+            module, "freeze_ema"
+        ):  # config-access-exempt: generic nn.Module walk locates centerer hooks
+            freeze_fn = getattr(
+                module, "freeze_ema", None
+            )  # config-access-exempt: generic nn.Module walk supports method or boolean freeze_ema
+            if callable(freeze_fn):
+                freeze_fn()
             else:
                 module.freeze_ema = True
-            if hasattr(module, "ema_frozen"):
+            if hasattr(
+                module, "ema_frozen"
+            ):  # config-access-exempt: CausalMeanCenterer variants expose optional ema_frozen flag
                 module.ema_frozen = True
 
     # Zero optimizer moments on CPT -> OPD transition
     if sparse_optimizer is not None and reset_optimizer_moments:
-        if hasattr(sparse_optimizer, "zero_moments"):
+        if hasattr(
+            sparse_optimizer, "zero_moments"
+        ):  # config-access-exempt: custom HostSparseAdamW method absent on standard torch.optim.Optimizer
             sparse_optimizer.zero_moments(reset_steps=True)
 
 
@@ -170,13 +192,13 @@ def compute_replayed_gate_weights(
 
 
 def validate_and_prepare_opd_replay(
-    sample: Dict[str, Any],
-    current_wave_banks: Union[Set[int], List[int]],
-) -> Dict[str, Any]:
+    sample: dict[str, Any],
+    current_wave_banks: set[int] | list[int],
+) -> dict[str, Any]:
     """Validate sample PRM metadata and verify all active bank IDs belong to current wave."""
     wave_banks_set = set(current_wave_banks)
 
-    active_banks: List[int] = []
+    active_banks: list[int] = []
     if "prm_stage1_bank_ids" in sample:
         banks = sample["prm_stage1_bank_ids"]
         if isinstance(banks, torch.Tensor):
@@ -208,8 +230,8 @@ class _VocabParallelDivergenceFn(torch.autograd.Function):
         logits_t: torch.Tensor,
         mode: str,
         temperature: float,
-        tp_group: Optional[Any],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tp_group: Any | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         import torch.distributed as dist
 
         z_s = logits_s.float() / temperature
@@ -265,7 +287,7 @@ class _VocabParallelDivergenceFn(torch.autograd.Function):
 
         # Scale by T^2; since z_s = logits_s / T, d(T^2 * div)/d(logits_s) = T * d(div)/d(z_s).
         ctx.save_for_backward((temperature * grad_z_s).to(logits_s.dtype))
-        loss_scaled = (temperature ** 2) * div
+        loss_scaled = (temperature**2) * div
         return loss_scaled, rev_kl.detach(), fwd_kl.detach()
 
     @staticmethod
@@ -285,12 +307,12 @@ class ChunkedVocabParallelKL(nn.Module):
 
     def __init__(
         self,
-        lm_head: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        lm_head: Callable[[torch.Tensor], torch.Tensor] | None = None,
         chunk_size: int = 512,
         mode: str = "reverse_kl",
         temperature: float = 1.0,
-        tp_group: Optional[Any] = None,
-        tp_lm_heads: Optional[List[Callable[[torch.Tensor], torch.Tensor]]] = None,
+        tp_group: Any | None = None,
+        tp_lm_heads: list[Callable[[torch.Tensor], torch.Tensor]] | None = None,
         reduce_hidden_grad_across_tp: bool = False,
     ):
         super().__init__()
@@ -310,10 +332,10 @@ class ChunkedVocabParallelKL(nn.Module):
         self,
         h_s_chunk: torch.Tensor,
         h_t_chunk: torch.Tensor,
-        tp_heads: List[Callable[[torch.Tensor], torch.Tensor]],
+        tp_heads: list[Callable[[torch.Tensor], torch.Tensor]],
         mode: str,
         temperature: float,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Exact multi-shard vocab-parallel reduction across simulated TP shards."""
         logits_s_shards = [head(h_s_chunk) for head in tp_heads]
         with torch.no_grad():
@@ -337,7 +359,7 @@ class ChunkedVocabParallelKL(nn.Module):
         p_kl_m = torch.zeros(h_s_chunk.size(0), dtype=torch.float32, device=h_s_chunk.device)
 
         shard_terms = []
-        for z_s, z_t in zip(z_s_shards, z_t_shards):
+        for z_s, z_t in zip(z_s_shards, z_t_shards, strict=True):
             lq = (z_s - max_s) - log_z_s
             lp = (z_t - max_t) - log_z_t
             q = torch.exp(lq)
@@ -360,7 +382,7 @@ class ChunkedVocabParallelKL(nn.Module):
             raise ValueError(f"Unknown mode {mode}")
 
         surrogate = torch.tensor(0.0, dtype=torch.float32, device=h_s_chunk.device)
-        for ls, (q, p, lq, lp, lm) in zip(logits_s_shards, shard_terms):
+        for ls, (q, p, lq, lp, lm) in zip(logits_s_shards, shard_terms, strict=True):
             if mode == "reverse_kl":
                 g = temperature * q * ((lq - lp) - rev_kl.detach().unsqueeze(-1))
             elif mode == "forward_kl":
@@ -369,7 +391,7 @@ class ChunkedVocabParallelKL(nn.Module):
                 g = 0.5 * temperature * q * ((lq - lm) - q_kl_m.detach().unsqueeze(-1))
             surrogate = surrogate + (ls.float() * g.detach()).sum(dim=-1)
 
-        loss_scaled = ((temperature ** 2) * div).detach() + (surrogate - surrogate.detach())
+        loss_scaled = ((temperature**2) * div).detach() + (surrogate - surrogate.detach())
         return loss_scaled, rev_kl.detach(), fwd_kl.detach()
 
     def _compute_chunk_divergence(
@@ -378,23 +400,21 @@ class ChunkedVocabParallelKL(nn.Module):
         logits_t: torch.Tensor,
         mode: str,
         temperature: float,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute vocab-parallel divergence for a token chunk across tp_group."""
-        return _VocabParallelDivergenceFn.apply(
-            logits_s, logits_t, mode, float(temperature), self.tp_group
-        )
+        return _VocabParallelDivergenceFn.apply(logits_s, logits_t, mode, float(temperature), self.tp_group)
 
     def forward(
         self,
         student_hidden: torch.Tensor,
         teacher_hidden: torch.Tensor,
-        lm_head: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-        mode: Optional[str] = None,
-        temperature: Optional[float] = None,
-        sample_modes: Optional[List[str]] = None,
-        active_bank_ids: Optional[Union[List[int], torch.Tensor]] = None,
-        tp_lm_heads: Optional[List[Callable[[torch.Tensor], torch.Tensor]]] = None,
-    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
+        lm_head: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        mode: str | None = None,
+        temperature: float | None = None,
+        sample_modes: list[str] | None = None,
+        active_bank_ids: list[int] | torch.Tensor | None = None,
+        tp_lm_heads: list[Callable[[torch.Tensor], torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Run chunked vocab divergence and return scalar loss and p95 metrics."""
         import torch.distributed as dist
 
@@ -409,8 +429,8 @@ class ChunkedVocabParallelKL(nn.Module):
         total_tokens = student_hidden.size(0)
         grad_h_s = torch.zeros_like(student_hidden) if student_hidden.requires_grad else None
 
-        all_rev_kl: List[torch.Tensor] = []
-        all_fwd_kl: List[torch.Tensor] = []
+        all_rev_kl: list[torch.Tensor] = []
+        all_fwd_kl: list[torch.Tensor] = []
         total_loss = torch.tensor(0.0, device=student_hidden.device)
 
         for start_idx in range(0, total_tokens, self.chunk_size):
@@ -459,7 +479,7 @@ class ChunkedVocabParallelKL(nn.Module):
         rev_p95 = float(torch.quantile(cat_rev.float(), 0.95).item()) if cat_rev.numel() > 0 else 0.0
         fwd_p95 = float(torch.quantile(cat_fwd.float(), 0.95).item()) if cat_fwd.numel() > 0 else 0.0
 
-        metrics: Dict[str, Any] = {
+        metrics: dict[str, Any] = {
             "global_reverse_kl_p95": rev_p95,
             "global_forward_kl_p95": fwd_p95,
             "mode": target_mode,
@@ -477,15 +497,27 @@ class ChunkedVocabParallelKL(nn.Module):
 
         if active_bank_ids is not None:
             bank_metrics = {}
-            if isinstance(active_bank_ids, torch.Tensor) and active_bank_ids.dim() == 2 and active_bank_ids.size(0) == total_tokens:
+            if (
+                isinstance(active_bank_ids, torch.Tensor)
+                and active_bank_ids.dim() == 2
+                and active_bank_ids.size(0) == total_tokens
+            ):
                 unique_banks = [int(b) for b in torch.unique(active_bank_ids).tolist()]
                 for b_id in unique_banks:
                     mask = (active_bank_ids == b_id).any(dim=-1)
                     if mask.any():
-                        bank_metrics[f"bank_{b_id}_reverse_kl_p95"] = float(torch.quantile(cat_rev[mask].float(), 0.95).item())
-                        bank_metrics[f"bank_{b_id}_forward_kl_p95"] = float(torch.quantile(cat_fwd[mask].float(), 0.95).item())
+                        bank_metrics[f"bank_{b_id}_reverse_kl_p95"] = float(
+                            torch.quantile(cat_rev[mask].float(), 0.95).item()
+                        )
+                        bank_metrics[f"bank_{b_id}_forward_kl_p95"] = float(
+                            torch.quantile(cat_fwd[mask].float(), 0.95).item()
+                        )
             else:
-                bank_list = active_bank_ids.flatten().tolist() if isinstance(active_bank_ids, torch.Tensor) else list(active_bank_ids)
+                bank_list = (
+                    active_bank_ids.flatten().tolist()
+                    if isinstance(active_bank_ids, torch.Tensor)
+                    else list(active_bank_ids)
+                )
                 for b_id in set(int(b) for b in bank_list):
                     bank_metrics[f"bank_{b_id}_reverse_kl_p95"] = rev_p95
                     bank_metrics[f"bank_{b_id}_forward_kl_p95"] = fwd_p95
@@ -511,14 +543,22 @@ class DualLevelOPDReplayContext:
 
     def enter_student_replay(self) -> None:
         """Configure model to replay discrete PRM banks and MoE R3 experts."""
-        if hasattr(self.model, "set_prm_replay"):
+        if hasattr(
+            self.model, "set_prm_replay"
+        ):  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
             self.model.set_prm_replay(self.prm_stage1_bank_ids, self.prm_active_mask)
-        if hasattr(self.model, "set_moe_r3_replay"):
+        if hasattr(
+            self.model, "set_moe_r3_replay"
+        ):  # config-access-exempt: optional R3 replay hook across MoE model wrappers
             self.model.set_moe_r3_replay(self.moe_routed_experts)
 
     def enter_teacher_autonomous(self) -> None:
         """Configure model for Teacher pass: autonomous MoE routing and PRM disabled."""
-        if hasattr(self.model, "set_prm_replay"):
+        if hasattr(
+            self.model, "set_prm_replay"
+        ):  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
             self.model.set_prm_replay(None, None)
-        if hasattr(self.model, "set_moe_r3_replay"):
+        if hasattr(
+            self.model, "set_moe_r3_replay"
+        ):  # config-access-exempt: optional R3 replay hook across MoE model wrappers
             self.model.set_moe_r3_replay(None)

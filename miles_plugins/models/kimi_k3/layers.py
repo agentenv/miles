@@ -328,24 +328,35 @@ class KimiK3TransformerLayer(TransformerLayer):
 
         # Opt-in PRM-V6 sparse memory layer mount hook
         default_mount_layers = (27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75, 79, 83, 87)
-        mount_layers = getattr(self.config, "prm_mount_layers", default_mount_layers)
+        mount_layers = getattr(
+            self.config, "prm_mount_layers", default_mount_layers
+        )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
         self.prm_module = None
-        if getattr(self.config, "enable_prm_v6", False) and layer_idx in mount_layers:
-            from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import (
-                BlockAttnResCumulativeCap,
-                PRMV6Layer,
-            )
+        if (
+            getattr(self.config, "enable_prm_v6", False) and layer_idx in mount_layers
+        ):  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+            from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import BlockAttnResCumulativeCap, PRMV6Layer
 
-            shared_table = getattr(self.config, "prm_shared_memory_table", None)
-            shared_block_cap = getattr(self.config, "prm_shared_block_cap", None)
+            shared_table = getattr(
+                self.config, "prm_shared_memory_table", None
+            )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+            shared_block_cap = getattr(
+                self.config, "prm_shared_block_cap", None
+            )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
             if shared_block_cap is None:
                 shared_block_cap = BlockAttnResCumulativeCap(
                     hidden_size=hidden_size, block_size=self.attn_res_block_size
                 )
                 self.config.prm_shared_block_cap = shared_block_cap
-            total_banks = getattr(self.config, "prm_total_banks", 256)
-            pkm_heads = getattr(self.config, "prm_pkm_heads", 8)
-            pkm_grid_size = getattr(self.config, "prm_pkm_grid_size", 194)
+            total_banks = getattr(
+                self.config, "prm_total_banks", 256
+            )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+            pkm_heads = getattr(
+                self.config, "prm_pkm_heads", 8
+            )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+            pkm_grid_size = getattr(
+                self.config, "prm_pkm_grid_size", 194
+            )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
             self.prm_module = PRMV6Layer(
                 hidden_size=hidden_size,
                 total_banks=total_banks,
@@ -377,6 +388,9 @@ class KimiK3TransformerLayer(TransformerLayer):
         sequence_len_offset: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         input_ids: torch.Tensor | None = None,
+        h_prev2: torch.Tensor | None = None,
+        active_bank_ids: torch.Tensor | None = None,
+        prm_active_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del context_mask, kwargs
@@ -438,22 +452,21 @@ class KimiK3TransformerLayer(TransformerLayer):
         if self.is_moe_layer:
             mlp_kwargs["input_ids"] = input_ids
         mlp_output = self._add_bias(self.mlp(mlp_input, **mlp_kwargs))
-        if hasattr(self, "prm_module") and self.prm_module is not None:
-            h_prev2 = kwargs.get("h_prev2", None)
-            active_bank_ids = kwargs.get("active_bank_ids", None)
-            prm_active_mask = kwargs.get("prm_active_mask", None)
-            if h_prev2 is not None and active_bank_ids is not None and prm_active_mask is not None:
-                delta_prm = self.prm_module(
-                    mlp_input=mlp_input,
-                    h_prev2=h_prev2,
-                    y_mlp=mlp_output,
-                    active_bank_ids=active_bank_ids,
-                    prm_active_mask=prm_active_mask,
-                    layer_idx=layer_idx,
-                )
-                prefix_sum = prefix_sum + mlp_output + delta_prm
-            else:
-                prefix_sum = prefix_sum + mlp_output
+        if (
+            self.prm_module is not None
+            and h_prev2 is not None
+            and active_bank_ids is not None
+            and prm_active_mask is not None
+        ):
+            delta_prm = self.prm_module(
+                mlp_input=mlp_input,
+                h_prev2=h_prev2,
+                y_mlp=mlp_output,
+                active_bank_ids=active_bank_ids,
+                prm_active_mask=prm_active_mask,
+                layer_idx=layer_idx,
+            )
+            prefix_sum = prefix_sum + mlp_output + delta_prm
         else:
             prefix_sum = prefix_sum + mlp_output
         if layer_idx == 0 and self.attn_res_bank_pad_rows:

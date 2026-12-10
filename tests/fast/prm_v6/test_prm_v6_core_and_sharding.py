@@ -1,20 +1,14 @@
-import math
-
-import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
 from miles_plugins.models.kimi_k3.prm_v6 import (
-    BankSlotTable,
     BlockAttnResCumulativeCap,
     CausalMeanCenterer,
     Hyb13Router,
     IntraNodeBankSharder,
     IsomorphicKimiK31BlockAttnResModel,
-    PKMLookaheadReader,
-    PRMV6Layer,
     PeerSwiGLUMemoryTable,
+    PRMV6Layer,
     apply_single_layer_softcap,
     compute_model_frozen_params_sha256,
     configure_prm_v6_trainable_stage,
@@ -65,18 +59,14 @@ class TestRouterHyb13:
         hs_turn1 = torch.randn(30, 64)
         turns_single = [(0, 30)]
 
-        turn_banks_single, token_banks_single, _ = router.route_turns(
-            hs_turn1, turns_single, system_prefix_len=0
-        )
+        turn_banks_single, token_banks_single, _ = router.route_turns(hs_turn1, turns_single, system_prefix_len=0)
 
         # Now append Turn 2
         hs_turn2 = torch.randn(40, 64)
         hs_multi = torch.cat([hs_turn1, hs_turn2], dim=0)
         turns_multi = [(0, 30), (30, 70)]
 
-        turn_banks_multi, token_banks_multi, _ = router.route_turns(
-            hs_multi, turns_multi, system_prefix_len=0
-        )
+        turn_banks_multi, token_banks_multi, _ = router.route_turns(hs_multi, turns_multi, system_prefix_len=0)
 
         # Turn 1 bank IDs must be strictly invariant
         assert torch.equal(turn_banks_single[0], turn_banks_multi[0])
@@ -94,7 +84,7 @@ class TestRouterHyb13:
         torch.manual_seed(42)
         hs_list = []
         turn_list = []
-        for c in range(4):
+        for _c in range(4):
             center = torch.randn(1, 64)
             for _ in range(10):
                 sample = center + 0.1 * torch.randn(20, 64)
@@ -247,8 +237,8 @@ class TestPKMAndPeerSwiGLU:
             eff_delta = block_cap.apply(delta, backbone, layer_idx, mask)
 
             assert eff_delta.shape == delta.shape
-            cum_prm_rms = torch.sqrt(torch.mean(block_cap.cum_prm ** 2, dim=-1) + 1e-6)
-            cum_bb_rms = 0.50 * torch.sqrt(torch.mean(block_cap.cum_backbone ** 2, dim=-1) + 1e-6)
+            cum_prm_rms = torch.sqrt(torch.mean(block_cap.cum_prm**2, dim=-1) + 1e-6)
+            cum_bb_rms = 0.50 * torch.sqrt(torch.mean(block_cap.cum_backbone**2, dim=-1) + 1e-6)
             assert (cum_prm_rms <= cum_bb_rms + 1e-5).all()
 
     def test_causal_mean_centerer(self) -> None:
@@ -342,7 +332,7 @@ class TestFreezeAndCutoff:
         mask = torch.tensor([True, True])
 
         out = model(x, active_banks, mask, use_cutoff=True)
-        loss = (out ** 2).sum()
+        loss = (out**2).sum()
         loss.backward()
         optimizer.step()
 
@@ -379,12 +369,12 @@ class TestFreezeAndCutoff:
 
         # Run full autograd graph
         out_full = model_full(x, active_banks, mask, use_cutoff=False)
-        loss_full = (out_full ** 2).sum()
+        loss_full = (out_full**2).sum()
         loss_full.backward()
 
         # Run with L0..L1 cutoff
         out_cutoff = model_cutoff(x, active_banks, mask, use_cutoff=True)
-        loss_cutoff = (out_cutoff ** 2).sum()
+        loss_cutoff = (out_cutoff**2).sum()
         loss_cutoff.backward()
 
         # Outputs must match
@@ -432,7 +422,9 @@ class TestSharding:
         min_f = min(node_freq_sums)
         assert max_f / min_f < 1.75, f"Imbalanced frequency sums: {node_freq_sums}"
         sequential_ratio = sum(frequencies[:16]) / sum(frequencies[48:64])
-        assert (max_f / min_f) < 0.25 * sequential_ratio, f"Expected >4x better balance than sequential: {sequential_ratio}"
+        assert (
+            max_f / min_f
+        ) < 0.25 * sequential_ratio, f"Expected >4x better balance than sequential: {sequential_ratio}"
 
     def test_intra_node_striping_zero_hotspot_skew(self) -> None:
         """Level 2 striping: 100% tokens hitting a single hot bank has equal rank slot counts."""
@@ -472,9 +464,7 @@ class TestSharding:
         ref_out = unsharded_table(x, bank_ids, local_slot_ids, slot_weights)
 
         # 2. Sharded multi-rank simulated execution
-        sharded_out, slot_counts = sharder.forward_all_reduce(
-            x, bank_ids, local_slot_ids, slot_weights
-        )
+        sharded_out, slot_counts = sharder.forward_all_reduce(x, bank_ids, local_slot_ids, slot_weights)
 
         # Verify numerical equivalence
         assert torch.allclose(ref_out, sharded_out, atol=1e-5)

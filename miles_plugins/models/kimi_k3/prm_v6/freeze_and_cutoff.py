@@ -1,12 +1,11 @@
 import hashlib
-import math
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .peer_swiglu import BankSlotTable, BlockAttnResCumulativeCap, PeerSwiGLUMemoryTable, PRMV6Layer
+from .peer_swiglu import BlockAttnResCumulativeCap, PeerSwiGLUMemoryTable, PRMV6Layer
 from .pkm_lookahead import PKMLookaheadReader
 
 
@@ -68,9 +67,8 @@ def configure_prm_v6_trainable_stage(
             active_set = set(active_bank_ids)
 
     # 2. Configure PRM-V6 modules
-    dense_reader_trainable = (
-        stage in {"fill", "wave1_polish", "wave2_4_cpt"}
-        or ((stage in {"wave1_opd", "wave2_4_opd"}) and not freeze_mem_dense_opd)
+    dense_reader_trainable = stage in {"fill", "wave1_polish", "wave2_4_cpt"} or (
+        (stage in {"wave1_opd", "wave2_4_opd"}) and not freeze_mem_dense_opd
     )
 
     for module in model.modules():
@@ -91,12 +89,20 @@ def configure_prm_v6_trainable_stage(
         # Check layers that have an active PRMV6Layer attached
         for module in model.modules():
             # In IsomorphicKimiK31BlockAttnResModel or Megatron TransformerLayer
-            if hasattr(module, "prm_module") and module.prm_module is not None:
-                if hasattr(module, "self_attention") and module.self_attention is not None:
-                    for param in module.self_attention.parameters():
+            if (
+                getattr(module, "prm_module", None) is not None
+            ):  # config-access-exempt: generic nn.Module traversal inspects optional mounted prm_module
+                self_attn = getattr(
+                    module, "self_attention", None
+                )  # config-access-exempt: layer implementations expose optional self_attention submodule
+                if self_attn is not None:
+                    for param in self_attn.parameters():
                         param.requires_grad = True
-                if hasattr(module, "input_layernorm") and module.input_layernorm is not None:
-                    for param in module.input_layernorm.parameters():
+                in_ln = getattr(
+                    module, "input_layernorm", None
+                )  # config-access-exempt: layer implementations expose optional input_layernorm submodule
+                if in_ln is not None:
+                    for param in in_ln.parameters():
                         param.requires_grad = True
 
 
@@ -147,6 +153,7 @@ class IsomorphicLayer(nn.Module):
             )
         else:
             self.prm_module = None
+        self.prm_enabled = True
 
     def _aggregate(
         self,
@@ -173,7 +180,7 @@ class IsomorphicLayer(nn.Module):
         active_bank_ids: torch.Tensor,
         prm_active_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        is_block_write = (self.layer_idx % self.block_size == 0)
+        is_block_write = self.layer_idx % self.block_size == 0
 
         # 1. Attention input aggregation
         attn_in = self._aggregate(
@@ -189,14 +196,12 @@ class IsomorphicLayer(nn.Module):
         prefix_sum = attn_out if is_block_write else prefix_sum + attn_out
 
         # 3. MLP input aggregation
-        mlp_in = self._aggregate(
-            prefix_sum, block_residual, self.mlp_res_norm, self.mlp_res_proj
-        )
+        mlp_in = self._aggregate(prefix_sum, block_residual, self.mlp_res_norm, self.mlp_res_proj)
         mlp_in = self.pre_mlp_layernorm(mlp_in)
         y_mlp = self.mlp(mlp_in)
 
         # 4. Optional PRM-V6 injection right after mlp_output and right before prefix_sum
-        if self.prm_module is not None and getattr(self, "prm_enabled", True):
+        if self.prm_module is not None and self.prm_enabled:
             delta_prm = self.prm_module(
                 mlp_input=mlp_in,
                 h_prev2=h_prev2,
@@ -252,9 +257,9 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
         self.layers = nn.ModuleList(
             [
                 IsomorphicLayer(
-                    layer_idx=l,
+                    layer_idx=layer_idx,
                     hidden_size=hidden_size,
-                    is_prm_mounted=(l in self.prm_mount_layers),
+                    is_prm_mounted=(layer_idx in self.prm_mount_layers),
                     total_banks=total_banks,
                     pkm_heads=pkm_heads,
                     pkm_grid_size=pkm_grid_size,
@@ -262,14 +267,14 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
                     shared_memory_table=self.shared_memory_table,
                     shared_block_cap=self.shared_block_cap,
                 )
-                for l in range(num_layers)
+                for layer_idx in range(num_layers)
             ]
         )
         self._prm_enabled = True
 
     @property
     def prm_enabled(self) -> bool:
-        return getattr(self, "_prm_enabled", True)
+        return self._prm_enabled
 
     @prm_enabled.setter
     def prm_enabled(self, val: bool) -> None:
@@ -306,13 +311,9 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
         if use_cutoff and self.cutoff_layer > 0:
             # 1. Early layers under torch.no_grad()
             with torch.no_grad():
-                for l in range(self.cutoff_layer):
-                    h_prev2 = (
-                        h_history[l - 2].detach()
-                        if l >= 2
-                        else torch.zeros_like(hidden_states)
-                    )
-                    prefix_sum, block_residual = self.layers[l](
+                for layer_idx in range(self.cutoff_layer):
+                    h_prev2 = h_history[layer_idx - 2].detach() if layer_idx >= 2 else torch.zeros_like(hidden_states)
+                    prefix_sum, block_residual = self.layers[layer_idx](
                         prefix_sum=prefix_sum,
                         block_residual=block_residual,
                         h_prev2=h_prev2,
@@ -329,13 +330,9 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
             block_residual = block_residual.detach()
 
             # 3. Deep layers under active autograd
-            for l in range(self.cutoff_layer, self.num_layers):
-                h_prev2 = (
-                    h_history[l - 2].detach()
-                    if l >= 2
-                    else torch.zeros_like(hidden_states)
-                )
-                prefix_sum, block_residual = self.layers[l](
+            for layer_idx in range(self.cutoff_layer, self.num_layers):
+                h_prev2 = h_history[layer_idx - 2].detach() if layer_idx >= 2 else torch.zeros_like(hidden_states)
+                prefix_sum, block_residual = self.layers[layer_idx](
                     prefix_sum=prefix_sum,
                     block_residual=block_residual,
                     h_prev2=h_prev2,
@@ -346,13 +343,9 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
 
         else:
             # Full graph without cutoff
-            for l in range(self.num_layers):
-                h_prev2 = (
-                    h_history[l - 2].detach()
-                    if l >= 2
-                    else torch.zeros_like(hidden_states)
-                )
-                prefix_sum, block_residual = self.layers[l](
+            for layer_idx in range(self.num_layers):
+                h_prev2 = h_history[layer_idx - 2].detach() if layer_idx >= 2 else torch.zeros_like(hidden_states)
+                prefix_sum, block_residual = self.layers[layer_idx](
                     prefix_sum=prefix_sum,
                     block_residual=block_residual,
                     h_prev2=h_prev2,

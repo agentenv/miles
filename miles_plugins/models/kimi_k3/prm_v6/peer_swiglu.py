@@ -50,9 +50,7 @@ class PeerSwiGLUMemoryTable(nn.Module):
         self.slots_per_bank = slots_per_bank
         self.hidden_size = hidden_size
 
-        self.banks = nn.ModuleList(
-            [BankSlotTable(slots_per_bank, hidden_size) for _ in range(total_banks)]
-        )
+        self.banks = nn.ModuleList([BankSlotTable(slots_per_bank, hidden_size) for _ in range(total_banks)])
 
     def reset_parameters(self) -> None:
         for bank in self.banks:
@@ -213,9 +211,7 @@ class BlockAttnResCumulativeCap(nn.Module):
         r_cum = rms(cum_new, eps=self.eps)
 
         ratio_cum = r_cum / cap_cum
-        scale_cum = torch.where(
-            ratio_cum < 1e-4, torch.ones_like(ratio_cum), torch.tanh(ratio_cum) / ratio_cum
-        )
+        scale_cum = torch.where(ratio_cum < 1e-4, torch.ones_like(ratio_cum), torch.tanh(ratio_cum) / ratio_cum)
         cum_new_capped = cum_new * scale_cum
 
         delta_eff = cum_new_capped - self.cum_prm
@@ -303,9 +299,7 @@ class PRMV6Layer(nn.Module):
             delta_prm: [..., hidden_size] PRM-V6 injection delta.
         """
         # 1. Stage-2 PKM addressing from h_{l-2}.detach()
-        _, slot_weights, bank_ids_64, local_slot_ids_64 = self.reader(
-            h_prev2=h_prev2, active_bank_ids=active_bank_ids
-        )
+        _, slot_weights, bank_ids_64, local_slot_ids_64 = self.reader(h_prev2=h_prev2, active_bank_ids=active_bank_ids)
 
         # 2. Rank-1 PeerSwiGLU evaluation
         raw = self.memory_table(

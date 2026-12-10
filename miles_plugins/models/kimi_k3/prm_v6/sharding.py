@@ -1,5 +1,5 @@
 import math
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -83,9 +83,7 @@ def get_edp_host_ownership(
     del node_id
     total_banks = len(node_banks)
     if total_banks % num_edp_replicas != 0:
-        raise ValueError(
-            f"Total node banks ({total_banks}) must be divisible by EDP replicas ({num_edp_replicas})"
-        )
+        raise ValueError(f"Total node banks ({total_banks}) must be divisible by EDP replicas ({num_edp_replicas})")
     banks_per_replica = total_banks // num_edp_replicas
     start_idx = edp_rank * banks_per_replica
     end_idx = start_idx + banks_per_replica
@@ -111,15 +109,11 @@ class ShardedRankMemorySlice(nn.Module):
         self.tp_size = tp_size
 
         # Number of slots mapped to this rank per bank
-        self.local_slot_indices = [
-            s for s in range(slots_per_bank) if s % tp_size == rank
-        ]
+        self.local_slot_indices = [s for s in range(slots_per_bank) if s % tp_size == rank]
         self.num_local_slots = len(self.local_slot_indices)
 
         # Mapping from global local_slot_id to index in local tensor
-        self.global_to_local_slot = {
-            s: idx for idx, s in enumerate(self.local_slot_indices)
-        }
+        self.global_to_local_slot = {s: idx for idx, s in enumerate(self.local_slot_indices)}
 
         # Parameters for this rank: [len(node_banks), num_local_slots, hidden_size]
         self.u = nn.Parameter(torch.empty(len(self.node_banks), self.num_local_slots, hidden_size))

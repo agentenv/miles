@@ -37,7 +37,6 @@ import json
 import os
 import struct
 import sys
-from typing import Any, Dict, List, Optional, Tuple
 
 
 MAGIC = b"PRMIDX01"
@@ -63,14 +62,14 @@ class ShardWriter:
 
         self.bin_file = open(self.bin_path, "wb")
         self.tokens_written = 0
-        self.doc_records: List[bytes] = []
+        self.doc_records: list[bytes] = []
 
     def write_doc(
         self,
         doc_hash64: int,
-        tokens: List[int],
+        tokens: list[int],
         system_prefix_len: int = 0,
-        turn_spans: Optional[List[Tuple[int, int]]] = None,
+        turn_spans: list[tuple[int, int]] | None = None,
     ) -> None:
         """Append one document's uint32 tokens and register its index entry."""
         total_len = len(tokens)
@@ -92,7 +91,7 @@ class ShardWriter:
 
         self.doc_records.append(rec)
 
-    def close(self) -> Tuple[int, int]:
+    def close(self) -> tuple[int, int]:
         """Close bin file and write structured .idx file. Returns (doc_count, token_count)."""
         self.bin_file.close()
 
@@ -104,7 +103,7 @@ class ShardWriter:
         offset_table_len = num_docs * 8
         first_doc_offset = header_len + offset_table_len
 
-        offsets: List[int] = []
+        offsets: list[int] = []
         curr_offset = first_doc_offset
         for rec in self.doc_records:
             offsets.append(curr_offset)
@@ -131,7 +130,7 @@ def preprocess_jsonl(
     input_path: str,
     output_dir: str,
     shard_size_tokens: int = 1_000_000,
-    tokenizer_name: Optional[str] = None,
+    tokenizer_name: str | None = None,
     default_system_prefix_len: int = 0,
 ) -> None:
     """Preprocess JSONL file into uint32 binary shards."""
@@ -140,10 +139,14 @@ def preprocess_jsonl(
     tokenizer = None
     if tokenizer_name:
         try:
-            from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, trust_remote_code=True)
+            from miles.utils.processing_utils import load_tokenizer
+
+            tokenizer = load_tokenizer(tokenizer_name, trust_remote_code=True)
         except Exception as e:
-            print(f"Warning: Could not load tokenizer '{tokenizer_name}': {e}. Using fallback tokenizer.", file=sys.stderr)
+            print(
+                f"Warning: Could not load tokenizer '{tokenizer_name}': {e}. Using fallback tokenizer.",
+                file=sys.stderr,
+            )
 
     current_shard_idx = 0
     writer = ShardWriter(output_dir, current_shard_idx)
@@ -151,7 +154,7 @@ def preprocess_jsonl(
     total_docs = 0
     total_tokens = 0
 
-    with open(input_path, "r", encoding="utf-8") as f:
+    with open(input_path, encoding="utf-8") as f:
         for line_idx, line in enumerate(f):
             line = line.strip()
             if not line:

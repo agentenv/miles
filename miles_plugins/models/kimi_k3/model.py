@@ -98,7 +98,14 @@ def frozen_experts_are_mxfp4(args) -> bool:
     MXFP4 checkpoint. Only a run whose experts stay frozen can: LoRA, partial expert training, or PRM-V6, where the
     selected experts get a BF16 master and every other expert stays MXFP4."""
     mxfp4 = hf_checkpoint_has_mxfp4_experts(args.backend.load)
-    assert not mxfp4 or is_lora_enabled(args) or args.partial_experts_selection is not None or getattr(args, "enable_prm_v6", False), (
+    assert (
+        not mxfp4
+        or is_lora_enabled(args)
+        or args.partial_experts_selection is not None
+        or getattr(
+            args, "enable_prm_v6", False
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+    ), (
         f"{args.backend.load} keeps its routed experts as MXFP4, which only a LoRA run, --partial-experts-selection, "
         "or --enable-prm-v6 (frozen experts) trains from; convert it with tools/convert_mxfp4_to_bf16.py for full-parameter training"
     )
@@ -121,22 +128,38 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
         )
         # every MoE layer has its own trainable set: the selection must name exactly the model's MoE layers
         moe_layers = [i for i, is_moe in enumerate(config.moe_layer_freq) if is_moe]
-        assert layout.moe_layers == moe_layers, (
-            f"--partial-experts-selection covers layers {layout.moe_layers}, the model's MoE layers are {moe_layers}"
-        )
+        assert (
+            layout.moe_layers == moe_layers
+        ), f"--partial-experts-selection covers layers {layout.moe_layers}, the model's MoE layers are {moe_layers}"
         # the mbridge loader reads the table from the model config; the converter and R3 read the active layout
         config.partial_experts_layout = layout
         num_local_trainable = layout.num_local_trainable
 
-    if getattr(args, "enable_prm_v6", False):
+    if getattr(
+        args, "enable_prm_v6", False
+    ):  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
         config.enable_prm_v6 = True
-        config.prm_mount_layers = getattr(args, "prm_mount_layers", None)
-        config.prm_total_banks = getattr(args, "prm_total_banks", 256)
-        config.prm_top_m = getattr(args, "prm_top_m", 4)
-        config.prm_turn_window = getattr(args, "prm_turn_window", 2048)
-        config.prm_pkm_heads = getattr(args, "prm_pkm_heads", 8)
-        config.prm_pkm_grid_size = getattr(args, "prm_pkm_grid_size", 194)
-        config.freeze_mem_dense_opd = getattr(args, "freeze_mem_dense_opd", False)
+        config.prm_mount_layers = getattr(
+            args, "prm_mount_layers", None
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_total_banks = getattr(
+            args, "prm_total_banks", 256
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_top_m = getattr(
+            args, "prm_top_m", 4
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_turn_window = getattr(
+            args, "prm_turn_window", 2048
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_pkm_heads = getattr(
+            args, "prm_pkm_heads", 8
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_pkm_grid_size = getattr(
+            args, "prm_pkm_grid_size", 194
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.freeze_mem_dense_opd = getattr(
+            args, "freeze_mem_dense_opd", False
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
 
     block_spec = build_kimi_k3_spec(
         config,

@@ -33,8 +33,8 @@ import hashlib
 import json
 import logging
 import os
-import sys
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -43,45 +43,29 @@ import torch.nn as nn
 from miles.backends.megatron_utils.prm_whitebox_opd import (
     DEFAULT_MOUNTED_LAYERS,
     ChunkedVocabParallelKL,
-    DualLevelOPDReplayContext,
     PointerSwapWhiteBoxTeacher,
     apply_freeze_mem_dense_opd,
     validate_and_prepare_opd_replay,
 )
 from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import (
     compute_model_frozen_params_sha256,
-    compute_param_sha256,
     configure_prm_v6_trainable_stage,
 )
-from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import (
-    CausalMeanCenterer,
-    PeerSwiGLUMemoryTable,
-)
-from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import (
-    export_prm_manifest_and_archive,
-)
+from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer
+from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import export_prm_manifest_and_archive
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
-from miles_plugins.optim.nvme_dual_slot_ckpt import (
-    DualSlotNVMeCheckpointer,
-    NVMEDualSlotCheckpointer,
-)
+from miles_plugins.optim.nvme_dual_slot_ckpt import DualSlotNVMeCheckpointer
 
 logger = logging.getLogger(__name__)
 
 
-def compute_pre_attn_sha256(
-    model: nn.Module, mounted_layers: Sequence[int]
-) -> Dict[str, str]:
+def compute_pre_attn_sha256(model: nn.Module, mounted_layers: Sequence[int]) -> dict[str, str]:
     """Compute SHA-256 digests for all pre_attn / self_attention parameters on mounted layers."""
-    hashes: Dict[str, str] = {}
+    hashes: dict[str, str] = {}
     for name, param in model.named_parameters():
         for l_idx in mounted_layers:
             layer_tag = f"layers.{l_idx}."
-            if layer_tag in name and (
-                "pre_attn" in name
-                or "self_attention." in name
-                or "input_layernorm." in name
-            ):
+            if layer_tag in name and ("pre_attn" in name or "self_attention." in name or "input_layernorm." in name):
                 data = param.detach().cpu().contiguous()
                 hashes[name] = hashlib.sha256(data.numpy().tobytes()).hexdigest()
                 break
@@ -92,14 +76,16 @@ def extract_wave_bank_weights(
     model: nn.Module,
     mounted_layers: Sequence[int],
     active_bank_ids: Sequence[int],
-) -> Dict[Tuple[int, int], torch.Tensor]:
+) -> dict[tuple[int, int], torch.Tensor]:
     """Extract packed [u || v] weights [num_slots, 2 * hidden_size] for active wave banks.
 
     Returns dict mapping (layer_idx, bank_id) -> tensor.
     """
-    bank_weights: Dict[Tuple[int, int], torch.Tensor] = {}
+    bank_weights: dict[tuple[int, int], torch.Tensor] = {}
 
-    shared_table = getattr(model, "shared_memory_table", None)
+    shared_table = getattr(
+        model, "shared_memory_table", None
+    )  # config-access-exempt: supports shared memory table models and per-layer table Megatron models
     if shared_table is not None:
         for bank_id in active_bank_ids:
             bank = shared_table.banks[bank_id]
@@ -111,12 +97,18 @@ def extract_wave_bank_weights(
         return bank_weights
 
     # Fallback to inspecting layers directly
-    layers = getattr(model, "layers", [])
+    layers = getattr(
+        model, "layers", []
+    )  # config-access-exempt: inspects layer sequence across Megatron and standalone models
     for l_idx in mounted_layers:
         if l_idx < len(layers):
             layer = layers[l_idx]
-            prm_mod = getattr(layer, "prm_module", None)
-            table = getattr(prm_mod, "memory_table", None) if prm_mod else None
+            prm_mod = getattr(
+                layer, "prm_module", None
+            )  # config-access-exempt: non-mounted layers leave prm_module unset or None
+            table = (
+                getattr(prm_mod, "memory_table", None) if prm_mod else None
+            )  # config-access-exempt: PRMV6Layer exposes optional memory_table
             if table is not None:
                 for bank_id in active_bank_ids:
                     bank = table.banks[bank_id]
@@ -134,10 +126,10 @@ class PRMCPTConfig:
     wave_id: int = 1
     total_waves: int = 4
     banks_per_wave: int = 64
-    wave_banks: Optional[List[int]] = None
+    wave_banks: list[int] | None = None
     hidden_size: int = 64
     group_size: int = 32
-    mounted_layers: Optional[List[int]] = None
+    mounted_layers: list[int] | None = None
 
     # Step counts per phase
     fill_steps: int = 10
@@ -155,14 +147,14 @@ class PRMCPTConfig:
     # Storage and Checkpoints
     checkpoint_dir: str = "/tmp/prm_ckpt"
     export_dir: str = "/tmp/prm_export"
-    sealed_sha256_path: Optional[str] = None
+    sealed_sha256_path: str | None = None
     checkpoint_interval: int = 5
     checkpoint_shard_bytes: int = 1024 * 1024
     validate_fs: bool = False
 
     # Distributed and hardware
     distributed_backend: str = "gloo"
-    device: Optional[str] = None
+    device: str | None = None
     pkm_grid_size: int = 8
     pkm_heads: int = 2
 
@@ -177,9 +169,7 @@ class PRMCPTConfig:
             self.polish_steps = 0
 
         if self.sealed_sha256_path is None:
-            self.sealed_sha256_path = os.path.join(
-                self.export_dir, "sealed_pre_attn_sha256.json"
-            )
+            self.sealed_sha256_path = os.path.join(self.export_dir, "sealed_pre_attn_sha256.json")
 
 
 class PRMCPTTrainer:
@@ -189,11 +179,11 @@ class PRMCPTTrainer:
         self,
         model: nn.Module,
         config: PRMCPTConfig,
-        tp_group: Optional[Any] = None,
-        dp_group: Optional[Any] = None,
-        lm_head: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
-        tp_lm_heads: Optional[List[Callable[[torch.Tensor], torch.Tensor]]] = None,
-        device: Optional[torch.device] = None,
+        tp_group: Any | None = None,
+        dp_group: Any | None = None,
+        lm_head: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        tp_lm_heads: list[Callable[[torch.Tensor], torch.Tensor]] | None = None,
+        device: torch.device | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -207,8 +197,10 @@ class PRMCPTTrainer:
             self.device = device
         elif config.device is not None:
             self.device = torch.device(config.device)
-        elif hasattr(model, "device"):
-            self.device = getattr(model, "device")
+        elif hasattr(
+            model, "device"
+        ):  # config-access-exempt: wrapped models optionally expose a top-level device property
+            self.device = model.device
         else:
             first_param = next(model.parameters(), None)
             self.device = first_param.device if first_param is not None else torch.device("cpu")
@@ -216,15 +208,20 @@ class PRMCPTTrainer:
         # Discover mounted layers
         if config.mounted_layers is not None:
             self.mounted_layers = list(config.mounted_layers)
-        elif hasattr(model, "prm_mount_layers"):
-            self.mounted_layers = list(getattr(model, "prm_mount_layers"))
+        elif hasattr(
+            model, "prm_mount_layers"
+        ):  # config-access-exempt: models optionally declare prm_mount_layers directly
+            self.mounted_layers = list(model.prm_mount_layers)
         else:
-            layers = getattr(model, "layers", [])
+            layers = getattr(
+                model, "layers", []
+            )  # config-access-exempt: inspects layer sequence across Megatron and standalone models
             mounted = [
                 idx
                 for idx, layer in enumerate(layers)
                 if getattr(layer, "is_prm_mounted", False)
-                or getattr(layer, "prm_module", None) is not None
+                or getattr(layer, "prm_module", None)
+                is not None  # config-access-exempt: inspects mounted PRM layer markers across layer implementations
             ]
             self.mounted_layers = mounted or list(DEFAULT_MOUNTED_LAYERS)
 
@@ -244,13 +241,13 @@ class PRMCPTTrainer:
         self.global_step = 0
         self.phase_step = 0
         self.phase = "init"
-        self.seen_doc_hashes: Set[int] = set()
-        self.sealed_sha256: Dict[str, str] = {}
-        self.initial_frozen_hashes: Dict[str, str] = {}
+        self.seen_doc_hashes: set[int] = set()
+        self.sealed_sha256: dict[str, str] = {}
+        self.initial_frozen_hashes: dict[str, str] = {}
 
-        self.dense_optimizer: Optional[torch.optim.Optimizer] = None
-        self.sparse_optimizer: Optional[HostSparseAdamW] = None
-        self.kl_loss_fn: Optional[ChunkedVocabParallelKL] = None
+        self.dense_optimizer: torch.optim.Optimizer | None = None
+        self.sparse_optimizer: HostSparseAdamW | None = None
+        self.kl_loss_fn: ChunkedVocabParallelKL | None = None
 
     def _setup_optimizers(self, stage: str) -> None:
         """Create separate AdamW for dense weights and HostSparseAdamW for active banks."""
@@ -258,16 +255,24 @@ class PRMCPTTrainer:
         dense_params = []
         sparse_param_set = set()
 
-        shared_table = getattr(self.model, "shared_memory_table", None)
+        shared_table = getattr(
+            self.model, "shared_memory_table", None
+        )  # config-access-exempt: supports shared memory table models and per-layer table Megatron models
         if shared_table is not None:
             for b_idx in self.config.wave_banks:
                 bank = shared_table.banks[b_idx]
                 sparse_param_set.add(bank.u)
                 sparse_param_set.add(bank.v)
         else:
-            for layer in getattr(self.model, "layers", []):
-                prm_mod = getattr(layer, "prm_module", None)
-                tbl = getattr(prm_mod, "memory_table", None) if prm_mod else None
+            for layer in getattr(
+                self.model, "layers", []
+            ):  # config-access-exempt: inspects layer sequence across Megatron and standalone models
+                prm_mod = getattr(
+                    layer, "prm_module", None
+                )  # config-access-exempt: non-mounted layers leave prm_module unset or None
+                tbl = (
+                    getattr(prm_mod, "memory_table", None) if prm_mod else None
+                )  # config-access-exempt: PRMV6Layer exposes optional memory_table
                 if tbl is not None:
                     for b_idx in self.config.wave_banks:
                         bank = tbl.banks[b_idx]
@@ -279,18 +284,14 @@ class PRMCPTTrainer:
                 dense_params.append(param)
 
         if dense_params:
-            self.dense_optimizer = torch.optim.AdamW(
-                dense_params, lr=self.config.lr_dense, weight_decay=0.0
-            )
+            self.dense_optimizer = torch.optim.AdamW(dense_params, lr=self.config.lr_dense, weight_decay=0.0)
         else:
             self.dense_optimizer = None
 
         # 2. Sparse Host memory parameters
         active_sparse_params = [p for p in sparse_param_set if p.requires_grad]
         if active_sparse_params:
-            self.sparse_optimizer = HostSparseAdamW(
-                active_sparse_params, lr=self.config.lr_sparse
-            )
+            self.sparse_optimizer = HostSparseAdamW(active_sparse_params, lr=self.config.lr_sparse)
         else:
             self.sparse_optimizer = None
 
@@ -316,10 +317,8 @@ class PRMCPTTrainer:
                 self.config.wave_id,
             )
             if not os.path.isfile(self.config.sealed_sha256_path):
-                raise FileNotFoundError(
-                    f"Sealed pre_attn digest file not found: {self.config.sealed_sha256_path}"
-                )
-            with open(self.config.sealed_sha256_path, "r", encoding="utf-8") as f:
+                raise FileNotFoundError(f"Sealed pre_attn digest file not found: {self.config.sealed_sha256_path}")
+            with open(self.config.sealed_sha256_path, encoding="utf-8") as f:
                 data = json.load(f)
             self.sealed_sha256 = data.get("sha256", data)
             self._verify_pre_attn_unaltered()
@@ -378,7 +377,7 @@ class PRMCPTTrainer:
 
         return slot_dir or self.checkpointer.ckpt_dir
 
-    def resume_from_checkpoint(self) -> Tuple[int, str]:
+    def resume_from_checkpoint(self) -> tuple[int, str]:
         """Restore model, optimizers, doc deduplication, and phase step from latest slot."""
         state_dict, step, slot = self.checkpointer.load_checkpoint()
         self.model.load_state_dict(state_dict["model"])
@@ -419,14 +418,12 @@ class PRMCPTTrainer:
         )
         return self.global_step, self.phase
 
-    def _train_step_cpt(self, batch: Dict[str, Any]) -> float:
+    def _train_step_cpt(self, batch: dict[str, Any]) -> float:
         """Execute one forward, EMA, backward, and optimization step for CPT."""
         doc_hash = batch.get("doc_hash64")
         if doc_hash is not None:
             if doc_hash in self.seen_doc_hashes:
-                raise RuntimeError(
-                    f"Duplicate document hash {doc_hash:016x} encountered during training!"
-                )
+                raise RuntimeError(f"Duplicate document hash {doc_hash:016x} encountered during training!")
             self.seen_doc_hashes.add(doc_hash)
 
         hidden_states = batch["hidden_states"].to(self.device)
@@ -458,15 +455,11 @@ class PRMCPTTrainer:
 
         return float(loss.item())
 
-    def run_fill_phase(
-        self, data_iterator: Optional[Union[Sequence[Dict[str, Any]], Any]] = None
-    ) -> None:
+    def run_fill_phase(self, data_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
         """Run the Fill stage for active wave banks with backbone frozen."""
         self.phase = "fill"
         stage_name = "fill" if self.config.wave_id == 1 else "wave2_4_cpt"
-        configure_prm_v6_trainable_stage(
-            self.model, stage=stage_name, active_bank_ids=self.config.wave_banks
-        )
+        configure_prm_v6_trainable_stage(self.model, stage=stage_name, active_bank_ids=self.config.wave_banks)
         self._setup_optimizers(stage_name)
 
         logger.info(
@@ -495,9 +488,7 @@ class PRMCPTTrainer:
         self.phase = "fill_done"
         logger.info("Fill Phase successfully completed at step %d.", self.global_step)
 
-    def run_polish_phase(
-        self, data_iterator: Optional[Union[Sequence[Dict[str, Any]], Any]] = None
-    ) -> None:
+    def run_polish_phase(self, data_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
         """Run Wave 1 Polish phase: unfreeze pre_attn and seal trained weights at completion."""
         if self.config.wave_id >= 2:
             logger.info("Wave %d >= 2: skipping Polish phase.", self.config.wave_id)
@@ -509,9 +500,7 @@ class PRMCPTTrainer:
         self.whitebox_teacher.swap_to_teacher()
         self.whitebox_teacher.restore_to_student()
 
-        configure_prm_v6_trainable_stage(
-            self.model, stage="wave1_polish", active_bank_ids=self.config.wave_banks
-        )
+        configure_prm_v6_trainable_stage(self.model, stage="wave1_polish", active_bank_ids=self.config.wave_banks)
         self._setup_optimizers("wave1_polish")
 
         logger.info(
@@ -541,7 +530,7 @@ class PRMCPTTrainer:
             len(self.sealed_sha256),
         )
 
-    def run_export_phase(self) -> Tuple[str, Dict[str, Any]]:
+    def run_export_phase(self) -> tuple[str, dict[str, Any]]:
         """Export active wave banks to int4_sym_g32 .bin shards with prm_manifest.json."""
         self.phase = "export"
         logger.info(
@@ -578,18 +567,16 @@ class PRMCPTTrainer:
         if is_dist:
             dist.barrier()
             if rank != 0 and os.path.isfile(manifest_path):
-                with open(manifest_path, "r", encoding="utf-8") as f:
+                with open(manifest_path, encoding="utf-8") as f:
                     manifest = json.load(f)
 
         self.phase = "export_done"
         logger.info("int4_sym_g32 manifest and shards saved to %s", manifest_path)
         return manifest_path, manifest
 
-    def _train_step_opd(self, sample: Dict[str, Any]) -> float:
+    def _train_step_opd(self, sample: dict[str, Any]) -> float:
         """Execute one distillation step using PointerSwapWhiteBoxTeacher and ChunkedVocabParallelKL."""
-        sample = validate_and_prepare_opd_replay(
-            sample=sample, current_wave_banks=self.config.wave_banks
-        )
+        sample = validate_and_prepare_opd_replay(sample=sample, current_wave_banks=self.config.wave_banks)
 
         hidden_states = sample["hidden_states"].to(self.device)
         bank_ids = sample["prm_stage1_bank_ids"].to(self.device)
@@ -634,9 +621,7 @@ class PRMCPTTrainer:
 
         return float(loss.item())
 
-    def run_opd_phase(
-        self, opd_iterator: Optional[Union[Sequence[Dict[str, Any]], Any]] = None
-    ) -> None:
+    def run_opd_phase(self, opd_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
         """Run White-Box OPD distillation phase with sparse optimizer moment reset."""
         self.phase = "opd"
 
@@ -713,9 +698,9 @@ class PRMCPTTrainer:
 
     def train_wave(
         self,
-        cpt_data: Optional[Any] = None,
-        polish_data: Optional[Any] = None,
-        opd_data: Optional[Any] = None,
+        cpt_data: Any | None = None,
+        polish_data: Any | None = None,
+        opd_data: Any | None = None,
     ) -> None:
         """Run the end-to-end lifecycle for the configured wave."""
         self.preflight_wave_start()
@@ -734,7 +719,7 @@ class PRMCPTTrainer:
             self._verify_pre_attn_unaltered()
         logger.info("Wave %d lifecycle finished successfully.", self.config.wave_id)
 
-    def _make_synthetic_batch(self, batch_size: int = 2) -> Dict[str, Any]:
+    def _make_synthetic_batch(self, batch_size: int = 2) -> dict[str, Any]:
         """Generate synthetic batch for internal self-tests."""
         dim = self.config.hidden_size
         top_m = min(len(self.config.wave_banks), 2)
@@ -746,7 +731,7 @@ class PRMCPTTrainer:
             "doc_hash64": int(torch.randint(0, 2**60, (1,)).item()),
         }
 
-    def _make_synthetic_opd_sample(self, seq_len: int = 4) -> Dict[str, Any]:
+    def _make_synthetic_opd_sample(self, seq_len: int = 4) -> dict[str, Any]:
         """Generate synthetic OPD replay sample for internal self-tests."""
         dim = self.config.hidden_size
         top_m = min(len(self.config.wave_banks), 2)
@@ -775,7 +760,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-dir", type=str, default="/tmp/prm_ckpt", help="Checkpoint storage directory.")
     parser.add_argument("--export-dir", type=str, default="/tmp/prm_export", help="Quantized export directory.")
     parser.add_argument("--sealed-sha256-path", type=str, default=None, help="Path to sealed pre_attn JSON.")
-    parser.add_argument("--opd-kl-mode", choices=["reverse_kl", "forward_kl", "jsd"], default="reverse_kl", help="KL mode.")
+    parser.add_argument(
+        "--opd-kl-mode", choices=["reverse_kl", "forward_kl", "jsd"], default="reverse_kl", help="KL mode."
+    )
     parser.add_argument("--opd-temperature", type=float, default=1.0, help="Distillation temperature.")
     parser.add_argument("--checkpoint-interval", type=int, default=5, help="Checkpoint frequency in steps.")
     parser.add_argument("--distributed-backend", type=str, default="gloo", help="PyTorch distributed backend.")
@@ -795,7 +782,9 @@ def main() -> None:
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
     device = torch.device("cpu")
-    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+    if (
+        hasattr(torch, "accelerator") and torch.accelerator.is_available()
+    ):  # config-access-exempt: torch.accelerator availability depends on PyTorch version
         acc_type = torch.accelerator.current_accelerator().type
         torch.accelerator.set_device_index(local_rank)
         device = torch.device(f"{acc_type}:{local_rank}")
@@ -824,9 +813,7 @@ def main() -> None:
         distributed_backend=args.distributed_backend,
     )
 
-    from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import (
-        IsomorphicKimiK31BlockAttnResModel,
-    )
+    from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import IsomorphicKimiK31BlockAttnResModel
 
     model = IsomorphicKimiK31BlockAttnResModel(
         hidden_size=config.hidden_size,

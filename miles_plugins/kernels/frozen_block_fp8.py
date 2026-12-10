@@ -14,11 +14,10 @@ This module provides:
 from __future__ import annotations
 
 import logging
-from typing import Sequence, Set
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +45,7 @@ def quantize_to_block_fp8(
     last_dim = orig_shape[-1]
     eff_block_size = min(block_size, last_dim)
     if last_dim % eff_block_size != 0:
-        raise ValueError(
-            f"Last dimension {last_dim} must be divisible by effective block size {eff_block_size}"
-        )
+        raise ValueError(f"Last dimension {last_dim} must be divisible by effective block size {eff_block_size}")
 
     flat = tensor.reshape(-1, eff_block_size).float()
     amax = flat.abs().amax(dim=-1, keepdim=True).clamp_min(BLOCK_FP8_AMAX_FLOOR)
@@ -94,12 +91,8 @@ class FrozenBlockFP8LinearFunction(torch.autograd.Function):
 
         # Dynamic activation 1x128 FP8 quantization
         x_fp8, x_scale = quantize_to_block_fp8(x_2d, block_size=block_size)
-        x_sim = dequantize_from_block_fp8(
-            x_fp8, x_scale, block_size=block_size, dtype=orig_dtype
-        )
-        w_sim = dequantize_from_block_fp8(
-            weight_fp8, weight_scale, block_size=block_size, dtype=orig_dtype
-        )
+        x_sim = dequantize_from_block_fp8(x_fp8, x_scale, block_size=block_size, dtype=orig_dtype)
+        w_sim = dequantize_from_block_fp8(weight_fp8, weight_scale, block_size=block_size, dtype=orig_dtype)
 
         out_2d = torch.matmul(x_sim, w_sim.t())
         if bias is not None:
@@ -124,12 +117,8 @@ class FrozenBlockFP8LinearFunction(torch.autograd.Function):
 
         # Dynamic grad-output 1x128 FP8 quantization
         dy_fp8, dy_scale = quantize_to_block_fp8(dy_2d, block_size=block_size)
-        dy_sim = dequantize_from_block_fp8(
-            dy_fp8, dy_scale, block_size=block_size, dtype=orig_dtype
-        )
-        w_sim = dequantize_from_block_fp8(
-            weight_fp8, weight_scale, block_size=block_size, dtype=orig_dtype
-        )
+        dy_sim = dequantize_from_block_fp8(dy_fp8, dy_scale, block_size=block_size, dtype=orig_dtype)
+        w_sim = dequantize_from_block_fp8(weight_fp8, weight_scale, block_size=block_size, dtype=orig_dtype)
 
         # dX = dY @ W
         dx_2d = torch.matmul(dy_sim, w_sim)
@@ -211,22 +200,22 @@ class FrozenBlockFP8Linear(nn.Module):
 
         # Preserve custom attributes like _mark_sharded or model parallel metadata
         for attr in ("_sharded_params", "_is_sharded", "_tp_group"):
-            if hasattr(linear, attr):
-                setattr(layer, attr, getattr(linear, attr))
+            if hasattr(
+                linear, attr
+            ):  # config-access-exempt: Megatron tensor-parallel attributes are dynamically stamped on Linear modules
+                setattr(
+                    layer, attr, getattr(linear, attr)
+                )  # config-access-exempt: Megatron tensor-parallel attributes are dynamically stamped on Linear modules
 
         return layer
 
     @property
     def weight(self) -> torch.Tensor:
         """Dequantized weight view for compatibility with inspection or TP operations."""
-        return dequantize_from_block_fp8(
-            self.weight_fp8, self.weight_scale, self.block_size, dtype=torch.bfloat16
-        )
+        return dequantize_from_block_fp8(self.weight_fp8, self.weight_scale, self.block_size, dtype=torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return FrozenBlockFP8LinearFunction.apply(
-            x, self.weight_fp8, self.weight_scale, self.bias, self.block_size
-        )
+        return FrozenBlockFP8LinearFunction.apply(x, self.weight_fp8, self.weight_scale, self.bias, self.block_size)
 
     def extra_repr(self) -> str:
         return (
@@ -285,7 +274,7 @@ def is_protected_module(name: str, module: nn.Module) -> bool:
 def quantize_frozen_backbone_to_block_fp8(
     model: nn.Module,
     block_size: int = DEFAULT_BLOCK_SIZE,
-    exclude_layer_indices: Sequence[int] | Set[int] | None = None,
+    exclude_layer_indices: Sequence[int] | set[int] | None = None,
 ) -> nn.Module:
     """Recursively convert frozen linear projections in model to FrozenBlockFP8Linear.
 
@@ -318,9 +307,7 @@ def quantize_frozen_backbone_to_block_fp8(
             # Check if this linear projection is eligible and not protected
             if not is_protected_module(child_name, child_module):
                 # Replace with FrozenBlockFP8Linear
-                frozen_linear = FrozenBlockFP8Linear.from_linear(
-                    child_module, block_size=block_size
-                )
+                frozen_linear = FrozenBlockFP8Linear.from_linear(child_module, block_size=block_size)
                 setattr(model, child_name, frozen_linear)
         else:
             # Recurse into submodules

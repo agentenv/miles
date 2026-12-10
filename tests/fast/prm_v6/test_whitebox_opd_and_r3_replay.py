@@ -2,17 +2,18 @@
 """Tests for Task 4: Pointer-Swap Teacher, Freeze-Mem OPD, Chunked KL, and OPD Routing Replay."""
 
 import copy
+
 import pytest
 import torch
 import torch.nn as nn
 
 from miles.backends.megatron_utils.prm_whitebox_opd import (
+    DEFAULT_MOUNTED_LAYERS,
+    ChunkedVocabParallelKL,
     PointerSwapWhiteBoxTeacher,
     apply_freeze_mem_dense_opd,
-    ChunkedVocabParallelKL,
-    validate_and_prepare_opd_replay,
     compute_replayed_gate_weights,
-    DEFAULT_MOUNTED_LAYERS,
+    validate_and_prepare_opd_replay,
 )
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
 
@@ -176,13 +177,11 @@ def test_chunked_vocab_parallel_kl_divergences():
             m = 0.5 * (p + q)
             div = 0.5 * (p * (log_p - torch.log(m)) + q * (log_q - torch.log(m))).sum(dim=-1)
 
-        loss_ref = (T ** 2) * div.mean()
+        loss_ref = (T**2) * div.mean()
         grad_ref = torch.autograd.grad(loss_ref, h_s_ref)[0]
 
         # 2. ChunkedVocabParallelKL (512-token chunks)
-        kl_module = ChunkedVocabParallelKL(
-            lm_head=lm_head, chunk_size=chunk_size, mode=mode, temperature=T
-        )
+        kl_module = ChunkedVocabParallelKL(lm_head=lm_head, chunk_size=chunk_size, mode=mode, temperature=T)
         loss_chunked, metrics = kl_module(
             student_hidden=h_s_chunked,
             teacher_hidden=h_t,
@@ -259,7 +258,7 @@ def test_chunked_vocab_parallel_kl_across_tp8_shards():
             m = 0.5 * (p + q)
             lm = torch.log(m)
             div = 0.5 * (p * (lp - lm) + q * (lq - lm)).sum(dim=-1)
-        loss_ref = (T ** 2) * div.mean()
+        loss_ref = (T**2) * div.mean()
         grad_ref = torch.autograd.grad(loss_ref, h_s_ref)[0]
 
         kl_tp = ChunkedVocabParallelKL(tp_lm_heads=tp_heads, chunk_size=128, mode=mode, temperature=T)

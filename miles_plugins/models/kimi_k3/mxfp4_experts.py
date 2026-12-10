@@ -21,27 +21,31 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 
 try:
-    from megatron.core.extensions.transformer_engine import (
-        TEColumnParallelGroupedLinear,
-        TERowParallelGroupedLinear,
-    )
+    from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear, TERowParallelGroupedLinear
+
     if TEColumnParallelGroupedLinear is None:
+
         class TEColumnParallelGroupedLinear(torch.nn.Module):
             pass
+
     if TERowParallelGroupedLinear is None:
+
         class TERowParallelGroupedLinear(torch.nn.Module):
             pass
+
 except ImportError:
+
     class TEColumnParallelGroupedLinear(torch.nn.Module):
         pass
 
     class TERowParallelGroupedLinear(torch.nn.Module):
         pass
+
 
 from miles.backends.megatron_utils.megatron_config import has_hf_checkpoint
 from miles.utils.hf_utils.config import load_hf_config
@@ -220,14 +224,20 @@ class _MXFP4FrozenExperts(RedequantFrozenExperts):
 
     def forward(self, inp: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         """Route to PRMMXFP4GroupedLinearFunction when PRM-V6 mode is enabled."""
-        if getattr(self, "enable_prm_v6", False) or prm_v6_experts_enabled():
+        if (
+            getattr(self, "enable_prm_v6", False) or prm_v6_experts_enabled()
+        ):  # config-access-exempt: TE grouped linear base class skips PRM-V6 attributes unless configured
             packed_weights = [
                 self._parameters[name]
                 for name in sorted(self._parameters.keys())
                 if _EXPERT_WEIGHT.fullmatch(name) and self._parameters[name] is not None
             ]
-            layer_idx = getattr(self, "layer_idx", 0)
-            bf16_dx_layers = getattr(self, "bf16_dx_layers", prm_v6_bf16_dx_layers())
+            layer_idx = getattr(
+                self, "layer_idx", 0
+            )  # config-access-exempt: TE grouped linear base class carries optional layer index annotation
+            bf16_dx_layers = getattr(
+                self, "bf16_dx_layers", prm_v6_bf16_dx_layers()
+            )  # config-access-exempt: TE grouped linear base class carries optional BF16 dX fallback set
             return PRMMXFP4GroupedLinearFunction.apply(
                 inp, packed_weights, layer_idx, bf16_dx_layers, MXFP4_GROUP_SIZE
             )

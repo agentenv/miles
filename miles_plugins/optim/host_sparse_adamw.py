@@ -1,33 +1,30 @@
 # miles_plugins/optim/host_sparse_adamw.py
 """Host FP32 SparseAdamW optimizer with AVX-512 inner loops and NUMA-aware partitioning."""
 
-import os
-import sys
-import math
 import ctypes
 import glob
 import logging
+import os
 import platform
-import shutil
 import subprocess
+import sys
 import threading
-from typing import Dict, List, Optional, Set, Tuple, Union
 
 import torch
 from torch.optim import Optimizer
 
 logger = logging.getLogger(__name__)
 
-_COMPILED_LIB: Optional[ctypes.CDLL] = None
+_COMPILED_LIB: ctypes.CDLL | None = None
 _LIB_LOCK = threading.Lock()
 
 
-def parse_cpulist(text: str) -> Set[int]:
+def parse_cpulist(text: str) -> set[int]:
     """Parse a Linux cpulist string into a set of CPU integers.
 
     Supports comma-separated integers, hyphens (e.g., '0-63'), and dots (e.g., '0..104').
     """
-    cpus: Set[int] = set()
+    cpus: set[int] = set()
     cleaned = text.strip()
     if not cleaned:
         return cpus
@@ -49,14 +46,16 @@ def parse_cpulist(text: str) -> Set[int]:
 
 def get_numa_topology(
     sysfs_root: str = "/sys/devices/system/node",
-    affinity_mask: Optional[Union[Set[int], List[int]]] = None,
-) -> Dict[int, List[int]]:
+    affinity_mask: set[int] | list[int] | None = None,
+) -> dict[int, list[int]]:
     """Discover online CPU IDs per NUMA node, filtered by affinity mask.
 
     Returns a dict mapping node_id -> sorted list of allowed CPU IDs.
     """
     if affinity_mask is None:
-        if hasattr(os, "sched_getaffinity"):
+        if hasattr(
+            os, "sched_getaffinity"
+        ):  # config-access-exempt: os.sched_getaffinity is Linux-only and absent on macOS Python builds
             try:
                 allowed_cpus = set(os.sched_getaffinity(0))
             except Exception:
@@ -66,7 +65,7 @@ def get_numa_topology(
     else:
         allowed_cpus = set(affinity_mask)
 
-    topology: Dict[int, List[int]] = {}
+    topology: dict[int, list[int]] = {}
 
     if os.path.isdir(sysfs_root):
         node_dirs = sorted(glob.glob(os.path.join(sysfs_root, "node[0-9]*")))
@@ -75,7 +74,7 @@ def get_numa_topology(
             node_id = int(base[4:])
             cpulist_path = os.path.join(nd, "cpulist")
             if os.path.isfile(cpulist_path):
-                with open(cpulist_path, "r", encoding="utf-8") as f:
+                with open(cpulist_path, encoding="utf-8") as f:
                     node_cpus = parse_cpulist(f.read())
                 node_allowed = sorted(node_cpus.intersection(allowed_cpus))
                 if node_allowed:
@@ -89,8 +88,8 @@ def get_numa_topology(
 
 def partition_slots_proportional(
     num_slots: int,
-    numa_topology: Dict[int, List[int]],
-) -> List[Tuple[int, int, int, List[int]]]:
+    numa_topology: dict[int, list[int]],
+) -> list[tuple[int, int, int, list[int]]]:
     """Partition `num_slots` items proportionally across NUMA nodes based on CPU counts.
 
     Returns list of tuples: (node_id, start_idx, end_idx, list_of_cpus).
@@ -125,7 +124,7 @@ def partition_slots_proportional(
     return partitions
 
 
-def allocate_pageable_thp(size_bytes: int, numa_node: int = 0) -> Optional[int]:
+def allocate_pageable_thp(size_bytes: int, numa_node: int = 0) -> int | None:
     """Attempt pageable 2MB THP allocation via madvise MADV_HUGEPAGE without mlock.
 
     Returns address pointer integer or None on failure/non-Linux.
@@ -269,13 +268,13 @@ class HostSparseAdamW(Optimizer):
         self,
         params,
         lr: float = 1e-3,
-        betas: Tuple[float, float] = (0.9, 0.999),
+        betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.0,
         sync_warmup_steps: int = 4,
-        num_threads: Optional[int] = None,
+        num_threads: int | None = None,
         sysfs_root: str = "/sys/devices/system/node",
-        affinity_mask: Optional[Union[Set[int], List[int]]] = None,
+        affinity_mask: set[int] | list[int] | None = None,
     ):
         if weight_decay != 0.0:
             raise ValueError(
@@ -306,7 +305,7 @@ class HostSparseAdamW(Optimizer):
         self.numa_topology = get_numa_topology(sysfs_root, affinity_mask)
 
         self.step_count = 0
-        self._async_thread: Optional[threading.Thread] = None
+        self._async_thread: threading.Thread | None = None
         self._c_lib = get_sparse_adamw_lib()
 
         # Allocate host master states for each parameter
@@ -319,7 +318,9 @@ class HostSparseAdamW(Optimizer):
                 # FP32 master weights pinned on host
                 state["master_weight"] = p.detach().clone().float().cpu().contiguous()
                 state["exp_avg"] = torch.zeros((num_slots, slot_dim), dtype=torch.float32, device="cpu").contiguous()
-                state["exp_avg_sq"] = torch.zeros((num_slots, slot_dim), dtype=torch.float32, device="cpu").contiguous()
+                state["exp_avg_sq"] = torch.zeros(
+                    (num_slots, slot_dim), dtype=torch.float32, device="cpu"
+                ).contiguous()
                 state["step_s"] = torch.zeros(num_slots, dtype=torch.int32, device="cpu").contiguous()
 
     def zero_moments(self, reset_steps: bool = True) -> None:
@@ -353,9 +354,9 @@ class HostSparseAdamW(Optimizer):
 
     def step(
         self,
-        active_slot_ids: Optional[Union[torch.Tensor, List[int]]] = None,
-        active_grads: Optional[torch.Tensor] = None,
-        device_weight_buffer: Optional[torch.Tensor] = None,
+        active_slot_ids: torch.Tensor | list[int] | None = None,
+        active_grads: torch.Tensor | None = None,
+        device_weight_buffer: torch.Tensor | None = None,
         closure=None,
     ):
         """Execute a step of SparseAdamW.
@@ -408,23 +409,25 @@ class HostSparseAdamW(Optimizer):
                 if device_weight_buffer is not None:
                     bf16_buf = torch.empty((num_active, slot_dim), dtype=torch.uint16, device="cpu").contiguous()
 
-                updates_to_run.append({
-                    "p": p,
-                    "master_w": master_w,
-                    "exp_avg": exp_avg,
-                    "exp_avg_sq": exp_avg_sq,
-                    "step_s": step_s,
-                    "slot_ids_t": slot_ids_t,
-                    "grads_t": grads_t,
-                    "bf16_buf": bf16_buf,
-                    "device_weight_buffer": device_weight_buffer,
-                    "slot_dim": slot_dim,
-                    "num_active": num_active,
-                    "lr": lr,
-                    "beta1": beta1,
-                    "beta2": beta2,
-                    "eps": eps,
-                })
+                updates_to_run.append(
+                    {
+                        "p": p,
+                        "master_w": master_w,
+                        "exp_avg": exp_avg,
+                        "exp_avg_sq": exp_avg_sq,
+                        "step_s": step_s,
+                        "slot_ids_t": slot_ids_t,
+                        "grads_t": grads_t,
+                        "bf16_buf": bf16_buf,
+                        "device_weight_buffer": device_weight_buffer,
+                        "slot_dim": slot_dim,
+                        "num_active": num_active,
+                        "lr": lr,
+                        "beta1": beta1,
+                        "beta2": beta2,
+                        "eps": eps,
+                    }
+                )
 
         if not updates_to_run:
             self.step_count += 1
@@ -444,9 +447,7 @@ class HostSparseAdamW(Optimizer):
                 slot_dim = item["slot_dim"]
 
                 bf16_ptr = (
-                    ctypes.cast(bf16_buf.data_ptr(), ctypes.POINTER(ctypes.c_uint16))
-                    if bf16_buf is not None
-                    else None
+                    ctypes.cast(bf16_buf.data_ptr(), ctypes.POINTER(ctypes.c_uint16)) if bf16_buf is not None else None
                 )
 
                 self._c_lib.sparse_adamw_update(

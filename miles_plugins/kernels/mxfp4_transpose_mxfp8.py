@@ -11,19 +11,12 @@ This module provides:
 
 from __future__ import annotations
 
-import os
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.nn.functional as F
 
-from miles.utils.mxfp4 import (
-    MXFP4_GROUP_SIZE,
-    dequantize_mxfp4_lut,
-    dequantize_mxfp4_rows,
-    pack_mxfp4_rows,
-    split_mxfp4_rows,
-)
+from miles.utils.mxfp4 import MXFP4_GROUP_SIZE, dequantize_mxfp4_lut, split_mxfp4_rows
 
 try:
     import triton
@@ -63,9 +56,7 @@ def quantize_to_mxfp8(
     orig_shape = tensor.shape
     last_dim = orig_shape[-1]
     if last_dim % group_size != 0:
-        raise ValueError(
-            f"Last dimension {last_dim} must be divisible by group_size {group_size}"
-        )
+        raise ValueError(f"Last dimension {last_dim} must be divisible by group_size {group_size}")
 
     flat = tensor.reshape(-1, group_size).float()
     amax = flat.abs().amax(dim=-1, keepdim=True).clamp_min(MXFP8_AMAX_FLOOR)
@@ -96,7 +87,6 @@ def dequantize_from_mxfp8(
         dtype: Output floating-point dtype (default: torch.bfloat16).
     """
     orig_shape = fp8_data.shape
-    last_dim = orig_shape[-1]
     flat_data = fp8_data.reshape(-1, group_size).float()
     flat_exp = scale_exp.reshape(-1, 1).float()
     scale = torch.exp2(flat_exp - 127.0)
@@ -154,11 +144,7 @@ if triton is not None:
         # Read 16 packed uint8 bytes per row (2 E2M1 nibbles per byte)
         packed_k_offs = pid_k * (TILE_SIZE // 2) + tl.arange(0, TILE_SIZE // 2)
         mask_pk = mask_n[:, None] & (packed_k_offs[None, :] < (k_elements // 2))
-        packed_ptrs = (
-            packed_ptr
-            + offs_n[:, None] * stride_packed_n
-            + packed_k_offs[None, :] * stride_packed_k
-        )
+        packed_ptrs = packed_ptr + offs_n[:, None] * stride_packed_n + packed_k_offs[None, :] * stride_packed_k
         packed = tl.load(packed_ptrs, mask=mask_pk, other=0).to(tl.int32)  # [32, 16]
 
         val_lo = _decode_e2m1_nibble(packed & 0x0F)
@@ -178,11 +164,7 @@ if triton is not None:
         out_scale = tl.exp2(biased_exp.to(tl.float32) - 127.0)
         scaled = tl.minimum(tl.maximum(tile_kn / out_scale[:, None], -448.0), 448.0)
 
-        out_fp8_ptrs = (
-            out_fp8_ptr
-            + offs_k[:, None] * stride_out_fp8_k
-            + offs_n[None, :] * stride_out_fp8_n
-        )
+        out_fp8_ptrs = out_fp8_ptr + offs_k[:, None] * stride_out_fp8_k + offs_n[None, :] * stride_out_fp8_n
         mask_out = mask_k[:, None] & mask_n[None, :]
         tl.store(out_fp8_ptrs, scaled.to(out_fp8_ptr.dtype.element_ty), mask=mask_out)
 
@@ -265,9 +247,7 @@ def mxfp4_transpose_to_mxfp8(
         n_el = packed_rows.shape[0]
         width = packed_rows.shape[1]
         k_el = width * 2 * group_size // (group_size + 2)
-        if n_el % 32 == 0 and k_el % 32 == 0 and (
-            torch.cuda.get_device_capability(packed_rows.device) >= (8, 9)
-        ):
+        if n_el % 32 == 0 and k_el % 32 == 0 and (torch.cuda.get_device_capability(packed_rows.device) >= (8, 9)):
             return _mxfp4_transpose_mxfp8_triton(packed_rows, group_size=group_size)
     return _mxfp4_transpose_mxfp8_torch(packed_rows, group_size=group_size)
 
@@ -405,9 +385,7 @@ def check_l27_dx_cosine(cosine: float | torch.Tensor, threshold: float = 0.999) 
     """
     val = float(cosine.item() if isinstance(cosine, torch.Tensor) else cosine)
     if val < threshold:
-        raise ValueError(
-            f"L27 dX cosine similarity gate failed: got {val:.6f}, required >= {threshold:.4f}"
-        )
+        raise ValueError(f"L27 dX cosine similarity gate failed: got {val:.6f}, required >= {threshold:.4f}")
     return True
 
 

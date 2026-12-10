@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import torch
 
@@ -13,8 +13,8 @@ import torch
 def quantize_int4_sym_g32(
     weights: torch.Tensor,
     group_size: int = 32,
-    num_threads: Optional[int] = None,
-) -> Tuple[torch.Tensor, int, int]:
+    num_threads: int | None = None,
+) -> tuple[torch.Tensor, int, int]:
     """Quantize FP32/BF16 weights [num_slots, 2 * hidden_size] to int4_sym_g32 format.
 
     Returns (packed_tensor, raw_slot_bytes, slot_stride_bytes).
@@ -107,8 +107,8 @@ def compute_sqnr(original: torch.Tensor, reconstructed: torch.Tensor) -> float:
     recon_f = reconstructed.detach().float()
 
     noise = orig_f - recon_f
-    signal_power = (orig_f ** 2).sum().item()
-    noise_power = (noise ** 2).sum().item()
+    signal_power = (orig_f**2).sum().item()
+    noise_power = (noise**2).sum().item()
 
     if noise_power <= 0.0:
         return float("inf")
@@ -122,14 +122,14 @@ def export_prm_manifest_and_archive(
     output_dir: str,
     wave_id: int,
     hidden_size: int,
-    bank_weights: Dict[Tuple[int, int], torch.Tensor],
-    active_bank_ids: List[int],
-    mount_layers: List[int],
+    bank_weights: dict[tuple[int, int], torch.Tensor],
+    active_bank_ids: list[int],
+    mount_layers: list[int],
     group_size: int = 32,
     pkm_grid_size: int = 194,
     pkm_heads: int = 8,
     total_banks: int = 256,
-) -> Tuple[str, Dict[str, Any]]:
+) -> tuple[str, dict[str, Any]]:
     """Export wave archive and write prm_manifest.json with SHA-256 for all shards."""
     os.makedirs(output_dir, exist_ok=True)
 
@@ -154,15 +154,17 @@ def export_prm_manifest_and_archive(
 
         sha256_hash = hashlib.sha256(packed_bytes).hexdigest()
 
-        shards_meta.append({
-            "layer_idx": layer_idx,
-            "bank_id": bank_id,
-            "file": filename,
-            "byte_offset": 0,
-            "num_slots": num_slots,
-            "byte_size": len(packed_bytes),
-            "sha256": sha256_hash,
-        })
+        shards_meta.append(
+            {
+                "layer_idx": layer_idx,
+                "bank_id": bank_id,
+                "file": filename,
+                "byte_offset": 0,
+                "num_slots": num_slots,
+                "byte_size": len(packed_bytes),
+                "sha256": sha256_hash,
+            }
+        )
 
     manifest = {
         "format": "prm_v6_int4_sym_g32",

@@ -15,19 +15,9 @@ from __future__ import annotations
 import pytest
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
-from miles.utils.mxfp4 import (
-    dequantize_mxfp4_lut,
-    pack_mxfp4_rows,
-    quantize_mxfp4,
-)
-from miles_plugins.kernels.frozen_block_fp8 import (
-    FrozenBlockFP8Linear,
-    dequantize_from_block_fp8,
-    quantize_frozen_backbone_to_block_fp8,
-    quantize_to_block_fp8,
-)
+from miles.utils.mxfp4 import dequantize_mxfp4_lut, pack_mxfp4_rows, quantize_mxfp4
+from miles_plugins.kernels.frozen_block_fp8 import FrozenBlockFP8Linear, quantize_frozen_backbone_to_block_fp8
 from miles_plugins.kernels.mxfp4_transpose_mxfp8 import (
     check_l27_dx_cosine,
     compute_cosine_similarity,
@@ -36,19 +26,12 @@ from miles_plugins.kernels.mxfp4_transpose_mxfp8 import (
     mxfp8_grouped_gemm_backward_dx,
     mxfp8_grouped_gemm_forward,
     parse_bf16_dx_layers,
-    quantize_to_mxfp8,
 )
 from miles_plugins.models.kimi_k3.deepep_dual_microbatch import (
     DualMicrobatchOverlapScheduler,
     PRMDeepEPHierarchicalDispatcher,
 )
-from miles_plugins.models.kimi_k3.mxfp4_experts import (
-    PRMMXFP4GroupedLinearFunction,
-    prm_v6_bf16_dx_layers,
-    prm_v6_experts_enabled,
-    set_prm_v6_expert_mode,
-)
-
+from miles_plugins.models.kimi_k3.mxfp4_experts import PRMMXFP4GroupedLinearFunction
 
 # ==============================================================================
 # Task 2.1 Tests: MXFP4 Transpose to MXFP8 and Frozen Expert GEMM
@@ -155,9 +138,7 @@ def test_multilayer_chained_backward_dx_cosine():
     # PRM-V6 chained forward & backward with on-the-fly transposed MXFP8
     curr_mxfp8 = x
     for l_idx, packed_rows in enumerate(packed_weights_list):
-        curr_mxfp8 = PRMMXFP4GroupedLinearFunction.apply(
-            curr_mxfp8, packed_rows, l_idx, set(), 32
-        )
+        curr_mxfp8 = PRMMXFP4GroupedLinearFunction.apply(curr_mxfp8, packed_rows, l_idx, set(), 32)
     loss_mxfp8 = curr_mxfp8.sum()
     loss_mxfp8.backward()
     dx_mxfp8 = x.grad.clone()
@@ -187,9 +168,7 @@ def test_l27_cosine_gate_and_whitelist():
     w_ref = dequantize_mxfp4_lut(packed, scale, group_size=32)
 
     dy = torch.randn(4, 64, dtype=torch.bfloat16)
-    dx_whitelisted = mxfp8_grouped_gemm_backward_dx(
-        dy, packed_rows, layer_idx=27, bf16_dx_layers={27}, group_size=32
-    )
+    dx_whitelisted = mxfp8_grouped_gemm_backward_dx(dy, packed_rows, layer_idx=27, bf16_dx_layers={27}, group_size=32)
     dx_ref = torch.matmul(dy, w_ref)
 
     assert torch.allclose(dx_whitelisted, dx_ref, atol=1e-4)
@@ -367,6 +346,7 @@ def test_frozen_block_fp8_linear_8k_16k_sequence():
 
 def test_kda_convert_frozen_projections():
     """Verify conversion of KDA linear projections to FrozenBlockFP8Linear while protecting conv/recurrence."""
+
     class DummyKDA(nn.Module):
         def __init__(self, hidden: int = 64):
             super().__init__()
@@ -429,10 +409,9 @@ def test_dual_microbatch_overlap_scheduler_gradients_and_activation_peak():
     num_layers = 20
 
     # Build multi-layer model with trainable and frozen layers
-    layers = nn.ModuleList([
-        nn.Linear(hidden_size, hidden_size, bias=False, dtype=torch.bfloat16)
-        for _ in range(num_layers)
-    ])
+    layers = nn.ModuleList(
+        [nn.Linear(hidden_size, hidden_size, bias=False, dtype=torch.bfloat16) for _ in range(num_layers)]
+    )
     for i, layer in enumerate(layers):
         # Freeze alternate layers to test mixed execution
         if i % 2 == 0:
@@ -446,28 +425,24 @@ def test_dual_microbatch_overlap_scheduler_gradients_and_activation_peak():
     # 1. Run serial execution
     _, peak_serial = scheduler.run_serial(mb0, mb1)
     serial_grads = {
-        name: p.grad.clone()
-        for name, p in layers.named_parameters()
-        if p.requires_grad and p.grad is not None
+        name: p.grad.clone() for name, p in layers.named_parameters() if p.requires_grad and p.grad is not None
     }
 
     # 2. Run dual-microbatch interleaved execution
     _, peak_interleaved = scheduler.run_dual_microbatch(mb0, mb1)
     interleaved_grads = {
-        name: p.grad.clone()
-        for name, p in layers.named_parameters()
-        if p.requires_grad and p.grad is not None
+        name: p.grad.clone() for name, p in layers.named_parameters() if p.requires_grad and p.grad is not None
     }
 
     # 3. Assert peak live activation layers <= 1.05x serial peak
     # In serial, peak live layers = num_layers (20).
     # In interleaved, peak live layers <= 21 <= 1.05 * 20 (21 <= 21.0).
-    assert peak_interleaved <= 1.05 * peak_serial + 1e-5, (
-        f"Peak interleaved activations ({peak_interleaved}) exceeded 1.05x serial peak ({peak_serial})"
-    )
+    assert (
+        peak_interleaved <= 1.05 * peak_serial + 1e-5
+    ), f"Peak interleaved activations ({peak_interleaved}) exceeded 1.05x serial peak ({peak_serial})"
 
     # 4. Assert accumulated trainable parameter gradients match serial accumulation
     for name in serial_grads:
-        assert torch.allclose(serial_grads[name], interleaved_grads[name], atol=1e-5), (
-            f"Gradient mismatch on parameter {name}"
-        )
+        assert torch.allclose(
+            serial_grads[name], interleaved_grads[name], atol=1e-5
+        ), f"Gradient mismatch on parameter {name}"

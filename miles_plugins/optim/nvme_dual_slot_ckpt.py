@@ -7,7 +7,7 @@ import logging
 import os
 import shutil
 import sys
-from typing import Any, Dict, Optional, Tuple
+from typing import Any
 
 import torch
 
@@ -28,7 +28,9 @@ SHARED_FS_TYPES = {
 
 def _drop_page_cache(fd: int) -> None:
     """Advise the OS kernel to drop page cache for the given file descriptor."""
-    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+    if hasattr(os, "posix_fadvise") and hasattr(
+        os, "POSIX_FADV_DONTNEED"
+    ):  # config-access-exempt: posix_fadvise is Linux-only and absent on macOS Python builds
         try:
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         except OSError:
@@ -36,13 +38,14 @@ def _drop_page_cache(fd: int) -> None:
     elif sys.platform == "darwin":
         try:
             import fcntl
+
             # F_NOCACHE = 48 on Darwin
             fcntl.fcntl(fd, 48, 1)
         except Exception:
             pass
 
 
-def _get_fs_type(path: str) -> Optional[str]:
+def _get_fs_type(path: str) -> str | None:
     """Retrieve the filesystem type for a path on Linux via /proc/mounts."""
     if not os.path.exists("/proc/mounts"):
         return None
@@ -50,7 +53,7 @@ def _get_fs_type(path: str) -> Optional[str]:
         real_path = os.path.realpath(path)
         best_match_mount = ""
         best_match_fstype = None
-        with open("/proc/mounts", "r", encoding="utf-8") as f:
+        with open("/proc/mounts", encoding="utf-8") as f:
             for line in f:
                 parts = line.strip().split()
                 if len(parts) >= 3:
@@ -143,7 +146,7 @@ class DualSlotNVMeCheckpointer:
             return False
 
         try:
-            with open(meta_path, "r", encoding="utf-8") as f:
+            with open(meta_path, encoding="utf-8") as f:
                 meta = json.load(f)
             expected_sha = meta.get("sha256")
             if not expected_sha:
@@ -153,18 +156,18 @@ class DualSlotNVMeCheckpointer:
         except Exception:
             return False
 
-    def get_latest_slot_name(self) -> Optional[str]:
+    def get_latest_slot_name(self) -> str | None:
         """Return the slot name referenced by LATEST.json if present."""
         if os.path.isfile(self.latest_pointer_path):
             try:
-                with open(self.latest_pointer_path, "r", encoding="utf-8") as f:
+                with open(self.latest_pointer_path, encoding="utf-8") as f:
                     data = json.load(f)
                 return data.get("latest_slot")
             except Exception:
                 return None
         return None
 
-    def save_checkpoint(self, step: int, state_dict: Dict[str, Any]) -> str:
+    def save_checkpoint(self, step: int, state_dict: dict[str, Any]) -> str:
         """Write checkpoint to the inactive slot and atomically flip LATEST.json."""
         current_active = self.get_latest_slot_name()
         target_slot = "slot_1" if current_active == "slot_0" else "slot_0"
@@ -219,7 +222,7 @@ class DualSlotNVMeCheckpointer:
         logger.info(f"Checkpoint successfully written to {target_slot} (step={step}).")
         return target_dir
 
-    def load_checkpoint(self) -> Tuple[Dict[str, Any], int, str]:
+    def load_checkpoint(self) -> tuple[dict[str, Any], int, str]:
         """Load checkpoint from the latest intact slot, falling back if interrupted.
 
         Returns (state_dict, step, slot_name).
@@ -246,7 +249,7 @@ class DualSlotNVMeCheckpointer:
         data_path = os.path.join(slot_dir, "checkpoint.pt")
         meta_path = os.path.join(slot_dir, "meta.json")
 
-        with open(meta_path, "r", encoding="utf-8") as f:
+        with open(meta_path, encoding="utf-8") as f:
             meta = json.load(f)
         step = meta.get("step", 0)
 
@@ -260,4 +263,3 @@ class DualSlotNVMeCheckpointer:
 
 
 NVMEDualSlotCheckpointer = DualSlotNVMeCheckpointer
-

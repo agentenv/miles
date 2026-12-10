@@ -8,7 +8,8 @@ import mmap
 import os
 import struct
 import sys
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
+from collections.abc import Iterator
+from typing import Any
 
 import torch
 
@@ -52,7 +53,7 @@ class StreamingUint32MmapDataset:
         self.memory_limit_mb = memory_limit_mb
 
         self.bin_files = sorted(glob.glob(os.path.join(self.shard_dir, self.shard_pattern)))
-        self.seen_doc_hashes: Set[int] = set()
+        self.seen_doc_hashes: set[int] = set()
 
     def __len__(self) -> int:
         total_docs = 0
@@ -66,7 +67,7 @@ class StreamingUint32MmapDataset:
                         total_docs += num_docs
         return total_docs
 
-    def __iter__(self) -> Iterator[Dict[str, Any]]:
+    def __iter__(self) -> Iterator[dict[str, Any]]:
         # Constants for madvise
         MADV_SEQUENTIAL = 2
         MADV_DONTNEED = 4
@@ -105,9 +106,7 @@ class StreamingUint32MmapDataset:
                     if len(doc_meta_bytes) < 28:
                         break
 
-                    doc_hash64, start_offset, total_len, sys_len, num_turns = struct.unpack(
-                        "<QQIII", doc_meta_bytes
-                    )
+                    doc_hash64, start_offset, total_len, sys_len, num_turns = struct.unpack("<QQIII", doc_meta_bytes)
 
                     # Enforcement: max_seen_doc_count == 1
                     if doc_hash64 in self.seen_doc_hashes:
@@ -136,7 +135,7 @@ class StreamingUint32MmapDataset:
                     # Mask: system prompt tokens are masked False, content tokens are True
                     prm_active_mask = torch.ones(total_len, dtype=torch.bool)
                     if sys_len > 0:
-                        prm_active_mask[:min(sys_len, total_len)] = False
+                        prm_active_mask[: min(sys_len, total_len)] = False
 
                     yield {
                         "doc_hash64": doc_hash64,
@@ -164,13 +163,13 @@ class RollingShardPrefetchManager:
         self.local_cache_dir = os.path.abspath(local_cache_dir)
         self.max_cache_bytes = max_cache_bytes
         os.makedirs(self.local_cache_dir, exist_ok=True)
-        self.completed_shards: Set[str] = set()
+        self.completed_shards: set[str] = set()
 
     def record_completed(self, shard_name: str) -> None:
         """Mark a shard as fully consumed by completed training steps."""
         self.completed_shards.add(shard_name)
 
-    def evict_completed(self, target_shards: Optional[List[str]] = None) -> List[str]:
+    def evict_completed(self, target_shards: list[str] | None = None) -> list[str]:
         """Evict ONLY shards that have been marked as completed.
 
         Never touches upcoming or active shards. Returns list of deleted shard files.

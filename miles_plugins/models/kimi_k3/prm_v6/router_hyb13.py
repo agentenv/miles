@@ -1,5 +1,4 @@
-import math
-from typing import Sequence
+from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
@@ -176,12 +175,8 @@ class Hyb13Router(nn.Module):
         device = hidden_states.device
         num_turns = len(turn_boundaries)
 
-        turn_bank_ids = torch.zeros(
-            (num_turns, self.top_m), dtype=torch.long, device=device
-        )
-        token_bank_ids = torch.zeros(
-            (seq_len, self.top_m), dtype=torch.long, device=device
-        )
+        turn_bank_ids = torch.zeros((num_turns, self.top_m), dtype=torch.long, device=device)
+        token_bank_ids = torch.zeros((seq_len, self.top_m), dtype=torch.long, device=device)
         prm_active_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
 
         hs_f32 = hidden_states.to(dtype=torch.float32)
