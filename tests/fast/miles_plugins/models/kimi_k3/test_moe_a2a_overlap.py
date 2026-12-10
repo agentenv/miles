@@ -418,7 +418,6 @@ def test_prefetch_is_dropped_when_the_bytes_change():
 
 @pytest.mark.parametrize("switch", ["0", "1"])
 def test_k3_spec_builds_the_overlap_layer_only_with_the_switch(monkeypatch, switch):
-    pytest.importorskip("transformer_engine")
     from megatron.core import parallel_state
 
     from miles_plugins.models.kimi_k3.model import build_kimi_k3_spec
