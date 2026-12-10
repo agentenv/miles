@@ -30,6 +30,12 @@ try:
         TEColumnParallelGroupedLinear,
         TERowParallelGroupedLinear,
     )
+    if TEColumnParallelGroupedLinear is None:
+        class TEColumnParallelGroupedLinear(torch.nn.Module):
+            pass
+    if TERowParallelGroupedLinear is None:
+        class TERowParallelGroupedLinear(torch.nn.Module):
+            pass
 except ImportError:
     class TEColumnParallelGroupedLinear(torch.nn.Module):
         pass

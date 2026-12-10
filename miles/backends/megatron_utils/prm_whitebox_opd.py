@@ -39,7 +39,9 @@ class PointerSwapWhiteBoxTeacher:
         for name, param in self.model.named_parameters():
             for l_idx in self.mounted_layers:
                 layer_tag = f"layers.{l_idx}."
-                if layer_tag in name and "pre_attn" in name:
+                if layer_tag in name and (
+                    "pre_attn" in name or "self_attention." in name or "input_layernorm." in name
+                ):
                     params[name] = param
                     break
         return params
@@ -123,16 +125,26 @@ def apply_freeze_mem_dense_opd(
         if is_reader:
             param.requires_grad = False
 
-        is_pre_attn = any(f"layers.{l_idx}." in name and "pre_attn" in name for l_idx in mounted)
+        is_pre_attn = any(
+            f"layers.{l_idx}." in name
+            and (
+                "pre_attn" in name
+                or "self_attention." in name
+                or "input_layernorm." in name
+            )
+            for l_idx in mounted
+        )
         if is_pre_attn:
             param.requires_grad = is_wave1
 
     # Freeze CausalMeanCenterer EMA buffers
     for module in model.modules():
         if module.__class__.__name__ == "CausalMeanCenterer" or hasattr(module, "freeze_ema"):
-            if hasattr(module, "freeze_ema"):
+            if callable(getattr(module, "freeze_ema", None)):
                 module.freeze_ema()
-            elif hasattr(module, "ema_frozen"):
+            else:
+                module.freeze_ema = True
+            if hasattr(module, "ema_frozen"):
                 module.ema_frozen = True
 
     # Zero optimizer moments on CPT -> OPD transition

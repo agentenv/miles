@@ -8,6 +8,7 @@ tests/fast-gpu/test_kimi_k3_situ_probs_experts.py. Unsupported configs fail at c
 from __future__ import annotations
 
 import pytest
+pytest.importorskip("transformer_engine")
 import torch
 import torch.nn.functional as F
 from megatron.core.transformer.moe.experts import GroupedMLPSubmodules, TEGroupedMLP

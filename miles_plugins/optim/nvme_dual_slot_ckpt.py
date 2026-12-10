@@ -257,3 +257,7 @@ class DualSlotNVMeCheckpointer:
 
         logger.info(f"Loaded checkpoint from {chosen_slot} at step {step}.")
         return state_dict, step, chosen_slot
+
+
+NVMEDualSlotCheckpointer = DualSlotNVMeCheckpointer
+

@@ -196,7 +196,7 @@ class IsomorphicLayer(nn.Module):
         y_mlp = self.mlp(mlp_in)
 
         # 4. Optional PRM-V6 injection right after mlp_output and right before prefix_sum
-        if self.prm_module is not None:
+        if self.prm_module is not None and getattr(self, "prm_enabled", True):
             delta_prm = self.prm_module(
                 mlp_input=mlp_in,
                 h_prev2=h_prev2,
@@ -265,6 +265,20 @@ class IsomorphicKimiK31BlockAttnResModel(nn.Module):
                 for l in range(num_layers)
             ]
         )
+        self._prm_enabled = True
+
+    @property
+    def prm_enabled(self) -> bool:
+        return getattr(self, "_prm_enabled", True)
+
+    @prm_enabled.setter
+    def prm_enabled(self, val: bool) -> None:
+        self._prm_enabled = bool(val)
+        for layer in self.layers:
+            layer.prm_enabled = bool(val)
+
+    def set_prm_enabled(self, enabled: bool) -> None:
+        self.prm_enabled = bool(enabled)
 
     def forward(
         self,
