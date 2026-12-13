@@ -17,16 +17,25 @@ from .peer_swiglu import (
 from .pkm_lookahead import PKMLookaheadReader, unit_rms
 from .quant_int4_g32 import dequantize_int4_sym_g32, export_prm_manifest_and_archive, quantize_int4_sym_g32
 from .router_hyb13 import Hyb13Router
+from .runtime_context import (
+    DEFAULT_PRM_MOUNT_LAYERS,
+    PRMMicrobatchContext,
+    get_active_prm_context,
+    prm_microbatch_context,
+    resolve_prm_mount_layers,
+)
 from .sharding import IntraNodeBankSharder, ShardedRankMemorySlice, get_edp_host_ownership, snake_pair_banks
 
 __all__ = [
     "BankSlotTable",
     "BlockAttnResCumulativeCap",
+    "DEFAULT_PRM_MOUNT_LAYERS",
     "CausalMeanCenterer",
     "Hyb13Router",
     "IntraNodeBankSharder",
     "IsomorphicKimiK31BlockAttnResModel",
     "PKMLookaheadReader",
+    "PRMMicrobatchContext",
     "PRMV6Layer",
     "PeerSwiGLUMemoryTable",
     "ShardedRankMemorySlice",
@@ -36,8 +45,11 @@ __all__ = [
     "configure_prm_v6_trainable_stage",
     "dequantize_int4_sym_g32",
     "export_prm_manifest_and_archive",
+    "get_active_prm_context",
     "get_edp_host_ownership",
+    "prm_microbatch_context",
     "quantize_int4_sym_g32",
+    "resolve_prm_mount_layers",
     "snake_pair_banks",
     "unit_rms",
 ]

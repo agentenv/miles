@@ -1,8 +1,99 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@dataclass(frozen=True)
+class _DocSpan:
+    """One packed document: tokens [start, end); its [System + Tools] prefix is [start, content_start)."""
+
+    start: int
+    end: int
+    content_start: int
+
+
+def _as_int_list(values: Sequence[int] | torch.Tensor) -> list[int]:
+    if isinstance(values, torch.Tensor):
+        return [int(v) for v in values.detach().cpu().view(-1).tolist()]
+    return [int(v) for v in values]
+
+
+def resolve_doc_spans(
+    seq_len: int,
+    system_prefix_len: int | Sequence[int] | torch.Tensor = 0,
+    doc_boundaries: Sequence[tuple[int, int]] | None = None,
+    cu_seqlens: Sequence[int] | torch.Tensor | None = None,
+) -> list[_DocSpan] | None:
+    """Resolve the documents packed into one sequence, or None for a single unpacked sequence.
+
+    ``cu_seqlens`` is the Megatron PackedSeqParams layout ``[0, n0, n0 + n1, ...]``; ``doc_boundaries``
+    lists ``(start, end)`` per document directly. ``system_prefix_len`` is one length applied to every
+    document, or one length per document. Tokens outside every document (packing pad) stay inactive.
+    """
+    if doc_boundaries is not None and cu_seqlens is not None:
+        raise ValueError("Pass doc_boundaries or cu_seqlens, not both")
+    is_scalar_prefix = isinstance(system_prefix_len, int) or (
+        isinstance(system_prefix_len, torch.Tensor) and system_prefix_len.dim() == 0
+    )
+    if doc_boundaries is None and cu_seqlens is None:
+        if not is_scalar_prefix:
+            raise ValueError("Per-document system_prefix_len needs doc_boundaries or cu_seqlens")
+        return None
+
+    if cu_seqlens is not None:
+        cu = _as_int_list(cu_seqlens)
+        if len(cu) < 2 or cu[0] != 0:
+            raise ValueError(f"cu_seqlens must be [0, n0, n0 + n1, ...], got {cu}")
+        bounds = list(zip(cu[:-1], cu[1:], strict=True))
+    else:
+        bounds = [(int(start), int(end)) for start, end in doc_boundaries]
+
+    prefix_lens = [int(system_prefix_len)] * len(bounds) if is_scalar_prefix else _as_int_list(system_prefix_len)
+    if len(prefix_lens) != len(bounds):
+        raise ValueError(f"Got {len(prefix_lens)} system prefix lengths for {len(bounds)} documents")
+
+    spans: list[_DocSpan] = []
+    prev_end = 0
+    for (start, end), prefix_len in zip(bounds, prefix_lens, strict=True):
+        if not prev_end <= start <= end <= seq_len:
+            raise ValueError(
+                f"Document [{start}, {end}) must be ordered, non-overlapping and within the {seq_len}-token sequence"
+            )
+        if prefix_len < 0:
+            raise ValueError(f"Negative system prefix length {prefix_len}")
+        spans.append(_DocSpan(start=start, end=end, content_start=min(end, start + prefix_len)))
+        prev_end = end
+    return spans
+
+
+def _turn_content_bounds(
+    span: tuple[int, ...],
+    system_prefix_len: int | Sequence[int] | torch.Tensor,
+    doc_spans: list[_DocSpan] | None,
+) -> tuple[int, int, int]:
+    """Return (content_start, anchor_end, turn_end) of a turn, confined to the document that holds it.
+
+    A packed turn has to lie inside exactly one document; a turn (or its anchor) reaching over a
+    document boundary would pool another document's tokens, so it is rejected instead of clipped.
+    """
+    turn_start, turn_end = int(span[0]), int(span[1])
+    anchor_end = int(span[2]) if len(span) > 2 else turn_end
+    if doc_spans is None:
+        return max(int(system_prefix_len), turn_start), anchor_end, turn_end
+
+    for doc in doc_spans:
+        if doc.start <= turn_start and turn_end <= doc.end and turn_start < doc.end:
+            if not turn_start <= anchor_end <= turn_end:
+                raise ValueError(
+                    f"Turn {tuple(span)} anchor_end leaves the turn inside document [{doc.start}, {doc.end})"
+                )
+            return max(doc.content_start, turn_start), anchor_end, turn_end
+    if turn_end <= turn_start:
+        return turn_start, turn_start, turn_start  # empty turn: nothing to pool or activate
+    raise ValueError(f"Turn {tuple(span)} is not contained in a single packed document")
 
 
 class Hyb13Router(nn.Module):
@@ -40,19 +131,53 @@ class Hyb13Router(nn.Module):
         # Optional token IDF weights buffer
         self.register_buffer("idf_weights", torch.empty(0, dtype=torch.float32))
 
+    def _pool_turn(
+        self,
+        hs_f32: torch.Tensor,
+        token_ids: torch.Tensor | None,
+        content_start: int,
+        content_end: int,
+    ) -> torch.Tensor:
+        """Pool the last ``turn_window`` content tokens of [content_start, content_end), IDF-weighted if fitted."""
+        pool_start = max(content_start, content_end - self.turn_window)
+        span_hs = hs_f32[pool_start:content_end]
+        if token_ids is None or self.idf_weights.numel() == 0:
+            return span_hs.mean(dim=0)
+        span_tokens = token_ids[pool_start:content_end].to(hs_f32.device)
+        weights = self.idf_weights[span_tokens].unsqueeze(-1).clamp(min=1e-5)
+        return (span_hs * weights).sum(dim=0) / weights.sum(dim=0)
+
+    def _allowed_bank_ids(self, allowed_bank_ids: Sequence[int] | torch.Tensor | None) -> list[int] | None:
+        """Validate a wave's bank set; returns it sorted and de-duplicated, or None for all banks."""
+        if allowed_bank_ids is None:
+            return None
+        allowed = sorted(set(_as_int_list(allowed_bank_ids)))
+        out_of_range = [bank_id for bank_id in allowed if not 0 <= bank_id < self.total_banks]
+        if out_of_range:
+            raise ValueError(f"allowed_bank_ids {out_of_range} are outside [0, {self.total_banks})")
+        if len(allowed) < self.top_m:
+            raise ValueError(f"allowed_bank_ids holds {len(allowed)} distinct banks, top_m={self.top_m} needs more")
+        return allowed
+
     def fit(
         self,
         hidden_states_list: Sequence[torch.Tensor],
         turn_boundaries_list: Sequence[Sequence[tuple[int, ...]]],
         token_ids_list: Sequence[torch.Tensor] | None = None,
         vocab_size: int | None = None,
-        system_prefix_lens: Sequence[int] | None = None,
+        system_prefix_lens: Sequence[int | Sequence[int]] | None = None,
         num_iters: int = 20,
         sinkhorn_iters: int = 10,
         tau: float = 0.1,
         seed: int = 42,
+        doc_boundaries_list: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+        cu_seqlens_list: Sequence[Sequence[int] | torch.Tensor | None] | None = None,
     ) -> None:
-        """Fit IDF weights, SoftWhite projection, and Sinkhorn-Knopp balanced centroids."""
+        """Fit IDF weights, SoftWhite projection, and Sinkhorn-Knopp balanced centroids.
+
+        For packed sequences pass per-sequence ``doc_boundaries_list`` or ``cu_seqlens_list``
+        (see :func:`resolve_doc_spans`); pooling then never crosses a document boundary.
+        """
         torch.manual_seed(seed)
         device = self.centroids.device
 
@@ -70,32 +195,23 @@ class Hyb13Router(nn.Module):
         # 2. Pool turn representations across valid content windows
         pooled_turns: list[torch.Tensor] = []
         for seq_idx, (hidden_states, turn_boundaries) in enumerate(
-            zip(hidden_states_list, turn_boundaries_list, strict=False)
+            zip(hidden_states_list, turn_boundaries_list, strict=True)
         ):
             sys_len = 0 if system_prefix_lens is None else system_prefix_lens[seq_idx]
             token_ids = None if token_ids_list is None else token_ids_list[seq_idx]
             hs_f32 = hidden_states.to(dtype=torch.float32, device=device)
+            doc_spans = resolve_doc_spans(
+                seq_len=hs_f32.shape[0],
+                system_prefix_len=sys_len,
+                doc_boundaries=None if doc_boundaries_list is None else doc_boundaries_list[seq_idx],
+                cu_seqlens=None if cu_seqlens_list is None else cu_seqlens_list[seq_idx],
+            )
 
             for span in turn_boundaries:
-                turn_start, turn_end = span[0], span[1]
-                anchor_end = span[2] if len(span) > 2 else turn_end
-                content_start = max(sys_len, turn_start)
-                content_end = anchor_end
+                content_start, content_end, _ = _turn_content_bounds(span, sys_len, doc_spans)
                 if content_end <= content_start:
                     continue
-
-                pool_start = max(content_start, content_end - self.turn_window)
-                span_hs = hs_f32[pool_start:content_end]
-
-                if token_ids is not None and self.idf_weights.numel() > 0:
-                    span_tokens = token_ids[pool_start:content_end].to(device)
-                    weights = self.idf_weights[span_tokens].unsqueeze(-1)
-                    weights = torch.clamp(weights, min=1e-5)
-                    pooled = (span_hs * weights).sum(dim=0) / weights.sum(dim=0)
-                else:
-                    pooled = span_hs.mean(dim=0)
-
-                pooled_turns.append(pooled)
+                pooled_turns.append(self._pool_turn(hs_f32, token_ids, content_start, content_end))
 
         if not pooled_turns:
             raise ValueError("No valid content turns found to fit Hyb1+3 router.")
@@ -156,15 +272,31 @@ class Hyb13Router(nn.Module):
         hidden_states: torch.Tensor,
         turn_boundaries: Sequence[tuple[int, ...]],
         token_ids: torch.Tensor | None = None,
-        system_prefix_len: int = 0,
+        system_prefix_len: int | Sequence[int] | torch.Tensor = 0,
+        doc_boundaries: Sequence[tuple[int, int]] | None = None,
+        cu_seqlens: Sequence[int] | torch.Tensor | None = None,
+        allowed_bank_ids: Sequence[int] | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute causal per-turn active bank allocations and token masks.
 
         Args:
             hidden_states: [seq_len, hidden_size] float or half tensor.
-            turn_boundaries: list of (turn_start, turn_end) or (turn_start, turn_end, anchor_end).
+            turn_boundaries: list of (turn_start, turn_end) or (turn_start, turn_end, anchor_end),
+                in positions of the (packed) sequence.
             token_ids: optional [seq_len] token ID tensor for IDF weighting.
-            system_prefix_len: tokens in [0, system_prefix_len) are forced inactive.
+            system_prefix_len: tokens in [0, system_prefix_len) are forced inactive. With packed
+                documents: one length for every document, or one length per document, each counted
+                from its own document start.
+            doc_boundaries: optional (start, end) per packed document.
+            cu_seqlens: optional [0, n0, n0 + n1, ...] packed layout; alternative to doc_boundaries.
+            allowed_bank_ids: the banks of the current wave (e.g. ``range(64, 128)`` for Wave 2). Every
+                other bank's score is set to -inf before top-m, so every returned bank ID, including the
+                placeholder IDs of inactive turns / tokens, lies in this set. Needs at least ``top_m``
+                distinct IDs, all in [0, total_banks). None routes over all banks.
+
+        With packed documents every turn is confined to its own document: the [System + Tools]
+        prefix of each document is PRM-off, pooling reads only that document's tokens, and a turn
+        crossing a document boundary raises ValueError.
 
         Returns:
             turn_bank_ids: [num_turns, top_m] sorted ascending per turn.
@@ -174,37 +306,37 @@ class Hyb13Router(nn.Module):
         seq_len = hidden_states.shape[0]
         device = hidden_states.device
         num_turns = len(turn_boundaries)
+        doc_spans = resolve_doc_spans(seq_len, system_prefix_len, doc_boundaries, cu_seqlens)
+
+        allowed = self._allowed_bank_ids(allowed_bank_ids)
+        if allowed is None:
+            disallowed_mask = None
+            # placeholder IDs of PRM-off positions: banks 0..top_m-1 for a prefix-only turn, 0 for a token
+            dummy_turn_bank_ids = torch.arange(self.top_m, dtype=torch.long, device=device)
+            inactive_token_bank_ids = torch.zeros(self.top_m, dtype=torch.long, device=device)
+        else:
+            disallowed_mask = torch.ones(self.total_banks, dtype=torch.bool, device=self.centroids.device)
+            disallowed_mask[torch.tensor(allowed, dtype=torch.long, device=self.centroids.device)] = False
+            # placeholders stay inside the wave too, so a masked-off position never addresses a foreign bank
+            dummy_turn_bank_ids = torch.tensor(allowed[: self.top_m], dtype=torch.long, device=device)
+            inactive_token_bank_ids = dummy_turn_bank_ids
 
         turn_bank_ids = torch.zeros((num_turns, self.top_m), dtype=torch.long, device=device)
-        token_bank_ids = torch.zeros((seq_len, self.top_m), dtype=torch.long, device=device)
+        token_bank_ids = inactive_token_bank_ids.repeat(seq_len, 1)
         prm_active_mask = torch.zeros(seq_len, dtype=torch.bool, device=device)
 
         hs_f32 = hidden_states.to(dtype=torch.float32)
 
         for turn_idx, span in enumerate(turn_boundaries):
-            turn_start = span[0]
-            turn_end = span[1]
-            anchor_end = span[2] if len(span) > 2 else turn_end
-
-            content_start = max(system_prefix_len, turn_start)
-            content_end = anchor_end
+            content_start, content_end, turn_end = _turn_content_bounds(span, system_prefix_len, doc_spans)
 
             if content_end <= content_start:
                 # Turn lies entirely inside system/tool prefix; assign default dummy bank IDs
-                dummy = torch.arange(self.top_m, dtype=torch.long, device=device)
-                turn_bank_ids[turn_idx] = dummy
+                turn_bank_ids[turn_idx] = dummy_turn_bank_ids
                 continue
 
             # Pool only the last turn_window valid content tokens
-            pool_start = max(content_start, content_end - self.turn_window)
-            span_hs = hs_f32[pool_start:content_end]
-
-            if token_ids is not None and self.idf_weights.numel() > 0:
-                span_tokens = token_ids[pool_start:content_end].to(device)
-                weights = self.idf_weights[span_tokens].unsqueeze(-1).clamp(min=1e-5)
-                pooled = (span_hs * weights).sum(dim=0) / weights.sum(dim=0)
-            else:
-                pooled = span_hs.mean(dim=0)
+            pooled = self._pool_turn(hs_f32, token_ids, content_start, content_end)
 
             # SoftWhite centering and projection
             centered = pooled - self.softwhite_mean
@@ -212,21 +344,27 @@ class Hyb13Router(nn.Module):
 
             # Cosine similarity + calibrated log-priors
             scores = torch.matmul(self.centroids, whitened) + self.log_priors
+            if disallowed_mask is not None:
+                scores = scores.masked_fill(disallowed_mask, float("-inf"))
 
             top_scores, top_indices = torch.topk(scores, k=min(self.top_m, self.total_banks))
             sorted_bank_ids, _ = torch.sort(top_indices)
             turn_bank_ids[turn_idx] = sorted_bank_ids
 
             # Mark tokens in this turn's valid content region as active
-            token_valid_start = max(system_prefix_len, turn_start)
-            token_valid_end = turn_end
-            if token_valid_end > token_valid_start:
-                prm_active_mask[token_valid_start:token_valid_end] = True
-                token_bank_ids[token_valid_start:token_valid_end] = sorted_bank_ids
+            if turn_end > content_start:
+                prm_active_mask[content_start:turn_end] = True
+                token_bank_ids[content_start:turn_end] = sorted_bank_ids
 
-        # Enforce exact system + tool prefix PRM = OFF
-        if system_prefix_len > 0:
-            prm_active_mask[:system_prefix_len] = False
-            token_bank_ids[:system_prefix_len] = 0
+        # Enforce exact system + tool prefix PRM = OFF (per document when packed)
+        prefix_ranges = (
+            [(0, int(system_prefix_len))]
+            if doc_spans is None
+            else [(doc.start, doc.content_start) for doc in doc_spans]
+        )
+        for prefix_start, prefix_end in prefix_ranges:
+            if prefix_end > prefix_start:
+                prm_active_mask[prefix_start:prefix_end] = False
+                token_bank_ids[prefix_start:prefix_end] = inactive_token_bank_ids
 
         return turn_bank_ids, token_bank_ids, prm_active_mask

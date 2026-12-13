@@ -38,7 +38,8 @@ try:
         class TERowParallelGroupedLinear(torch.nn.Module):
             pass
 
-except ImportError:
+except Exception:  # noqa: BLE001 - optional here: Megatron or a TE that is absent or fails to load (no CUDA
+    # libraries) must not break importing this module; CPU tests run on these stand-ins
 
     class TEColumnParallelGroupedLinear(torch.nn.Module):
         pass
@@ -92,8 +93,12 @@ def set_prm_v6_expert_mode(
 class PRMMXFP4GroupedLinearFunction(torch.autograd.Function):
     """Autograd Function for PRM-V6 frozen MXFP4 routed experts.
 
-    Forward: Dynamic MXFP8 activation scaling + MXFP4/MXFP8 GEMM.
-    Backward: On-the-fly transposed MXFP8 dX with strictly zero wgrad.
+    Forward: W4A8, dynamically MXFP8-quantized activations times the packed MXFP4 weights.
+    Backward: dX on the on-the-fly transposed MXFP8 weights; no wgrad.
+
+    ``apply(inp, packed_weights, layer_idx=0, bf16_dx_layers=None, group_size=32, m_splits=None)``. With
+    ``m_splits`` (Megatron's ``tokens_per_expert``) ``inp`` is ``[sum(m_splits), K]`` and expert ``i`` takes the
+    next ``m_splits[i]`` rows of it; without, one weight takes every row and several weights need ``[E, M, K]``.
     """
 
     @staticmethod
@@ -101,46 +106,41 @@ class PRMMXFP4GroupedLinearFunction(torch.autograd.Function):
         ctx,
         inp: torch.Tensor,
         packed_weights: Sequence[torch.Tensor] | torch.Tensor,
-        layer_idx: int = 0,
-        bf16_dx_layers: set[int] | None = None,
-        group_size: int = MXFP4_GROUP_SIZE,
+        *options,
     ) -> torch.Tensor:
-        if isinstance(packed_weights, (list, tuple)):
-            weights_list = list(packed_weights)
-        else:
-            weights_list = [packed_weights]
+        layer_idx, bf16_dx_layers, group_size, m_splits = PRMMXFP4GroupedLinearFunction._options(options)
+        weights_list = list(packed_weights) if isinstance(packed_weights, (list, tuple)) else [packed_weights]
 
         ctx.layer_idx = layer_idx
         ctx.bf16_dx_layers = bf16_dx_layers or set()
         ctx.group_size = group_size
+        ctx.m_splits = m_splits.tolist() if isinstance(m_splits, torch.Tensor) else m_splits
         ctx.num_weights = len(weights_list)
+        ctx.num_options = len(options)
 
         # Save ONLY the packed uint8 weights; activations are NEVER saved (zero wgrad)
         ctx.save_for_backward(*weights_list)
 
-        if len(weights_list) == 1:
-            out = mxfp8_grouped_gemm_forward(inp, weights_list[0], group_size=group_size)
-        else:
-            out = mxfp8_grouped_gemm_forward(inp, weights_list, group_size=group_size)
+        return mxfp8_grouped_gemm_forward(inp, weights_list, group_size=group_size, m_splits=ctx.m_splits)
 
-        return out
+    @staticmethod
+    def _options(options: tuple) -> tuple:
+        assert len(options) <= 4, f"at most layer_idx, bf16_dx_layers, group_size, m_splits; got {len(options)}"
+        defaults = (0, None, MXFP4_GROUP_SIZE, None)
+        return (*options, *defaults[len(options) :])
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        saved_weights = list(ctx.saved_tensors[: ctx.num_weights])
-        weights_arg = saved_weights[0] if len(saved_weights) == 1 else saved_weights
-
-        # Backward dX with on-the-fly transposed MXFP8 weight
         dx = mxfp8_grouped_gemm_backward_dx(
             grad_output,
-            weights_arg,
+            list(ctx.saved_tensors[: ctx.num_weights]),
             layer_idx=ctx.layer_idx,
             bf16_dx_layers=ctx.bf16_dx_layers,
             group_size=ctx.group_size,
+            m_splits=ctx.m_splits,
         )
-
-        # Return dX for inp, and None for packed_weights, layer_idx, bf16_dx_layers, group_size
-        return dx, None, None, None, None
+        # dX for inp; nothing for packed_weights and the options
+        return (dx, None, *([None] * ctx.num_options))
 
 
 def hf_checkpoint_has_mxfp4_experts(path: str | None) -> bool:
@@ -185,6 +185,17 @@ class _MXFP4FrozenExperts(RedequantFrozenExperts):
         self.layer_idx = layer_idx
         self.bf16_dx_layers = parse_bf16_dx_layers(bf16_dx_layers)
 
+    def _prm_v6_active(self) -> bool:
+        """Whether this module runs the PRM-V6 W4A8 kernels: its own mode or the process-wide one."""
+        return (
+            getattr(self, "enable_prm_v6", False) or prm_v6_experts_enabled()
+        )  # config-access-exempt: TE's __init__ registers parameters before ours sets the attribute
+
+    def _forward_fetches_bf16_weights(self) -> bool:
+        # the W4A8 forward and the MXFP8 dgrad read the packed bytes: a moe_a2a_overlap prefetch would pin one
+        # BF16 copy of every local expert per layer that no fetch ever takes
+        return not self._prm_v6_active()
+
     def register_parameter(self, name, param, **kwargs):
         if param is not None and _EXPERT_WEIGHT.fullmatch(name) and param.dtype != torch.uint8:
             out_features, in_features = param.shape
@@ -222,26 +233,34 @@ class _MXFP4FrozenExperts(RedequantFrozenExperts):
         with self._packed_weights_hidden():
             super().set_activation_dtype(inp)
 
-    def forward(self, inp: torch.Tensor, *args, **kwargs) -> torch.Tensor:
-        """Route to PRMMXFP4GroupedLinearFunction when PRM-V6 mode is enabled."""
-        if (
-            getattr(self, "enable_prm_v6", False) or prm_v6_experts_enabled()
-        ):  # config-access-exempt: TE grouped linear base class skips PRM-V6 attributes unless configured
-            packed_weights = [
-                self._parameters[name]
-                for name in sorted(self._parameters.keys())
-                if _EXPERT_WEIGHT.fullmatch(name) and self._parameters[name] is not None
-            ]
-            layer_idx = getattr(
-                self, "layer_idx", 0
-            )  # config-access-exempt: TE grouped linear base class carries optional layer index annotation
-            bf16_dx_layers = getattr(
-                self, "bf16_dx_layers", prm_v6_bf16_dx_layers()
-            )  # config-access-exempt: TE grouped linear base class carries optional BF16 dX fallback set
-            return PRMMXFP4GroupedLinearFunction.apply(
-                inp, packed_weights, layer_idx, bf16_dx_layers, MXFP4_GROUP_SIZE
-            )
-        return super().forward(inp, *args, **kwargs)
+    def forward(self, inp: torch.Tensor, m_splits=None, *args, **kwargs):
+        """Megatron's grouped-linear forward, ``(output, bias)``; on the PRM-V6 kernels when the mode is on.
+
+        Megatron's ``TEGroupedLinear.forward(x, m_splits)`` always returns two values and ``TEGroupedMLP`` unpacks
+        them; the frozen experts carry no bias, so the PRM-V6 path returns ``(output, None)``. With the mode off the
+        call goes to the parent unchanged.
+        """
+        if not self._prm_v6_active():
+            return super().forward(inp, m_splits, *args, **kwargs)
+        # no BF16 expert copy outlives a mode switch: one prefetched before the mode came on is dropped here
+        self._prefetched = None
+        if getattr(self, "use_bias", False):  # config-access-exempt: TE attribute, absent on the CPU stand-in
+            raise NotImplementedError("PRM-V6 frozen MXFP4 experts have no bias path")
+        names = [
+            name for name, param in self._parameters.items() if _EXPERT_WEIGHT.fullmatch(name) and param is not None
+        ]
+        # numeric order: weight2 before weight10, the order m_splits addresses the local experts in
+        packed_weights = [self._parameters[name] for name in sorted(names, key=lambda name: int(name[6:]))]
+        layer_idx = getattr(
+            self, "layer_idx", 0
+        )  # config-access-exempt: TE grouped linear base class carries optional layer index annotation
+        bf16_dx_layers = prm_v6_bf16_dx_layers() | getattr(
+            self, "bf16_dx_layers", set()
+        )  # config-access-exempt: TE grouped linear base class carries optional BF16 dX fallback set
+        output = PRMMXFP4GroupedLinearFunction.apply(
+            inp, packed_weights, layer_idx, bf16_dx_layers, MXFP4_GROUP_SIZE, m_splits
+        )
+        return output, None
 
 
 class MXFP4ColumnParallelGroupedLinear(_MXFP4FrozenExperts, TEColumnParallelGroupedLinear):

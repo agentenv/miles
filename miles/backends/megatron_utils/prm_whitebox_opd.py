@@ -1,13 +1,22 @@
 # miles/backends/megatron_utils/prm_whitebox_opd.py
 """White-box On-Policy Distillation (OPD) with pointer-swap teacher and chunked KL divergence."""
 
+import base64
 import contextlib
+import dataclasses
+import datetime
+import json
 import logging
-from collections.abc import Callable
+import os
+import zlib
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn as nn
+
+from miles.data.jsonl_cpt_stream import resolve_jsonl_sources
 
 logger = logging.getLogger(__name__)
 
@@ -201,8 +210,12 @@ def validate_and_prepare_opd_replay(
     active_banks: list[int] = []
     if "prm_stage1_bank_ids" in sample:
         banks = sample["prm_stage1_bank_ids"]
+        mask = sample.get("prm_active_mask")
         if isinstance(banks, torch.Tensor):
-            active_banks = banks.flatten().tolist()
+            if isinstance(mask, torch.Tensor) and banks.dim() == 2 and mask.shape == banks.shape[:1]:
+                # inactive tokens carry a filler row (the replay contract writes [0, 0, 0, 0]); PRM never reads it
+                banks = banks[mask.bool().to(banks.device)]
+            active_banks = torch.unique(banks).tolist()
         else:
             active_banks = list(banks)
     elif "prm_routing" in sample and "stage1_banks" in sample["prm_routing"]:
@@ -414,8 +427,13 @@ class ChunkedVocabParallelKL(nn.Module):
         sample_modes: list[str] | None = None,
         active_bank_ids: list[int] | torch.Tensor | None = None,
         tp_lm_heads: list[Callable[[torch.Tensor], torch.Tensor]] | None = None,
+        return_token_kl: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        """Run chunked vocab divergence and return scalar loss and p95 metrics."""
+        """Run chunked vocab divergence and return scalar loss and p95 metrics.
+
+        ``return_token_kl`` adds the per-token ``token_div`` (the trained mode, before the T^2 scaling),
+        ``token_reverse_kl`` and ``token_forward_kl`` CPU vectors to the metrics, for per-bank reports.
+        """
         import torch.distributed as dist
 
         tp_heads = tp_lm_heads or self.tp_lm_heads
@@ -431,6 +449,7 @@ class ChunkedVocabParallelKL(nn.Module):
 
         all_rev_kl: list[torch.Tensor] = []
         all_fwd_kl: list[torch.Tensor] = []
+        all_div: list[torch.Tensor] = []
         total_loss = torch.tensor(0.0, device=student_hidden.device)
 
         for start_idx in range(0, total_tokens, self.chunk_size):
@@ -456,6 +475,7 @@ class ChunkedVocabParallelKL(nn.Module):
 
             all_rev_kl.append(rev_kl)
             all_fwd_kl.append(fwd_kl)
+            all_div.append(chunk_div.detach().float() / (temp**2))
 
             if student_hidden.requires_grad:
                 sub_grad = torch.autograd.grad(chunk_loss, h_s_chunk, retain_graph=False)[0]
@@ -485,6 +505,10 @@ class ChunkedVocabParallelKL(nn.Module):
             "mode": target_mode,
             "temperature": temp,
         }
+        if return_token_kl:
+            metrics["token_div"] = torch.cat(all_div).float().cpu() if all_div else torch.empty(0)
+            metrics["token_reverse_kl"] = cat_rev.float().cpu()
+            metrics["token_forward_kl"] = cat_fwd.float().cpu()
 
         if sample_modes is not None and len(sample_modes) == total_tokens:
             mode_metrics = {}
@@ -562,3 +586,425 @@ class DualLevelOPDReplayContext:
             self.model, "set_moe_r3_replay"
         ):  # config-access-exempt: optional R3 replay hook across MoE model wrappers
             self.model.set_moe_r3_replay(None)
+
+
+# ----------------------------------------------------------------------------------------------------
+# OPD replay JSONL (written by yeto/sglang_prm_v6/opd_rollout_runner.py) -> OPD training samples
+# ----------------------------------------------------------------------------------------------------
+
+# The replay contract: one JSON object per line with exactly these keys. No float hidden states are stored;
+# the trainer recomputes them from ``token_ids`` through the frozen early layers.
+OPD_REPLAY_FIELDS: tuple[str, ...] = (
+    "sample_id",
+    "prompt_token_ids",
+    "output_token_ids",
+    "token_ids",
+    "prm_stage1_bank_ids",
+    "prm_active_mask",
+    "turn_spans",
+    "routed_experts",
+    "primary_bank_id",
+    "mode",
+)
+OPD_REPLAY_STATE_VERSION = 1
+
+
+class OPDReplayRecordError(ValueError):
+    """A replay record violates the OPD replay JSONL contract."""
+
+
+def decode_routed_experts(field: Any) -> torch.Tensor | None:
+    """A record's ``routed_experts`` as a long ``[R, num_moe_layers, topk]`` tensor: a nested list, the
+    ``{"encoding": "b64_le_int32", "shape", "data"}`` object, or ``None`` when the engine returned none."""
+    if field is None:
+        return None
+    if isinstance(field, Mapping):
+        if field.get("encoding") != "b64_le_int32":
+            raise OPDReplayRecordError(f"unknown routed_experts encoding {field.get('encoding')!r}")
+        shape = tuple(int(dim) for dim in field["shape"])
+        flat = np.frombuffer(base64.b64decode(field["data"]), dtype="<i4")
+        if len(shape) != 3 or flat.size != int(np.prod(shape)):
+            raise OPDReplayRecordError(f"routed_experts payload of {flat.size} ints does not fill shape {shape}")
+        return torch.from_numpy(flat.astype(np.int64).reshape(shape))
+    experts = torch.as_tensor(field, dtype=torch.long)
+    if experts.dim() != 3:
+        raise OPDReplayRecordError(f"routed_experts must be [R, L, K], got shape {tuple(experts.shape)}")
+    return experts
+
+
+@dataclasses.dataclass
+class OPDReplaySample:
+    """One replayed sequence. ``prm_stage1_bank_ids`` rows of inactive tokens are filler."""
+
+    sample_id: str
+    token_ids: torch.Tensor  # long [T]
+    prm_stage1_bank_ids: torch.Tensor  # long [T, top_m]
+    prm_active_mask: torch.Tensor  # bool [T]
+    turn_spans: list[tuple[int, int]]
+    routed_experts: torch.Tensor | None  # long [T - 1 or T, num_moe_layers, topk]
+    primary_bank_id: int
+    mode: str
+    prompt_len: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            # config-access-exempt: attribute selected at runtime from dataclass field name
+            field.name: getattr(self, field.name)
+            for field in dataclasses.fields(self)
+        }
+
+
+def parse_opd_replay_record(
+    record: Mapping[str, Any],
+    wave_banks: Sequence[int] | None = None,
+    max_seq_len: int | None = None,
+) -> OPDReplaySample:
+    """Validate one replay record against the contract and tensorize it.
+
+    Active tokens must address banks of ``wave_banks`` (when given). A sequence longer than ``max_seq_len`` keeps
+    its first ``max_seq_len`` tokens.
+    """
+    missing = [key for key in OPD_REPLAY_FIELDS if key not in record]
+    if missing:
+        raise OPDReplayRecordError(f"OPD replay record is missing fields {missing}")
+    token_ids = torch.as_tensor(record["token_ids"], dtype=torch.long)
+    prompt_len = len(record["prompt_token_ids"])
+    num_tokens = token_ids.numel()
+    if token_ids.dim() != 1 or num_tokens == 0 or prompt_len + len(record["output_token_ids"]) != num_tokens:
+        raise OPDReplayRecordError("token_ids must be the non-empty prompt_token_ids + output_token_ids")
+    mask_list = record["prm_active_mask"]
+    if len(mask_list) != num_tokens or not all(isinstance(flag, bool) for flag in mask_list):
+        raise OPDReplayRecordError("prm_active_mask must be a list[bool] of length len(token_ids)")
+    mask = torch.tensor(mask_list, dtype=torch.bool)
+    bank_ids = torch.as_tensor(record["prm_stage1_bank_ids"], dtype=torch.long)
+    if bank_ids.dim() != 2 or bank_ids.shape[0] != num_tokens:
+        raise OPDReplayRecordError(f"prm_stage1_bank_ids shape {tuple(bank_ids.shape)} is not [{num_tokens}, top_m]")
+    if wave_banks is not None:
+        outside = sorted(set(torch.unique(bank_ids[mask]).tolist()) - {int(bank) for bank in wave_banks})
+        if outside:
+            raise OPDReplayRecordError(f"active tokens address banks {outside} outside the wave being trained")
+    routed_experts = decode_routed_experts(record["routed_experts"])
+    if routed_experts is not None and routed_experts.shape[0] not in (num_tokens - 1, num_tokens):
+        raise OPDReplayRecordError(
+            f"routed_experts has {routed_experts.shape[0]} rows, expected {num_tokens - 1} or {num_tokens}"
+        )
+    turn_spans = [(int(start), int(end)) for start, end in record["turn_spans"]]
+    if any(not 0 <= start <= end <= num_tokens for start, end in turn_spans):
+        raise OPDReplayRecordError(f"turn_spans {turn_spans} leave [0, {num_tokens}]")
+    if not isinstance(record["mode"], str) or not record["mode"]:
+        raise OPDReplayRecordError("mode must be a non-empty string")
+
+    if max_seq_len is not None and num_tokens > max_seq_len:
+        token_ids, mask, bank_ids = token_ids[:max_seq_len], mask[:max_seq_len], bank_ids[:max_seq_len]
+        if routed_experts is not None:
+            routed_experts = routed_experts[:max_seq_len]
+        turn_spans = [(start, min(end, max_seq_len)) for start, end in turn_spans if start < max_seq_len]
+    return OPDReplaySample(
+        sample_id=str(record["sample_id"]),
+        token_ids=token_ids,
+        prm_stage1_bank_ids=bank_ids,
+        prm_active_mask=mask,
+        turn_spans=turn_spans,
+        routed_experts=routed_experts,
+        primary_bank_id=int(record["primary_bank_id"]),
+        mode=record["mode"],
+        prompt_len=min(prompt_len, token_ids.numel()),
+    )
+
+
+class OPDReplayJSONLDataset:
+    """Streams :class:`OPDReplaySample` from OPD replay JSONL files (a file, directory, glob or manifest).
+
+    Record ``i`` (counted over all files in order) belongs to DP rank ``i % dp_world_size``; lines of other ranks
+    are skipped unparsed. Iteration is stateful like ``JSONLCPTStreamDataset``: ``state_dict()`` taken between two
+    samples resumes exactly after the last yielded one. With ``loop`` the files are replayed when exhausted, so a
+    fixed number of OPD steps never runs out of samples.
+    """
+
+    def __init__(
+        self,
+        sources: str | os.PathLike | Sequence[str | os.PathLike],
+        *,
+        wave_banks: Sequence[int] | None = None,
+        dp_rank: int = 0,
+        dp_world_size: int = 1,
+        max_seq_len: int | None = None,
+        loop: bool = False,
+    ) -> None:
+        if dp_world_size < 1 or not 0 <= dp_rank < dp_world_size:
+            raise ValueError(f"Invalid dp_rank={dp_rank} / dp_world_size={dp_world_size}")
+        self.files = resolve_jsonl_sources(sources)
+        self.wave_banks = None if wave_banks is None else sorted(int(bank) for bank in wave_banks)
+        self.dp_rank = dp_rank
+        self.dp_world_size = dp_world_size
+        self.max_seq_len = max_seq_len
+        self.loop = loop
+        self.file_idx = 0
+        self.byte_offset = 0
+        self.record_idx = 0
+        self.samples_yielded = 0
+        self.consumed_tokens = 0
+        self.epoch = 0
+
+    def _next_record(self) -> OPDReplaySample | None:
+        while self.file_idx < len(self.files):
+            path = self.files[self.file_idx]
+            with open(path, "rb") as handle:
+                handle.seek(self.byte_offset)
+                while line := handle.readline():
+                    self.byte_offset = handle.tell()
+                    if not line.strip():
+                        continue
+                    record_idx, self.record_idx = self.record_idx, self.record_idx + 1
+                    if record_idx % self.dp_world_size != self.dp_rank:
+                        continue
+                    try:
+                        return parse_opd_replay_record(json.loads(line), self.wave_banks, self.max_seq_len)
+                    except (json.JSONDecodeError, OPDReplayRecordError) as err:
+                        raise OPDReplayRecordError(f"{path} record {record_idx}: {err}") from err
+            self.file_idx, self.byte_offset = self.file_idx + 1, 0
+        return None
+
+    def __iter__(self) -> Iterator[OPDReplaySample]:
+        while True:
+            sample = self._next_record()
+            if sample is None:
+                if not self.loop:
+                    return
+                if self.samples_yielded == 0:
+                    raise OPDReplayRecordError(
+                        f"OPD replay {self.files} holds no record for DP rank {self.dp_rank} of {self.dp_world_size}"
+                    )
+                self.file_idx, self.byte_offset, self.record_idx, self.epoch = 0, 0, 0, self.epoch + 1
+                continue
+            self.samples_yielded += 1
+            self.consumed_tokens += int(sample.token_ids.numel())
+            yield sample
+
+    def _config(self) -> dict[str, Any]:
+        return {
+            "files": list(self.files),
+            "dp_rank": self.dp_rank,
+            "dp_world_size": self.dp_world_size,
+            "max_seq_len": self.max_seq_len,
+            "wave_banks": self.wave_banks,
+        }
+
+    _CURSOR = ("file_idx", "byte_offset", "record_idx", "samples_yielded", "consumed_tokens", "epoch")
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "version": OPD_REPLAY_STATE_VERSION,
+            "config": self._config(),
+            **{key: getattr(self, key) for key in self._CURSOR},  # config-access-exempt: selected by cursor name
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("version") != OPD_REPLAY_STATE_VERSION:
+            raise ValueError(f"Unsupported OPD replay state version {state.get('version')}")
+        if state["config"] != self._config():
+            raise ValueError(f"OPD replay state config mismatch: saved {state['config']}, current {self._config()}")
+        for key in self._CURSOR:
+            setattr(self, key, int(state[key]))
+
+
+# ----------------------------------------------------------------------------------------------------
+# Per-bank p95 D_KL acceptance report
+# ----------------------------------------------------------------------------------------------------
+
+OPD_KL_REPORT_SCHEMA = "miles.prm_v6.opd_kl_report/v1"
+DEFAULT_KL_ACCEPTANCE_THRESHOLD = 0.030
+
+
+DEFAULT_MAX_SAMPLES_PER_BANK = 65536
+_RESERVOIR_SEED = 20261213
+_DIV, _REV, _FWD = 0, 1, 2  # reservoir columns: trained divergence, reverse KL, forward KL
+
+
+def _p95(values: np.ndarray) -> float:
+    return float(np.quantile(values.astype(np.float64), 0.95)) if values.size else 0.0
+
+
+def _reservoir_rng(key: str, salt: int = 0) -> np.random.Generator:
+    """A generator fixed by the reservoir's key, so a rerun keeps the same sample."""
+    return np.random.default_rng([_RESERVOIR_SEED, zlib.crc32(key.encode()), salt])
+
+
+class _Reservoir:
+    """Uniform sample of at most ``capacity`` rows of a stream (Vitter's Algorithm R); every row while the stream
+    is no longer than ``capacity``."""
+
+    def __init__(self, key: str, capacity: int, width: int = 3) -> None:
+        self.key = key
+        self.capacity = capacity
+        self.count = 0
+        self.rows = np.empty((0, width), dtype=np.float32)
+        self._rng = _reservoir_rng(key)
+
+    def add(self, rows: np.ndarray) -> None:
+        room = self.capacity - self.rows.shape[0]
+        if room > 0:
+            head, rows = rows[:room], rows[room:]
+            self.rows = np.concatenate([self.rows, head.astype(np.float32)])
+            self.count += head.shape[0]
+        if rows.shape[0] == 0:
+            return
+        # row number t (0-based, of the whole stream) replaces a uniform slot with probability capacity / (t + 1)
+        seen = self.count + np.arange(rows.shape[0], dtype=np.int64)
+        slots = self._rng.integers(0, seen + 1)
+        for row_idx in np.nonzero(slots < self.capacity)[0]:  # in stream order: a later row may overwrite
+            self.rows[slots[row_idx]] = rows[row_idx]
+        self.count += rows.shape[0]
+
+    def merge(self, count: int, rows: np.ndarray) -> None:
+        """Fold in another stream's reservoir. Exact while the union fits; otherwise each stream contributes
+        in proportion to its length (a hypergeometric split), which keeps the union's sample uniform."""
+        if count == 0:
+            return
+        total = self.count + count
+        if total <= self.capacity:
+            self.rows = np.concatenate([self.rows, rows.astype(np.float32)])
+        else:
+            rng = _reservoir_rng(self.key, salt=total)
+            mine = int(rng.hypergeometric(self.count, count, self.capacity)) if self.count else 0
+            mine = min(max(mine, self.capacity - rows.shape[0]), self.rows.shape[0])
+            keep = rng.choice(self.rows.shape[0], size=mine, replace=False)
+            take = rng.choice(rows.shape[0], size=self.capacity - mine, replace=False)
+            self.rows = np.concatenate([self.rows[keep], rows[take].astype(np.float32)])
+        self.count = total
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "p95_kl": _p95(self.rows[:, _DIV]),
+            "reverse_kl_p95": _p95(self.rows[:, _REV]),
+            "forward_kl_p95": _p95(self.rows[:, _FWD]),
+            "tokens": int(self.count),
+            "sampled": bool(self.count > self.rows.shape[0]),
+        }
+
+
+class PerBankKLAccumulator:
+    """Collects OPD token divergences per bank for the per-bank p95 report, in bounded memory.
+
+    A token counts for each distinct bank of its Stage-1 row, and only when PRM was active on it. Each bank (and
+    each sample mode, the active tokens and all tokens) keeps a reservoir of at most ``max_samples_per_bank``
+    tokens: the p95 is exact up to that many tokens and a uniform-sample estimate beyond, with the token counts
+    always exact. At the default 65,536 a 256-bank run holds under 256 MB. ``state()`` of several data-parallel
+    ranks merge with :meth:`merge`.
+    """
+
+    def __init__(self, max_samples_per_bank: int = DEFAULT_MAX_SAMPLES_PER_BANK) -> None:
+        if max_samples_per_bank < 1:
+            raise ValueError(f"max_samples_per_bank must be positive, got {max_samples_per_bank}")
+        self.max_samples_per_bank = max_samples_per_bank
+        self._reservoirs: dict[str, _Reservoir] = {}
+        self.steps = 0
+
+    def _reservoir(self, key: str) -> _Reservoir:
+        if key not in self._reservoirs:
+            self._reservoirs[key] = _Reservoir(key, self.max_samples_per_bank)
+        return self._reservoirs[key]
+
+    def update(
+        self,
+        token_div: torch.Tensor,
+        token_reverse_kl: torch.Tensor,
+        token_forward_kl: torch.Tensor,
+        bank_ids: torch.Tensor,
+        prm_active_mask: torch.Tensor,
+        sample_mode: str = "",
+    ) -> None:
+        """``bank_ids`` is ``[T, top_m]``, or a flat list of banks every token addressed."""
+        num_tokens = token_div.numel()
+        banks = bank_ids.detach().cpu().long()
+        if banks.dim() != 2 or banks.shape[0] != num_tokens:
+            banks = torch.unique(banks).unsqueeze(0).expand(num_tokens, -1)
+        if prm_active_mask.numel() != num_tokens:
+            raise ValueError(f"prm_active_mask covers {prm_active_mask.numel()} tokens, the KL {num_tokens}")
+        rows = np.stack(
+            [t.detach().float().cpu().numpy().reshape(-1) for t in (token_div, token_reverse_kl, token_forward_kl)],
+            axis=1,
+        )
+        active = prm_active_mask.detach().cpu().numpy().astype(bool).reshape(-1)
+        banks = banks.numpy()
+        self._reservoir("all").add(rows)
+        self._reservoir("active").add(rows[active])
+        if sample_mode:
+            self._reservoir(f"mode:{sample_mode}").add(rows[active])
+        for bank_id in np.unique(banks[active]) if active.any() else []:
+            self._reservoir(f"bank:{int(bank_id)}").add(rows[active & (banks == bank_id).any(axis=1)])
+        self.steps += 1
+
+    def state(self) -> dict[str, Any]:
+        return {
+            "max_samples_per_bank": self.max_samples_per_bank,
+            "steps": self.steps,
+            "reservoirs": {key: (r.count, r.rows.copy()) for key, r in self._reservoirs.items()},
+        }
+
+    def merge(self, states: Sequence[Mapping[str, Any] | None]) -> None:
+        for state in states:
+            if not state:
+                continue
+            for key in sorted(state["reservoirs"]):
+                count, rows = state["reservoirs"][key]
+                self._reservoir(key).merge(int(count), rows)
+            self.steps += int(state["steps"])
+
+    def report(
+        self,
+        *,
+        wave_id: int,
+        wave_banks: Sequence[int],
+        mode: str,
+        temperature: float,
+        threshold: float = DEFAULT_KL_ACCEPTANCE_THRESHOLD,
+    ) -> dict[str, Any]:
+        """The wave's acceptance report. ``per_bank_p95_kl`` and ``p95_kl`` (the acceptance value: the largest
+        per-bank p95, or the global p95 when no token was PRM-active) are what ``yeto/prm_v6/wave_orchestrator``
+        reads (``read_opd_kl`` / ``load_per_bank_kl_report``)."""
+        empty = _Reservoir("empty", 1)
+        all_tokens = self._reservoirs.get("all", empty)
+        active = self._reservoirs.get("active", empty)
+        per_bank: dict[str, dict[str, Any]] = {}
+        for bank_id in sorted(int(key[5:]) for key in self._reservoirs if key.startswith("bank:")):
+            entry = self._reservoirs[f"bank:{bank_id}"].stats()
+            entry["pass"] = entry["p95_kl"] <= threshold
+            per_bank[str(bank_id)] = entry
+        per_bank_p95 = {bank: entry["p95_kl"] for bank, entry in per_bank.items()}
+        global_stats = (active if active.count else all_tokens).stats()
+        global_stats["active_tokens"] = int(active.count)
+        global_stats["all_tokens"] = int(all_tokens.count)
+        max_bank = max(per_bank_p95.values()) if per_bank_p95 else None
+        return {
+            "schema": OPD_KL_REPORT_SCHEMA,
+            "wave_id": int(wave_id),
+            "mode": mode,
+            "temperature": float(temperature),
+            "threshold": float(threshold),
+            "p95_kl": global_stats["p95_kl"] if max_bank is None else max_bank,
+            "global_p95_kl": global_stats["p95_kl"],
+            "max_bank_p95_kl": max_bank,
+            "per_bank_p95_kl": per_bank_p95,
+            "per_bank": per_bank,
+            "global": global_stats,
+            "per_mode": {
+                key[5:]: self._reservoirs[key].stats() for key in sorted(self._reservoirs) if key.startswith("mode:")
+            },
+            "failing_banks": sorted(int(bank) for bank, entry in per_bank.items() if not entry["pass"]),
+            "banks_without_tokens": sorted(int(bank) for bank in wave_banks if str(int(bank)) not in per_bank),
+            "max_samples_per_bank": self.max_samples_per_bank,
+            "opd_steps": int(self.steps),
+            "created_at_utc": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        }
+
+
+def write_opd_kl_report(path: str, report: Mapping[str, Any]) -> None:
+    """Write the report atomically, so the orchestrator never reads a half-written acceptance file."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, path)

@@ -1,122 +1,455 @@
 # miles/backends/megatron_utils/prm_cpt_trainer.py
 """Ray-free torchrun CPT and OPD trainer for PreRouteMem-V6 (PRM-V6).
 
-Coordinates the multi-phase lifecycle of a PRM-V6 training wave:
-1. Fill Phase:
-   - Configures trainable stage ('fill' for Wave 1, 'wave2_4_cpt' for Waves 2-4).
-   - Updates dense reader parameters via AdamW and active wave sparse banks via HostSparseAdamW.
-   - Updates CausalMeanCenterer EMA buffers post-forward.
-   - Periodically checkpoints via DualSlotNVMeCheckpointer and records trainer_state.json.
-2. Wave 1 Polish Phase:
-   - Wave 1 only: snapshots original baseline pre_attn via PointerSwapWhiteBoxTeacher before unfreezing.
-   - Trains active banks and unfreezes pre_attn on mounted PRM layers.
-   - At phase completion, computes and seals the pre_attn SHA-256 digest map.
-   - For Wave >= 2, strictly skips Polish and validates zero-drift vs sealed pre_attn.
-3. int4_sym_g32 Archive Export:
-   - Extracts active bank weights and exports INT4-quantized .bin shards with prm_manifest.json.
-4. White-Box OPD Phase:
-   - Resets HostSparseAdamW moments (zero_moments).
-   - If freeze_mem_dense_opd is enabled, locks dense Reader weights and EMA.
-   - Validates student routing replay metadata.
-   - Computes teacher predictions using PointerSwapWhiteBoxTeacher and student predictions.
-   - Optimizes student via ChunkedVocabParallelKL divergence loss.
-   - Seals sealed_pre_attn_sha256.json at end of Wave 1.
-5. Checkpoint Interrupt & Resume:
-   - Seamlessly restores model, optimizer, seen_doc_hashes, and step states from NVMe checkpoints.
+Default entry: the real Megatron Kimi-K3.1 (93 / 16 / 4 layers) with causal-LM cross entropy on native JSONL (or
+uint32 mmap) corpora. That path is CUDA-only (Megatron, Transformer Engine); ``--synthetic-smoke`` runs the small
+isomorphic CPU model instead and is never entered implicitly.
+
+Lifecycle of one wave:
+1. Fill: active wave banks (HostSparseAdamW, synced across the expert-DP replicas) and the dense PRM Reader
+   (AdamW) train; the backbone is frozen. The CausalMeanCenterer EMA follows the raw PRM outputs.
+2. Polish (Wave 1 only): the mounted layers' pre_attn unfreezes. Nothing is sealed here.
+3. int4_sym_g32 export: every rank exports the bank shards it holds, rank 0 assembles slot stripes and writes
+   ``prm_manifest.json``. A checkpoint with phase ``export_done`` follows; ``--cpt-only`` stops here.
+4. White-box OPD: sparse moments are zeroed, the Reader and the EMA freeze, the student replays the recorded
+   Stage-1 banks while the pointer-swapped teacher runs without PRM. Per-bank p95 D_KL goes to
+   ``opd_kl_report.json``; Wave 1 seals the pre_attn SHA-256 only after OPD.
+5. Checkpoints: every rank writes its own dual-slot NVMe shard (sparse optimizer, dense state, data cursor,
+   topology); ``--resume`` loads the newest step all ranks hold.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
-from collections.abc import Callable, Sequence
+import resource
+import shutil
+import sys
+import time
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import torch.nn.functional as F
 
 from miles.backends.megatron_utils.prm_whitebox_opd import (
+    DEFAULT_MAX_SAMPLES_PER_BANK,
     DEFAULT_MOUNTED_LAYERS,
     ChunkedVocabParallelKL,
+    OPDReplayJSONLDataset,
+    OPDReplaySample,
+    PerBankKLAccumulator,
     PointerSwapWhiteBoxTeacher,
-    apply_freeze_mem_dense_opd,
     validate_and_prepare_opd_replay,
+    write_opd_kl_report,
+)
+from miles.data.jsonl_cpt_stream import JSONLCPTStreamDataset, PackedCPTSample
+from miles.data.streaming_uint32_mmap import StreamingUint32MmapDataset
+from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import (
+    _pre_attn_named_parameters,  # the owner of "which parameters are pre_attn"
 )
 from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import (
+    OPD_STAGES,
+    apply_prm_stage_freeze,
     compute_model_frozen_params_sha256,
-    configure_prm_v6_trainable_stage,
+    compute_pre_attn_sha256,
+    iter_transformer_layers,
+    resolve_prm_mounted_layers,
 )
-from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer
-from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import export_prm_manifest_and_archive
+from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import (
+    BlockAttnResCumulativeCap,
+    CausalMeanCenterer,
+    PeerSwiGLUMemoryTable,
+    PRMV6Layer,
+)
+from miles_plugins.models.kimi_k3.prm_v6.pkm_lookahead import PKMLookaheadReader
+from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import MANIFEST_FILENAME, export_prm_manifest_and_archive
+from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
+    PRMMicrobatchContext,
+    commit_prm_centerer_emas,
+    prm_bypass_disabled,
+    prm_microbatch_context,
+)
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
-from miles_plugins.optim.nvme_dual_slot_ckpt import DualSlotNVMeCheckpointer
+from miles_plugins.optim.nvme_dual_slot_ckpt import (
+    DataloaderCursor,
+    DualSlotNVMeCheckpointer,
+    ShardTopology,
+    compute_seen_hashes_digest,
+    find_common_consistent_step_across_ranks,
+)
 
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "CPTMicrobatch",
+    "OPDReplayJSONLDataset",
+    "PRMCPTConfig",
+    "PRMCPTTrainer",
+    "PRMTokenModelAdapter",
+    "build_arg_parser",
+    "compute_pre_attn_sha256",
+    "main",
+    "masked_lm_cross_entropy",
+    "microbatch_from_packed_sample",
+]
 
-def compute_pre_attn_sha256(model: nn.Module, mounted_layers: Sequence[int]) -> dict[str, str]:
-    """Compute SHA-256 digests for all pre_attn / self_attention parameters on mounted layers."""
-    hashes: dict[str, str] = {}
-    for name, param in model.named_parameters():
-        for l_idx in mounted_layers:
-            layer_tag = f"layers.{l_idx}."
-            if layer_tag in name and ("pre_attn" in name or "self_attention." in name or "input_layernorm." in name):
-                data = param.detach().cpu().contiguous()
-                hashes[name] = hashlib.sha256(data.numpy().tobytes()).hexdigest()
-                break
-    return hashes
+EXPORT_PARTS_DIR = ".rank_parts"
+STAGE2_METRICS_SCHEMA = "miles.prm_v6.stage2_metrics/v1"
+GIB = float(1 << 30)
 
 
-def extract_wave_bank_weights(
-    model: nn.Module,
-    mounted_layers: Sequence[int],
-    active_bank_ids: Sequence[int],
-) -> dict[tuple[int, int], torch.Tensor]:
-    """Extract packed [u || v] weights [num_slots, 2 * hidden_size] for active wave banks.
+# ----------------------------------------------------------------------------------------------------
+# Microbatches
+# ----------------------------------------------------------------------------------------------------
 
-    Returns dict mapping (layer_idx, bank_id) -> tensor.
+
+@dataclasses.dataclass
+class CPTMicrobatch:
+    """One packed ``[T]`` token sequence with what ``PRMMicrobatchContext`` needs to route it.
+
+    ``cu_seqlens`` tile ``[0, T]`` (padding is a trailing pseudo-document with PRM off). A JSONL microbatch keeps
+    its ``packed_sample``, from which ``PRMMicrobatchContext.from_packed_sample`` derives the documents and turn
+    spans; a single-document microbatch (uint32 corpus, OPD replay) carries ``turn_spans`` and
+    ``system_prefix_lens`` per document itself. ``active_bank_ids`` is preset for OPD replay only.
     """
-    bank_weights: dict[tuple[int, int], torch.Tensor] = {}
 
-    shared_table = getattr(
-        model, "shared_memory_table", None
-    )  # config-access-exempt: supports shared memory table models and per-layer table Megatron models
-    if shared_table is not None:
-        for bank_id in active_bank_ids:
-            bank = shared_table.banks[bank_id]
-            u_data = bank.u.detach().float().cpu()
-            v_data = bank.v.detach().float().cpu()
-            uv_packed = torch.cat([u_data, v_data], dim=-1)
-            for l_idx in mounted_layers:
-                bank_weights[(l_idx, bank_id)] = uv_packed
-        return bank_weights
+    input_ids: torch.Tensor
+    labels: torch.Tensor
+    loss_mask: torch.Tensor
+    position_ids: torch.Tensor
+    cu_seqlens: torch.Tensor
+    turn_spans: list[list[tuple[int, int]]]
+    system_prefix_lens: list[int]
+    prm_active_mask: torch.Tensor
+    num_real_tokens: int
+    doc_hashes: list[int] = dataclasses.field(default_factory=list)
+    active_bank_ids: torch.Tensor | None = None
+    sample_mode: str = ""
+    routed_experts: torch.Tensor | None = None
+    packed_sample: PackedCPTSample | None = None
 
-    # Fallback to inspecting layers directly
-    layers = getattr(
-        model, "layers", []
-    )  # config-access-exempt: inspects layer sequence across Megatron and standalone models
-    for l_idx in mounted_layers:
-        if l_idx < len(layers):
-            layer = layers[l_idx]
-            prm_mod = getattr(
-                layer, "prm_module", None
-            )  # config-access-exempt: non-mounted layers leave prm_module unset or None
-            table = (
-                getattr(prm_mod, "memory_table", None) if prm_mod else None
-            )  # config-access-exempt: PRMV6Layer exposes optional memory_table
-            if table is not None:
-                for bank_id in active_bank_ids:
-                    bank = table.banks[bank_id]
-                    u_data = bank.u.detach().float().cpu()
-                    v_data = bank.v.detach().float().cpu()
-                    bank_weights[(l_idx, bank_id)] = torch.cat([u_data, v_data], dim=-1)
+    def to(self, device: torch.device) -> CPTMicrobatch:
+        def moved(owner: Any) -> dict[str, Any]:
+            return {  # config-access-exempt: attribute selected at runtime from dataclass field name
+                field.name: (
+                    value.to(device) if isinstance(value := getattr(owner, field.name), torch.Tensor) else value
+                )
+                for field in dataclasses.fields(owner)
+            }
 
-    return bank_weights
+        fields = moved(self)
+        if self.packed_sample is not None:
+            fields["packed_sample"] = PackedCPTSample(**moved(self.packed_sample))
+        return CPTMicrobatch(**fields)
+
+
+def microbatch_from_packed_sample(sample: PackedCPTSample) -> CPTMicrobatch:
+    """The JSONL packer's sample as the model's inputs. Its documents, turn spans and ``[System + Tools]``
+    lengths are read from ``packed_sample`` by ``PRMMicrobatchContext.from_packed_sample``, their one owner."""
+    seq_len = int(sample.input_ids.numel())
+    cu_seqlens = sample.cu_seqlens.to(torch.int32)
+    if int(cu_seqlens[-1]) < seq_len:  # the attention also treats the padding as one more document
+        cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([seq_len])])
+    return CPTMicrobatch(
+        input_ids=sample.input_ids,
+        labels=sample.labels,
+        loss_mask=sample.loss_mask,
+        position_ids=sample.position_ids,
+        cu_seqlens=cu_seqlens,
+        turn_spans=[],
+        system_prefix_lens=[],
+        prm_active_mask=sample.prm_active_mask,
+        num_real_tokens=int(sample.num_real_tokens),
+        doc_hashes=[int(doc_hash) for doc_hash in sample.doc_hashes],
+        packed_sample=sample,
+    )
+
+
+def _single_document_microbatch(
+    token_ids: torch.Tensor,
+    prm_active_mask: torch.Tensor,
+    turn_spans: Sequence[tuple[int, int]],
+    system_prefix_len: int,
+    pad_multiple: int = 1,
+    **fields: Any,
+) -> CPTMicrobatch:
+    """One document as a microbatch, right-padded (PRM off) to a multiple of ``pad_multiple`` tokens."""
+    num_tokens = int(token_ids.numel())
+    padded = -(-num_tokens // pad_multiple) * pad_multiple
+    pad = padded - num_tokens
+    labels = torch.full((padded,), -100, dtype=torch.long)
+    labels[: num_tokens - 1] = token_ids[1:]
+    loss_mask = torch.zeros(padded, dtype=torch.float32)
+    loss_mask[: num_tokens - 1] = 1.0
+    cu, spans, sys_lens = [0, num_tokens], [list(turn_spans)], [int(system_prefix_len)]
+    if pad:
+        cu, spans, sys_lens = [*cu, padded], [*spans, []], [*sys_lens, pad]
+    position_ids = torch.cat([torch.arange(num_tokens), torch.arange(pad)])
+    return CPTMicrobatch(
+        input_ids=F.pad(token_ids.long(), (0, pad)),
+        labels=labels,
+        loss_mask=loss_mask,
+        position_ids=position_ids,
+        cu_seqlens=torch.tensor(cu, dtype=torch.int32),
+        turn_spans=spans,
+        system_prefix_lens=sys_lens,
+        prm_active_mask=F.pad(prm_active_mask.bool(), (0, pad)),
+        num_real_tokens=num_tokens,
+        **fields,
+    )
+
+
+def microbatch_from_opd_sample(
+    sample: OPDReplaySample, pad_multiple: int = 1, filler_bank_id: int | None = None
+) -> CPTMicrobatch:
+    """An OPD replay sequence with its recorded Stage-1 bank ids preset.
+
+    Rows of inactive and padding tokens are filler (the replay writes 0). PRM masks their output, but the sparse
+    table still looks their banks up, and a rank-sharded table holds the current wave's banks only: pass a bank
+    of that wave as ``filler_bank_id``.
+    """
+    pad = -(-int(sample.token_ids.numel()) // pad_multiple) * pad_multiple - int(sample.token_ids.numel())
+    bank_ids = F.pad(sample.prm_stage1_bank_ids, (0, 0, 0, pad)).clone()  # never write into the sample
+    if filler_bank_id is not None:
+        bank_ids[~F.pad(sample.prm_active_mask.bool(), (0, pad))] = filler_bank_id
+    return _single_document_microbatch(
+        sample.token_ids,
+        sample.prm_active_mask,
+        turn_spans=sample.turn_spans,
+        system_prefix_len=0,
+        pad_multiple=pad_multiple,
+        active_bank_ids=bank_ids,
+        sample_mode=sample.mode,
+        routed_experts=sample.routed_experts,
+    )
+
+
+class Uint32CPTStream:
+    """``StreamingUint32MmapDataset`` documents as microbatches: document ``i`` belongs to DP rank
+    ``i % dp_world_size`` and is cut into ``seq_len`` windows. The cursor counts the windows this rank emitted;
+    resuming replays the index up to it."""
+
+    def __init__(self, dataset: StreamingUint32MmapDataset, seq_len: int, dp_rank: int = 0, dp_world_size: int = 1):
+        self.dataset = dataset
+        self.seq_len = seq_len
+        self.dp_rank = dp_rank
+        self.dp_world_size = dp_world_size
+        self.windows_emitted = 0
+        self._skip = 0
+
+    def __iter__(self) -> Iterator[CPTMicrobatch]:
+        emitted = 0
+        for doc_idx, doc in enumerate(self.dataset):
+            if doc_idx % self.dp_world_size != self.dp_rank:
+                continue
+            tokens, mask = doc["input_ids"], doc["prm_active_mask"]
+            for start in range(0, int(tokens.numel()), self.seq_len):
+                end = min(start + self.seq_len, int(tokens.numel()))
+                if end - start < 2:
+                    continue
+                emitted += 1
+                if emitted <= self._skip:
+                    continue
+                spans = [
+                    (max(s, start) - start, min(e, end) - start) for s, e in doc["turn_spans"] if s < end and e > start
+                ]
+                self.windows_emitted = emitted
+                yield _single_document_microbatch(
+                    tokens[start:end],
+                    mask[start:end],
+                    turn_spans=spans,
+                    system_prefix_len=max(0, min(int(doc["system_prefix_len"]), end) - start),
+                    doc_hashes=[int(doc["doc_hash64"])] if start == 0 else [],
+                )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"windows_emitted": self.windows_emitted, "dp_rank": self.dp_rank, "dp_world_size": self.dp_world_size}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if (state["dp_rank"], state["dp_world_size"]) != (self.dp_rank, self.dp_world_size):
+            raise ValueError(f"uint32 stream cursor {state} was written under another DP layout")
+        self._skip = self.windows_emitted = int(state["windows_emitted"])
+
+
+class TPBroadcastStream:
+    """Only the TP group's source rank reads the corpus; the other TP ranks receive each of its microbatches, so
+    one node tokenizes once and all its TP ranks see the same tokens."""
+
+    def __init__(self, stream: Any | None, tp_group: Any, src_rank: int) -> None:
+        self.stream = stream
+        self.tp_group = tp_group
+        self.src_rank = src_rank
+        self._iterator = iter(stream) if stream is not None else None
+
+    def __iter__(self) -> TPBroadcastStream:
+        return self
+
+    def __next__(self) -> Any:
+        payload = [next(self._iterator, None) if self._iterator is not None else None]
+        dist.broadcast_object_list(payload, src=self.src_rank, group=self.tp_group)
+        if payload[0] is None:
+            raise StopIteration
+        return payload[0]
+
+    def state_dict(self) -> dict[str, Any] | None:
+        return None if self.stream is None else self.stream.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if self.stream is not None and state is not None:
+            self.stream.load_state_dict(state)
+            self._iterator = iter(self.stream)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Loss and model adapter
+# ----------------------------------------------------------------------------------------------------
+
+
+def masked_lm_cross_entropy(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    loss_mask: torch.Tensor | None = None,
+    vocab_parallel: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Causal-LM cross entropy over ``[T, V]`` logits: ``(mean over the counted tokens, their count)``.
+
+    A token counts when its label is not ``-100`` and its ``loss_mask`` is set. ``vocab_parallel`` logits hold
+    this TP rank's vocabulary shard and go through Megatron's vocab-parallel cross entropy.
+    """
+    weight = (labels != -100).to(torch.float32)
+    if loss_mask is not None:
+        weight = weight * loss_mask.to(torch.float32)
+    if vocab_parallel:
+        from megatron.core import tensor_parallel  # CUDA-only Megatron path
+
+        per_token = tensor_parallel.vocab_parallel_cross_entropy(
+            logits.float().unsqueeze(1), labels.clamp_min(0).unsqueeze(1)
+        ).squeeze(1)
+    else:
+        per_token = F.cross_entropy(logits.float(), labels, ignore_index=-100, reduction="none")
+    count = weight.sum()
+    return (per_token * weight).sum() / count.clamp_min(1.0), count
+
+
+def stack_forward_logits(module: nn.Module, microbatch: CPTMicrobatch) -> torch.Tensor:
+    """``[T, V]`` logits of a model that maps ``[S, B]`` token ids to ``[S, B, V]`` (the CPU layer stacks)."""
+    return module(microbatch.input_ids.unsqueeze(1))[:, 0]
+
+
+def megatron_forward_logits(module: nn.Module, microbatch: CPTMicrobatch) -> torch.Tensor:
+    """``[T, V / TP]`` logits of a Megatron ``GPTModel``; K3.1's DSA needs one packed THD sequence."""
+    from megatron.core.packed_seq_params import PackedSeqParams  # CUDA-only Megatron path
+
+    cu_seqlens = microbatch.cu_seqlens.to(torch.int32)
+    max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
+    packed = PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
+        max_seqlen_q=max_seqlen,
+        max_seqlen_kv=max_seqlen,
+    )
+    logits = module(
+        input_ids=microbatch.input_ids.unsqueeze(0),
+        position_ids=microbatch.position_ids.unsqueeze(0),
+        attention_mask=None,
+        packed_seq_params=packed,
+    )
+    return logits[0]
+
+
+class PRMTokenModelAdapter:
+    """Drives a token-in, logits-out model whose ``KimiK3TransformerLayer`` stack reads ``PRMMicrobatchContext``.
+
+    ``prm_config`` carries the layout ``get_kimi_k3_spec`` resolved (``prm_mount_layers``,
+    ``prm_router_layer_idx``, ``prm_cutoff_layer_idx``, ``prm_active_banks``); by default the module's config.
+    """
+
+    def __init__(
+        self,
+        module: nn.Module,
+        *,
+        stage1_router: Any | None = None,
+        prm_config: Any | None = None,
+        forward_fn: Callable[[nn.Module, CPTMicrobatch], torch.Tensor] = stack_forward_logits,
+        vocab_parallel: bool = False,
+        sequence_pad_multiple: int = 1,
+    ) -> None:
+        self.module = module
+        self.stage1_router = stage1_router
+        self.prm_config = prm_config if prm_config is not None else module.config
+        self.forward_fn = forward_fn
+        self.vocab_parallel = vocab_parallel
+        self.sequence_pad_multiple = sequence_pad_multiple
+        self.last_context: PRMMicrobatchContext | None = None
+
+    @property
+    def mount_layers(self) -> tuple[int, ...]:
+        return tuple(sorted(self.prm_config.prm_mount_layers))
+
+    def context(self, microbatch: CPTMicrobatch, wave_banks: Sequence[int], **overrides: Any) -> PRMMicrobatchContext:
+        """The microbatch's PRM context. Active tokens may only address ``wave_banks``; the context hands them
+        to the Stage-1 router as its allowed banks."""
+        routed = microbatch.active_bank_ids is None
+        if routed and self.stage1_router is None:
+            raise RuntimeError("CPT needs a Stage-1 router: the microbatch carries no recorded bank ids")
+        if microbatch.packed_sample is not None and routed:
+            ctx = PRMMicrobatchContext.from_packed_sample(
+                self.prm_config, microbatch.packed_sample, stage1_router=self.stage1_router, **overrides
+            )
+            ctx.active_banks = list(wave_banks)
+            return ctx
+        fields: dict[str, Any] = dict(
+            prm_active_mask=microbatch.prm_active_mask,
+            cu_seqlens=microbatch.cu_seqlens,
+            token_ids=microbatch.input_ids,
+            active_banks=list(wave_banks),
+        )
+        if routed:
+            fields.update(
+                turn_spans=microbatch.turn_spans,
+                system_prefix_lens=microbatch.system_prefix_lens,
+                stage1_router=self.stage1_router,
+            )
+        else:
+            fields["active_bank_ids"] = microbatch.active_bank_ids
+        fields.update(overrides)
+        return PRMMicrobatchContext.from_config(self.prm_config, **fields)
+
+    def forward_logits(
+        self, microbatch: CPTMicrobatch, wave_banks: Sequence[int], *, prm: bool = True, **context_overrides: Any
+    ) -> torch.Tensor:
+        """``[T, V]`` logits. With ``prm`` the forward runs inside a PRM context and every mounted layer must
+        have run its bypass. Without, the bypass is switched off on purpose (the white-box teacher, the step-0
+        baseline): the mounted layers add nothing and record no EMA statistics, in ``train()`` mode too."""
+        if not prm:
+            with prm_bypass_disabled():
+                return self.forward_fn(self.module, microbatch)
+        ctx = self.context(microbatch, wave_banks, **context_overrides)
+        with prm_microbatch_context(ctx):
+            logits = self.forward_fn(self.module, microbatch)
+        if ctx.missing_layers():
+            raise RuntimeError(
+                f"PRM-V6 bypass did not run on mounted layers {sorted(ctx.missing_layers())}: the model would "
+                "train without PRM on them"
+            )
+        self.last_context = ctx
+        return logits
+
+
+# ----------------------------------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------------------------------
 
 
 @dataclasses.dataclass
@@ -131,32 +464,54 @@ class PRMCPTConfig:
     group_size: int = 32
     mounted_layers: list[int] | None = None
 
-    # Step counts per phase
+    # Step counts per phase; ``cpt_only`` stops after the export (an ``opd_steps`` of 0 means the same)
     fill_steps: int = 10
     polish_steps: int = 5
     opd_steps: int = 5
+    cpt_only: bool = False
+    grad_accum_steps: int = 1
+    opd_grad_accum_steps: int = 1
 
-    # Optimization
+    # Optimization. ``lr_reader`` / ``lr_pre_attn`` default to ``lr_dense``.
     lr_dense: float = 1e-4
+    lr_reader: float | None = None
+    lr_pre_attn: float | None = None
     lr_sparse: float = 1e-3
+    lr_warmup_steps: int = 0
+    lr_min_ratio: float = 0.1
+    lr_decay_style: str = "cosine"
+    grad_clip_norm: float = 1.0
+    sparse_async: bool = False
     freeze_mem_dense_opd: bool = True
-    opd_kl_mode: str = "reverse_kl"
+    opd_kl_mode: str = "forward_kl"
     opd_temperature: float = 1.0
     chunk_size: int = 512
+    # None: OPD always seals Wave 1's pre_attn; a threshold seals only when the per-bank p95 D_KL passes it
+    kl_acceptance_threshold: float | None = None
+    check_step0_identity: bool = False
 
     # Storage and Checkpoints
     checkpoint_dir: str = "/tmp/prm_ckpt"
     export_dir: str = "/tmp/prm_export"
     sealed_sha256_path: str | None = None
+    # Wave 1 saves the sealed pre_attn + Reader + EMA here; Waves 2-4 load it before their pre_attn check
+    sealed_dense_state_path: str | None = None
+    opd_kl_max_samples_per_bank: int = DEFAULT_MAX_SAMPLES_PER_BANK
+    opd_kl_report_path: str | None = None
     checkpoint_interval: int = 5
-    checkpoint_shard_bytes: int = 1024 * 1024
+    checkpoint_shard_bytes: int | None = 1024 * 1024  # None: estimate from the state this rank saves
+    checkpoint_safety_margin_bytes: int = 1024 * 1024
+    local_shard_count: int = 1
     validate_fs: bool = False
+    metrics_jsonl: str | None = None
+    log_interval: int = 1
 
     # Distributed and hardware
-    distributed_backend: str = "gloo"
+    distributed_backend: str = "nccl"
     device: str | None = None
     pkm_grid_size: int = 8
     pkm_heads: int = 2
+    ema_reduce_over_tp: bool = False
 
     def __post_init__(self) -> None:
         if self.wave_banks is None:
@@ -164,136 +519,337 @@ class PRMCPTConfig:
             self.wave_banks = list(range(start_bank, start_bank + self.banks_per_wave))
         else:
             self.wave_banks = sorted(list(self.wave_banks))
-
         if self.wave_id >= 2:
             self.polish_steps = 0
-
+        if self.opd_steps <= 0:
+            self.cpt_only = True
+        if self.lr_reader is None:
+            self.lr_reader = self.lr_dense
+        if self.lr_pre_attn is None:
+            self.lr_pre_attn = self.lr_dense
+        if self.lr_decay_style not in ("cosine", "constant"):
+            raise ValueError(f"lr_decay_style must be cosine or constant, got {self.lr_decay_style!r}")
         if self.sealed_sha256_path is None:
             self.sealed_sha256_path = os.path.join(self.export_dir, "sealed_pre_attn_sha256.json")
+        if self.opd_kl_report_path is None:
+            self.opd_kl_report_path = os.path.join(self.export_dir, "opd_kl_report.json")
+
+
+# ----------------------------------------------------------------------------------------------------
+# Small helpers
+# ----------------------------------------------------------------------------------------------------
+
+
+def _communication_device(device: torch.device) -> torch.device:
+    """Where a tensor handed to a collective must live: NCCL only moves accelerator tensors, so under it a CPU
+    model device is replaced by the current accelerator device; otherwise the model's device."""
+    if device.type == "cpu" and dist.is_available() and dist.is_initialized() and dist.get_backend() == "nccl":
+        return torch.device(torch.accelerator.current_accelerator().type, torch.accelerator.current_device_index())
+    return device
+
+
+def _group_size(group: Any | None) -> int:
+    if group is None or not (dist.is_available() and dist.is_initialized()):
+        return 1
+    return dist.get_world_size(group=group)
+
+
+def _ram_gib() -> float:
+    """Resident memory of this process."""
+    try:
+        with open("/proc/self/statm", encoding="ascii") as handle:
+            return int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / GIB
+    except OSError:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak / GIB if sys.platform == "darwin" else peak * 1024 / GIB
+
+
+def _cgroup_peak_ram_bytes() -> float:
+    """Peak memory of this process's cgroup (the node's training container), else of the process."""
+    for path in ("/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory/memory.max_usage_in_bytes"):
+        try:
+            with open(path, encoding="ascii") as handle:
+                return float(handle.read().strip())
+        except (OSError, ValueError):
+            continue
+    return _ram_gib() * GIB
+
+
+def _hbm_gib(device: torch.device) -> float:
+    if device.type == "cpu" or not torch.accelerator.is_available():
+        return 0.0
+    return torch.accelerator.max_memory_allocated(device.index or 0) / GIB
+
+
+def _active_slot_count(grad: torch.Tensor | None) -> int:
+    if grad is None:
+        return 0
+    if grad.is_sparse:
+        return int(grad.coalesce().indices().shape[1])
+    return int((grad.reshape(grad.shape[0], -1) != 0).any(dim=1).sum())
+
+
+def _file_sha256(path: str) -> str:
+    hasher = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(16 * 1024 * 1024):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+# ----------------------------------------------------------------------------------------------------
+# Trainer
+# ----------------------------------------------------------------------------------------------------
 
 
 class PRMCPTTrainer:
-    """Ray-free trainer coordinating Fill, Polish, Export, and White-Box OPD."""
+    """Ray-free trainer coordinating Fill, Polish, Export, and White-Box OPD.
+
+    Two model families: a token model behind a :class:`PRMTokenModelAdapter` (the real Megatron Kimi-K3.1, or a
+    ``KimiK3TransformerLayer`` stack on CPU) fed with packed token microbatches, and the isomorphic test model fed
+    with ``{"hidden_states", "active_bank_ids", "prm_active_mask", "labels"}`` batches through ``lm_head``.
+
+    Groups: ``tp_group`` shares one microbatch and a split vocabulary; ``dp_group`` (dense DP) averages the dense
+    gradients; ``edp_group`` (expert DP, default ``dp_group``) holds the replicas of one sparse shard.
+    """
 
     def __init__(
         self,
-        model: nn.Module,
+        model: nn.Module | None,
         config: PRMCPTConfig,
         tp_group: Any | None = None,
         dp_group: Any | None = None,
         lm_head: Callable[[torch.Tensor], torch.Tensor] | None = None,
         tp_lm_heads: list[Callable[[torch.Tensor], torch.Tensor]] | None = None,
         device: torch.device | None = None,
+        adapter: PRMTokenModelAdapter | None = None,
+        edp_group: Any | None = None,
+        topology: ShardTopology | None = None,
+        accel_status: dict[str, Any] | None = None,
     ) -> None:
-        self.model = model
+        if model is None and adapter is None:
+            raise ValueError("pass a model or a PRMTokenModelAdapter")
+        self.adapter = adapter
+        self.model = adapter.module if model is None else model
         self.config = config
         self.tp_group = tp_group
         self.dp_group = dp_group
+        self.edp_group = edp_group if edp_group is not None else dp_group
         self.lm_head = lm_head
         self.tp_lm_heads = tp_lm_heads
+        self.accel_status = accel_status
+
+        self._is_dist = dist.is_available() and dist.is_initialized()
+        self.rank = dist.get_rank() if self._is_dist else 0
+        self.world_size = dist.get_world_size() if self._is_dist else 1
+        self.topology = topology or ShardTopology(
+            world_size=self.world_size,
+            dp_rank=dist.get_group_rank(self.edp_group, self.rank) if self.edp_group is not None else 0,
+            dp_world_size=_group_size(self.edp_group),
+            ep_rank=0,
+            ep_size=1,
+        )
 
         # Device determination following multi-hardware guidelines
         if device is not None:
             self.device = device
         elif config.device is not None:
             self.device = torch.device(config.device)
-        elif hasattr(
-            model, "device"
-        ):  # config-access-exempt: wrapped models optionally expose a top-level device property
-            self.device = model.device
         else:
-            first_param = next(model.parameters(), None)
+            first_param = next(self.model.parameters(), None)
             self.device = first_param.device if first_param is not None else torch.device("cpu")
 
-        # Discover mounted layers
         if config.mounted_layers is not None:
             self.mounted_layers = list(config.mounted_layers)
+        elif adapter is not None:
+            self.mounted_layers = list(adapter.mount_layers)
         elif hasattr(
-            model, "prm_mount_layers"
+            self.model, "prm_mount_layers"
         ):  # config-access-exempt: models optionally declare prm_mount_layers directly
-            self.mounted_layers = list(model.prm_mount_layers)
+            self.mounted_layers = list(self.model.prm_mount_layers)
         else:
-            layers = getattr(
-                model, "layers", []
-            )  # config-access-exempt: inspects layer sequence across Megatron and standalone models
-            mounted = [
-                idx
-                for idx, layer in enumerate(layers)
-                if getattr(layer, "is_prm_mounted", False)
-                or getattr(layer, "prm_module", None)
-                is not None  # config-access-exempt: inspects mounted PRM layer markers across layer implementations
-            ]
+            mounted = [layer_idx for layer_idx, _, _ in resolve_prm_mounted_layers(self.model)]
             self.mounted_layers = mounted or list(DEFAULT_MOUNTED_LAYERS)
 
-        # Checkpointer and Teacher setup
-        self.checkpointer = DualSlotNVMeCheckpointer(
-            ckpt_dir=config.checkpoint_dir,
-            shard_bytes=config.checkpoint_shard_bytes,
-            safety_margin_bytes=1024 * 1024,
-            validate_fs=config.validate_fs,
+        self._sparse_tables = list(
+            {id(m): m for m in self.model.modules() if isinstance(m, PeerSwiGLUMemoryTable)}.values()
         )
-        self.whitebox_teacher = PointerSwapWhiteBoxTeacher(
-            model=self.model,
-            mounted_layers=self.mounted_layers,
-        )
+        self._centerers = [m for m in self.model.modules() if isinstance(m, CausalMeanCenterer)]
+
+        self._checkpointer: DualSlotNVMeCheckpointer | None = None
+        self.whitebox_teacher = PointerSwapWhiteBoxTeacher(model=self.model, mounted_layers=self.mounted_layers)
 
         # State tracking
         self.global_step = 0
         self.phase_step = 0
         self.phase = "init"
+        self.tokens_consumed = 0
         self.seen_doc_hashes: set[int] = set()
         self.sealed_sha256: dict[str, str] = {}
         self.initial_frozen_hashes: dict[str, str] = {}
+        self.data_exhausted = False
+        self.loss_history: list[float] = []
+        self.last_metrics: dict[str, Any] = {}
+        self.opd_kl = self._new_kl_accumulator()
+        self.opd_kl_report: dict[str, Any] | None = None
 
         self.dense_optimizer: torch.optim.Optimizer | None = None
         self.sparse_optimizer: HostSparseAdamW | None = None
         self.kl_loss_fn: ChunkedVocabParallelKL | None = None
 
+        self._streams: dict[str, Any] = {}
+        self._iterators: dict[int, Iterator[Any]] = {}
+        self._pending_data_state: dict[str, Any] = {}
+        self._resumed_phase: str | None = None
+        self._lr_constant = False
+        self._step0_checked = False
+
+    # ---- data ---------------------------------------------------------------------------------------------------
+
+    def attach_data(self, cpt_data: Any | None = None, polish_data: Any | None = None, opd_data: Any | None = None):
+        """Register the phase streams; a checkpointed cursor waiting for a stream is restored into it."""
+        for key, stream in (("cpt", cpt_data), ("polish", polish_data), ("opd", opd_data)):
+            if stream is None or self._streams.get(key) is stream:
+                continue
+            self._streams[key] = stream
+            state = self._pending_data_state.pop(key, None)
+            if state is not None and hasattr(
+                stream, "load_state_dict"
+            ):  # config-access-exempt: plain lists and iterators are valid streams without a cursor
+                stream.load_state_dict(state)
+
+    def _stream(self, key: str) -> Any | None:
+        if key == "polish" and "polish" not in self._streams:
+            key = "cpt"  # Polish continues the CPT corpus where Fill stopped
+        return self._streams.get(key)
+
+    def _comm_tensor(self, values: Sequence[float], dtype: torch.dtype) -> torch.Tensor:
+        """A small tensor for a collective, on the device the distributed backend can move."""
+        return torch.tensor(values, dtype=dtype, device=_communication_device(self.device))
+
+    def _world_any(self, flag: bool) -> bool:
+        if not self._is_dist:
+            return flag
+        votes = self._comm_tensor([int(flag)], torch.int64)
+        dist.all_reduce(votes, op=dist.ReduceOp.MAX)
+        return bool(votes.item())
+
+    def _fetch_step_batches(self, key: str, count: int) -> list[Any] | None:
+        """The microbatches of one optimizer step, or None once any rank's stream ran dry: the ranks' streams
+        differ in length, and all of them must leave the phase at the same step."""
+        stream = self._stream(key)
+        if stream is None:
+            make = self._make_synthetic_opd_sample if key == "opd" else self._make_synthetic_batch
+            return [make() for _ in range(count)]
+        iterator = self._iterators.setdefault(id(stream), iter(stream))
+        batches = []
+        for _ in range(count):
+            item = next(iterator, None)
+            if item is None:
+                break
+            batches.append(item)
+        if self._world_any(len(batches) < count):
+            self.data_exhausted = True
+            return None
+        return batches
+
+    def _to_microbatch(self, item: Any) -> CPTMicrobatch:
+        if isinstance(item, CPTMicrobatch):
+            microbatch = item
+        elif isinstance(item, PackedCPTSample):
+            microbatch = microbatch_from_packed_sample(item)
+        elif isinstance(item, OPDReplaySample):
+            microbatch = microbatch_from_opd_sample(
+                item, pad_multiple=self.adapter.sequence_pad_multiple, filler_bank_id=self.config.wave_banks[0]
+            )
+        else:
+            raise TypeError(f"unsupported token microbatch {type(item).__name__}")
+        return microbatch.to(self.device)
+
+    # ---- optimizers ---------------------------------------------------------------------------------------------
+
+    def _active_sparse_params(self) -> list[nn.Parameter]:
+        params = [p for table in self._sparse_tables for p in table.iter_sparse_bank_params(self.config.wave_banks)]
+        return [p for p in params if p.requires_grad]
+
+    def _mounted_pre_attn_named(self) -> list[tuple[str, nn.Parameter]]:
+        return [
+            named
+            for _, layer_path, layer in resolve_prm_mounted_layers(self.model, self.mounted_layers)
+            for named in _pre_attn_named_parameters(layer_path, layer)
+        ]
+
     def _setup_optimizers(self, stage: str) -> None:
-        """Create separate AdamW for dense weights and HostSparseAdamW for active banks."""
-        # 1. Dense trainable parameters (Reader, pre_attn if unfreezed)
-        dense_params = []
-        sparse_param_set = set()
-
-        shared_table = getattr(
-            self.model, "shared_memory_table", None
-        )  # config-access-exempt: supports shared memory table models and per-layer table Megatron models
-        if shared_table is not None:
-            for b_idx in self.config.wave_banks:
-                bank = shared_table.banks[b_idx]
-                sparse_param_set.add(bank.u)
-                sparse_param_set.add(bank.v)
-        else:
-            for layer in getattr(
-                self.model, "layers", []
-            ):  # config-access-exempt: inspects layer sequence across Megatron and standalone models
-                prm_mod = getattr(
-                    layer, "prm_module", None
-                )  # config-access-exempt: non-mounted layers leave prm_module unset or None
-                tbl = (
-                    getattr(prm_mod, "memory_table", None) if prm_mod else None
-                )  # config-access-exempt: PRMV6Layer exposes optional memory_table
-                if tbl is not None:
-                    for b_idx in self.config.wave_banks:
-                        bank = tbl.banks[b_idx]
-                        sparse_param_set.add(bank.u)
-                        sparse_param_set.add(bank.v)
-
+        """AdamW over the dense trainable parameters (Reader; pre_attn when unfrozen) and HostSparseAdamW over
+        the wave's local bank shards. The sparse optimizer survives a stage change that keeps its parameters,
+        so Fill's moments carry into Polish."""
+        del stage
+        table_ids = {id(p) for table in self._sparse_tables for p in table.parameters()}
+        pre_attn_ids = {id(p) for _, p in self._mounted_pre_attn_named()}
+        reader, pre_attn = [], []
         for param in self.model.parameters():
-            if param.requires_grad and param not in sparse_param_set:
-                dense_params.append(param)
+            if param.requires_grad and id(param) not in table_ids:
+                (pre_attn if id(param) in pre_attn_ids else reader).append(param)
+        groups = [
+            {"params": params, "lr": lr, "base_lr": lr, "name": name}
+            for name, params, lr in (
+                ("reader", reader, self.config.lr_reader),
+                ("pre_attn", pre_attn, self.config.lr_pre_attn),
+            )
+            if params
+        ]
+        self.dense_optimizer = torch.optim.AdamW(groups, weight_decay=0.0) if groups else None
 
-        if dense_params:
-            self.dense_optimizer = torch.optim.AdamW(dense_params, lr=self.config.lr_dense, weight_decay=0.0)
-        else:
-            self.dense_optimizer = None
+        sparse = self._active_sparse_params()
+        current = (
+            [p for group in self.sparse_optimizer.param_groups for p in group["params"]]
+            if self.sparse_optimizer is not None
+            else None
+        )
+        if current is None or [id(p) for p in current] != [id(p) for p in sparse]:
+            self.sparse_optimizer = HostSparseAdamW(sparse, lr=self.config.lr_sparse) if sparse else None
 
-        # 2. Sparse Host memory parameters
-        active_sparse_params = [p for p in sparse_param_set if p.requires_grad]
-        if active_sparse_params:
-            self.sparse_optimizer = HostSparseAdamW(active_sparse_params, lr=self.config.lr_sparse)
+    def _dense_params(self) -> list[nn.Parameter]:
+        if self.dense_optimizer is None:
+            return []
+        return [p for group in self.dense_optimizer.param_groups for p in group["params"]]
+
+    def _sparse_params(self) -> list[nn.Parameter]:
+        if self.sparse_optimizer is None:
+            return []
+        return [p for group in self.sparse_optimizer.param_groups for p in group["params"]]
+
+    def _sync_sparse(self) -> None:
+        """Land every inflight sparse update before the table is read outside a training step."""
+        if self.sparse_optimizer is not None:
+            self.sparse_optimizer.synchronize()
+
+    def _lr_factor(self) -> float:
+        if self._lr_constant or self.config.lr_decay_style == "constant":
+            return 1.0
+        if self.phase == "opd":
+            step, total = self.phase_step, self.config.opd_steps
         else:
-            self.sparse_optimizer = None
+            done_fill = self.config.fill_steps if self.phase == "wave1_polish" else 0
+            step, total = done_fill + self.phase_step, self.config.fill_steps + self.config.polish_steps
+        if step < self.config.lr_warmup_steps:
+            return (step + 1) / self.config.lr_warmup_steps
+        span = max(1, total - self.config.lr_warmup_steps)
+        progress = min(1.0, (step - self.config.lr_warmup_steps) / span)
+        floor = self.config.lr_min_ratio
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    def _apply_lr(self) -> float:
+        factor = self._lr_factor()
+        if self.dense_optimizer is not None:
+            for group in self.dense_optimizer.param_groups:
+                group["lr"] = group["base_lr"] * factor
+        if self.sparse_optimizer is not None:
+            for group in self.sparse_optimizer.param_groups:
+                group["lr"] = self.config.lr_sparse * factor
+        return factor
+
+    # ---- pre_attn seal ------------------------------------------------------------------------------------------
 
     def _verify_pre_attn_unaltered(self) -> None:
         """Enforce strict 100% bit-exact match against sealed pre_attn hashes."""
@@ -310,391 +866,794 @@ class PRMCPTTrainer:
         """Execute preflight validations before starting the wave lifecycle."""
         if self.config.wave_id == 1:
             logger.info("Initializing Wave 1 training lifecycle.")
-            self.initial_frozen_hashes = compute_model_frozen_params_sha256(self.model)
-        else:
-            logger.info(
-                "Initializing Wave %d training lifecycle: verifying sealed pre_attn.",
-                self.config.wave_id,
+            if self.adapter is None:  # the real backbone is far too large to hash at every start
+                self.initial_frozen_hashes = compute_model_frozen_params_sha256(self.model)
+            return
+        logger.info("Initializing Wave %d training lifecycle: verifying sealed pre_attn.", self.config.wave_id)
+        if self.phase == "init":  # a resumed run already holds this wave's own Reader and EMA
+            self._load_sealed_dense_state()
+        if not os.path.isfile(self.config.sealed_sha256_path):
+            raise FileNotFoundError(f"Sealed pre_attn digest file not found: {self.config.sealed_sha256_path}")
+        with open(self.config.sealed_sha256_path, encoding="utf-8") as f:
+            data = json.load(f)
+        # TP shards differ per rank: a multi-rank seal lists every rank's digests
+        per_rank = data.get("per_rank_sha256") or {}
+        self.sealed_sha256 = per_rank.get(str(self.rank)) or data.get("sha256", data)
+        self._verify_pre_attn_unaltered()
+
+    def _seal_pre_attn(self) -> None:
+        """Wave 1, after OPD: write every rank's pre_attn digests to the sealed file."""
+        self.sealed_sha256 = compute_pre_attn_sha256(self.model, self.mounted_layers)
+        payload: dict[str, Any] = {"wave_id": 1, "sha256": self.sealed_sha256}
+        if self._is_dist:
+            gathered: list[dict[str, str] | None] = [None] * self.world_size
+            dist.all_gather_object(gathered, self.sealed_sha256)
+            payload = {
+                "wave_id": 1,
+                "sha256": gathered[0],
+                "per_rank_sha256": {str(rank): digests for rank, digests in enumerate(gathered)},
+                "topology": {"world_size": self.world_size, "tp_size": _group_size(self.tp_group)},
+            }
+        if self.rank == 0:
+            os.makedirs(os.path.dirname(os.path.abspath(self.config.sealed_sha256_path)), exist_ok=True)
+            with open(self.config.sealed_sha256_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            logger.info("Final sealed pre_attn hashes written to %s", self.config.sealed_sha256_path)
+        self._save_sealed_dense_state()
+        if self._is_dist:
+            dist.barrier()
+
+    def _sealed_dense_state_file(self) -> str | None:
+        """This rank's sealed dense-state file: pre_attn is TP-sharded, so each TP rank has its own file (the
+        first TP rank's is the configured path itself); the data-parallel replicas share them."""
+        path = self.config.sealed_dense_state_path
+        if path is None or _group_size(self.tp_group) == 1:
+            return path
+        tp_rank = dist.get_group_rank(self.tp_group, self.rank)
+        return path if tp_rank == 0 else f"{path}.tp{tp_rank:02d}"
+
+    def _sealed_dense_state(self) -> dict[str, torch.Tensor]:
+        """What the later waves inherit from Wave 1: the mounted layers' pre_attn, the dense Reader and the EMA."""
+        names = {name for name, _ in self._mounted_pre_attn_named()}
+        for path, module in self.model.named_modules(remove_duplicate=False):
+            if isinstance(module, (PKMLookaheadReader, CausalMeanCenterer)):
+                names.update(f"{path}.{key}" if path else key for key in module.state_dict())
+        state = self.model.state_dict()
+        return {name: state[name].detach().cpu() for name in sorted(names)}
+
+    def _save_sealed_dense_state(self) -> None:
+        path = self._sealed_dense_state_file()
+        is_first_replica = _group_size(self.dp_group) == 1 or dist.get_group_rank(self.dp_group, self.rank) == 0
+        if path is None or not is_first_replica:
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        payload = {"wave_id": 1, "pre_attn_sha256": self.sealed_sha256, "state": self._sealed_dense_state()}
+        torch.save(payload, f"{path}.tmp")
+        os.replace(f"{path}.tmp", path)
+        logger.info("Sealed dense state (pre_attn + Reader + EMA) written to %s", path)
+
+    def _load_sealed_dense_state(self) -> None:
+        """Waves 2-4 start in a new process on the base checkpoint: load Wave 1's sealed dense state, so the
+        pre_attn check that follows compares what this wave will really train on."""
+        path = self._sealed_dense_state_file()
+        if path is None or not os.path.isfile(path):
+            return
+        payload = torch.load(path, map_location="cpu")
+        expected = set(self._sealed_dense_state())
+        if set(payload["state"]) != expected:
+            raise RuntimeError(
+                f"sealed dense state {path} does not match this model: missing "
+                f"{sorted(expected - set(payload['state']))[:4]}, unexpected "
+                f"{sorted(set(payload['state']) - expected)[:4]}"
             )
-            if not os.path.isfile(self.config.sealed_sha256_path):
-                raise FileNotFoundError(f"Sealed pre_attn digest file not found: {self.config.sealed_sha256_path}")
-            with open(self.config.sealed_sha256_path, encoding="utf-8") as f:
-                data = json.load(f)
-            self.sealed_sha256 = data.get("sha256", data)
-            self._verify_pre_attn_unaltered()
+        self.model.load_state_dict(payload["state"], strict=False)
+        logger.info("Loaded Wave 1's sealed dense state from %s (%d tensors).", path, len(expected))
 
-    def _allreduce_dense_gradients(self) -> None:
-        """All-reduce dense parameter gradients across data-parallel ranks."""
-        if self.dp_group is not None and dist.is_available() and dist.is_initialized():
-            world_size = dist.get_world_size(group=self.dp_group)
-            for param in self.model.parameters():
-                if param.requires_grad and param.grad is not None:
-                    dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=self.dp_group)
-                    param.grad.div_(world_size)
+    # ---- CausalMeanCenterer EMA ---------------------------------------------------------------------------------
 
-    def _step_causal_centerers(self, raw_input: torch.Tensor, mask: torch.Tensor) -> None:
-        """Post-forward EMA update for all CausalMeanCenterer modules."""
-        for module in self.model.modules():
-            if isinstance(module, CausalMeanCenterer):
-                module.step_ema(raw_input, mask)
+    def _commit_centerer_emas(self) -> None:
+        """After the step's forwards: fold the raw PRM statistics the mounted layers recorded into the EMAs,
+        averaged over the data-parallel replicas so every replica keeps the same EMA."""
+        extra_groups = [self.tp_group] if self.config.ema_reduce_over_tp and self.tp_group is not None else []
+        commit_prm_centerer_emas(self.model, reduce_group=self.dp_group, extra_reduce_groups=extra_groups)
+
+    @contextlib.contextmanager
+    def _ema_recording_paused(self) -> Iterator[None]:
+        """A probe forward with PRM on (step-0 check, dX probe) must leave no statistics for the next commit."""
+        frozen = [centerer.freeze_ema for centerer in self._centerers]
+        for centerer in self._centerers:
+            centerer.freeze_ema = True
+        try:
+            yield
+        finally:
+            for centerer, was_frozen in zip(self._centerers, frozen, strict=True):
+                centerer.freeze_ema = was_frozen
+
+    def _new_kl_accumulator(self) -> PerBankKLAccumulator:
+        return PerBankKLAccumulator(max_samples_per_bank=self.config.opd_kl_max_samples_per_bank)
+
+    def _set_stage(self, stage: str) -> None:
+        apply_prm_stage_freeze(
+            self.model,
+            stage=stage,
+            mount_layers=self.mounted_layers,
+            active_banks=self.config.wave_banks,
+            freeze_mem_dense_opd=stage in OPD_STAGES and self.config.freeze_mem_dense_opd,
+        )
+        for centerer in self._centerers:
+            centerer.freeze_ema = stage in OPD_STAGES
+
+    def _stage_of(self, phase: str) -> str:
+        if phase == "wave1_polish":
+            return "wave1_polish"
+        if phase in ("opd", "opd_done", "completed"):
+            return "wave1_opd" if self.config.wave_id == 1 else "wave2_4_opd"
+        return "fill" if self.config.wave_id == 1 else "wave2_4_cpt"
+
+    def _enter_phase(self, phase: str) -> bool:
+        """Switch to ``phase``. Returns False when a resume already restored this phase's optimizers mid-phase."""
+        resumed, self._resumed_phase = self._resumed_phase == phase, None
+        self.phase = phase
+        if not resumed:
+            self._set_stage(self._stage_of(phase))
+            self._setup_optimizers(self._stage_of(phase))
+        return not resumed
+
+    # ---- checkpoints --------------------------------------------------------------------------------------------
+
+    def _checkpoint_model_state(self) -> dict[str, torch.Tensor]:
+        """What training changes and the sparse optimizer does not already hold: the PRM modules (Reader, EMA,
+        caps, banks outside the optimizer) and the mounted layers' pre_attn. The frozen backbone is not saved."""
+        sparse_ids = {id(p) for p in self._sparse_params()}
+        in_sparse_optimizer = {
+            name for name, param in self.model.named_parameters(remove_duplicate=False) if id(param) in sparse_ids
+        }
+        prm_types = (PRMV6Layer, PeerSwiGLUMemoryTable, BlockAttnResCumulativeCap)
+        names = {name for name, _ in self._mounted_pre_attn_named()}
+        for path, module in self.model.named_modules(remove_duplicate=False):
+            if isinstance(module, prm_types):
+                names.update(f"{path}.{key}" if path else key for key in module.state_dict())
+        state = self.model.state_dict()
+        return {name: state[name] for name in sorted(names - in_sparse_optimizer) if name in state}
+
+    def _restore_model_state(self, saved: dict[str, torch.Tensor]) -> None:
+        result = self.model.load_state_dict(saved, strict=False)
+        if result.unexpected_keys:
+            raise RuntimeError(f"checkpoint holds parameters this model lacks: {result.unexpected_keys[:8]}")
+
+    def _estimated_shard_bytes(self) -> int:
+        sparse = sum(p.numel() * 4 * 3 + p.shape[0] * 4 for p in self._active_sparse_params())
+        dense = sum(t.numel() * t.element_size() for t in self._checkpoint_model_state().values())
+        return sparse + 3 * dense + (1 << 20)
+
+    @property
+    def checkpointer(self) -> DualSlotNVMeCheckpointer:
+        """This rank's own dual-slot shard directory ``<checkpoint_dir>/rank_NNNN``."""
+        if self._checkpointer is None:
+            shard_bytes = self.config.checkpoint_shard_bytes
+            self._checkpointer = DualSlotNVMeCheckpointer(
+                ckpt_dir=self.config.checkpoint_dir,
+                shard_bytes=self._estimated_shard_bytes() if shard_bytes is None else shard_bytes,
+                safety_margin_bytes=self.config.checkpoint_safety_margin_bytes,
+                validate_fs=self.config.validate_fs,
+                rank_id=self.rank,
+                local_shard_count=self.config.local_shard_count,
+            )
+        return self._checkpointer
+
+    def _data_states(self) -> dict[str, Any]:
+        states = dict(self._pending_data_state)
+        for key, stream in self._streams.items():
+            if hasattr(
+                stream, "state_dict"
+            ):  # config-access-exempt: plain lists and iterators are valid streams without a cursor
+                states[key] = stream.state_dict()
+        return states
+
+    def _dataloader_cursor(self, data_states: dict[str, Any]) -> DataloaderCursor:
+        state = data_states.get("opd" if self.phase in ("opd", "opd_done", "completed") else "cpt") or {}
+        return DataloaderCursor(
+            file_idx=int(state.get("file_idx", 0)),
+            byte_offset=int(state.get("byte_offset", 0)),
+            doc_idx=int(state.get("doc_idx", state.get("record_idx", state.get("windows_emitted", 0)))),
+            consumed_tokens=int(state.get("consumed_tokens", self.tokens_consumed)),
+            seen_doc_count=int(state.get("seen_doc_count", len(self.seen_doc_hashes))),
+            seen_hashes_digest=state.get("seen_hashes_digest") or compute_seen_hashes_digest(self.seen_doc_hashes),
+        )
 
     def save_checkpoint(self) -> str:
-        """Save dual-slot NVMe checkpoint along with trainer_state.json metadata."""
+        """Every rank saves its own shard: sparse optimizer, dense state, data cursor and topology."""
         if self.config.wave_id >= 2 and self.sealed_sha256:
             self._verify_pre_attn_unaltered()
-
+        self._sync_sparse()
+        data_states = self._data_states()
         trainer_state = {
             "wave_id": self.config.wave_id,
             "phase": self.phase,
             "global_step": self.global_step,
             "phase_step": self.phase_step,
-            "seen_doc_hashes": sorted(list(self.seen_doc_hashes)),
+            "tokens_consumed": self.tokens_consumed,
+            "data_exhausted": self.data_exhausted,
+            "seen_doc_hashes": sorted(self.seen_doc_hashes),
             "sealed_sha256": self.sealed_sha256,
-            "pre_attn_sha256": compute_pre_attn_sha256(self.model, self.mounted_layers),
         }
-
         state_dict = {
-            "model": self.model.state_dict(),
+            "model": self._checkpoint_model_state(),
             "dense_opt": self.dense_optimizer.state_dict() if self.dense_optimizer else None,
             "sparse_opt": self.sparse_optimizer.state_dict() if self.sparse_optimizer else None,
             "trainer_state": trainer_state,
+            "data_state": data_states,
+            "teacher_pre_attn": self.whitebox_teacher.teacher_snapshots if self.config.wave_id == 1 else None,
+            "opd_kl": self.opd_kl.state() if self.phase == "opd" else None,
         }
-
-        is_dist = dist.is_available() and dist.is_initialized()
-        rank = dist.get_rank() if is_dist else 0
-
-        slot_dir = None
-        if rank == 0:
-            slot_dir = self.checkpointer.save_checkpoint(self.global_step, state_dict)
-            state_file = os.path.join(slot_dir, "trainer_state.json")
-            with open(state_file, "w", encoding="utf-8") as f:
-                json.dump(trainer_state, f, indent=2)
-
-        if is_dist:
+        slot_dir = self.checkpointer.save_checkpoint(
+            self.global_step,
+            state_dict,
+            trainer_state=trainer_state,
+            dataloader_cursor=self._dataloader_cursor(data_states),
+            topology=self.topology,
+        )
+        if self._is_dist:
             dist.barrier()
-            latest_slot = self.checkpointer.get_latest_slot_name()
-            slot_dir = self.checkpointer.slot_paths[latest_slot] if latest_slot else None
+        return slot_dir
 
-        return slot_dir or self.checkpointer.ckpt_dir
+    def resume_from_checkpoint(
+        self,
+        cpt_data: Any | None = None,
+        polish_data: Any | None = None,
+        opd_data: Any | None = None,
+        allow_fresh: bool = False,
+    ) -> tuple[int, str]:
+        """Restore every rank from the newest step all ranks hold intact, including the data cursors.
 
-    def resume_from_checkpoint(self) -> tuple[int, str]:
-        """Restore model, optimizers, doc deduplication, and phase step from latest slot."""
-        state_dict, step, slot = self.checkpointer.load_checkpoint()
-        self.model.load_state_dict(state_dict["model"])
-
+        ``allow_fresh`` starts from scratch when no rank holds any checkpoint (a first launch with ``--resume``).
+        """
+        step = find_common_consistent_step_across_ranks(self.checkpointer)
+        if step is None:
+            if allow_fresh and not self._world_any(bool(self.checkpointer.intact_steps())):
+                logger.warning("--resume: no checkpoint under %s, starting fresh.", self.config.checkpoint_dir)
+                self.attach_data(cpt_data, polish_data, opd_data)
+                return self.global_step, self.phase
+            raise RuntimeError(
+                f"--resume: the ranks share no intact checkpoint step under {self.config.checkpoint_dir}"
+            )
+        loaded = self.checkpointer.load_resume_state(step=step, expected_topology=self.topology)
+        state_dict = loaded.state_dict
         trainer_state = state_dict.get("trainer_state", {})
-        self.global_step = trainer_state.get("global_step", step)
+        if trainer_state.get("wave_id", self.config.wave_id) != self.config.wave_id:
+            raise RuntimeError(
+                f"checkpoint belongs to wave {trainer_state['wave_id']}, this run trains wave {self.config.wave_id}"
+            )
+        self.global_step = trainer_state.get("global_step", loaded.step)
         self.phase_step = trainer_state.get("phase_step", 0)
         self.phase = trainer_state.get("phase", "fill")
+        self.tokens_consumed = trainer_state.get("tokens_consumed", 0)
+        self.data_exhausted = trainer_state.get("data_exhausted", False)
         self.seen_doc_hashes = set(trainer_state.get("seen_doc_hashes", []))
         self.sealed_sha256 = trainer_state.get("sealed_sha256", {})
 
-        # Re-configure stage and restore optimizer states
-        stage = "fill" if self.config.wave_id == 1 else "wave2_4_cpt"
-        if self.phase == "wave1_polish":
-            stage = "wave1_polish"
-        elif self.phase == "opd":
-            stage = "wave1_opd" if self.config.wave_id == 1 else "wave2_4_opd"
+        self._restore_model_state(state_dict["model"])
+        for name, tensor in (state_dict.get("teacher_pre_attn") or {}).items():
+            self.whitebox_teacher.update_snapshot(name, tensor.to(self.device))
 
-        configure_prm_v6_trainable_stage(
-            self.model,
-            stage=stage,
-            active_bank_ids=self.config.wave_banks,
-            freeze_mem_dense_opd=(self.phase == "opd" and self.config.freeze_mem_dense_opd),
-        )
+        # Rebuild the saved phase's trainable set and optimizers, then load their states into them. A snapshot
+        # taken between phases keeps only the sparse state: the next phase builds its dense optimizer anew.
+        mid_phase = self.phase in ("fill", "wave1_polish", "opd")
+        stage = self._stage_of(self.phase)
+        self._set_stage(stage)
         self._setup_optimizers(stage)
-
-        if self.dense_optimizer and state_dict.get("dense_opt"):
+        if mid_phase and self.dense_optimizer and state_dict.get("dense_opt"):
             self.dense_optimizer.load_state_dict(state_dict["dense_opt"])
         if self.sparse_optimizer and state_dict.get("sparse_opt"):
             self.sparse_optimizer.load_state_dict(state_dict["sparse_opt"])
+            with torch.no_grad():  # the device table is the host FP32 master cast to the table dtype
+                for param in self._sparse_params():
+                    master = self.sparse_optimizer.state[param]["master_weight"]
+                    param.copy_(master.view_as(param).to(device=param.device, dtype=param.dtype))
+        if state_dict.get("opd_kl") is not None:
+            self.opd_kl = self._new_kl_accumulator()
+            self.opd_kl.merge([state_dict["opd_kl"]])
+        self._resumed_phase = self.phase if mid_phase else None
+
+        self._pending_data_state = dict(state_dict.get("data_state") or {})
+        self._streams.clear()
+        self._iterators.clear()
+        self.attach_data(cpt_data, polish_data, opd_data)
 
         logger.info(
-            "Resumed training from slot %s at step %d (phase=%s, phase_step=%d).",
-            slot,
+            "Resumed rank %d from slot %s at step %d (phase=%s, phase_step=%d).",
+            self.rank,
+            loaded.slot_name,
             self.global_step,
             self.phase,
             self.phase_step,
         )
         return self.global_step, self.phase
 
-    def _train_step_cpt(self, batch: dict[str, Any]) -> float:
-        """Execute one forward, EMA, backward, and optimization step for CPT."""
-        doc_hash = batch.get("doc_hash64")
-        if doc_hash is not None:
-            if doc_hash in self.seen_doc_hashes:
-                raise RuntimeError(f"Duplicate document hash {doc_hash:016x} encountered during training!")
-            self.seen_doc_hashes.add(doc_hash)
+    # ---- one optimizer step -------------------------------------------------------------------------------------
 
-        hidden_states = batch["hidden_states"].to(self.device)
-        active_bank_ids = batch["active_bank_ids"].to(self.device)
-        prm_active_mask = batch["prm_active_mask"].to(self.device)
-
-        if self.dense_optimizer:
-            self.dense_optimizer.zero_grad()
-        if self.sparse_optimizer:
+    def _begin_step(self) -> float:
+        if self.sparse_optimizer is not None:
+            self.sparse_optimizer.wait_for_weights()  # the previous step's write-back must land before this forward
             self.sparse_optimizer.zero_grad()
+        if self.dense_optimizer is not None:
+            self.dense_optimizer.zero_grad()
+        return self._apply_lr()
 
-        out = self.model(
-            hidden_states=hidden_states,
-            active_bank_ids=active_bank_ids,
-            prm_active_mask=prm_active_mask,
+    def _allreduce_dense_gradients(self) -> float:
+        """Average the dense gradients over the dense-DP replicas (one flat all-reduce; the sparse tables go
+        through HostSparseAdamW instead) and return their global L2 norm."""
+        params = self._dense_params()
+        if not params:
+            return 0.0
+        tp_size = _group_size(self.tp_group)
+        for param in params:
+            if param.grad is None:
+                param.grad = torch.zeros_like(param)
+            if tp_size > 1 and getattr(
+                param, "sum_gradients_across_tp_domain", False
+            ):  # config-access-exempt: only TP-replicated PRM parameters fed sequence shards carry the mark
+                dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=self.tp_group)
+        dp_size = _group_size(self.dp_group)
+        if dp_size > 1:
+            flat = torch.cat([param.grad.reshape(-1).to(torch.float32) for param in params])
+            dist.all_reduce(flat, op=dist.ReduceOp.SUM, group=self.dp_group)
+            flat.div_(dp_size)
+            offset = 0
+            for param in params:
+                param.grad.copy_(flat[offset : offset + param.numel()].view_as(param))
+                offset += param.numel()
+        tp_rank = dist.get_group_rank(self.tp_group, self.rank) if tp_size > 1 else 0
+        squared = torch.zeros((), dtype=torch.float32, device=self.device)
+        for param in params:
+            # a TP-replicated parameter counts once, a TP-sharded one on every rank
+            if tp_rank == 0 or getattr(
+                param, "tensor_model_parallel", False
+            ):  # config-access-exempt: Megatron marks TP-sharded parameters, plain modules do not
+                squared += param.grad.to(torch.float32).pow(2).sum()
+        if tp_size > 1:
+            dist.all_reduce(squared, op=dist.ReduceOp.SUM, group=self.tp_group)
+        grad_norm = float(squared.sqrt())
+        clip = self.config.grad_clip_norm
+        if clip > 0 and grad_norm > clip:
+            for param in params:
+                param.grad.mul_(clip / (grad_norm + 1e-6))
+        return grad_norm
+
+    def _finish_step(self, loss: float, tokens: float, active_tokens: float, lr_factor: float, started: float):
+        active_slots = float(sum(_active_slot_count(p.grad) for p in self._sparse_params()))
+        grad_norm = self._allreduce_dense_gradients()
+        if self.dense_optimizer is not None:
+            self.dense_optimizer.step()
+        if self.sparse_optimizer is not None:
+            # averages the active rows over the replicas of this sparse shard, then updates on the host
+            step_fn = self.sparse_optimizer.step_async if self.config.sparse_async else self.sparse_optimizer.step
+            step_fn(dp_group=self.edp_group if _group_size(self.edp_group) > 1 else None)
+
+        stats = self._comm_tensor([loss, tokens, active_tokens, active_slots], torch.float64)
+        dp_size = _group_size(self.dp_group)
+        if dp_size > 1:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM, group=self.dp_group)
+        elapsed = max(time.perf_counter() - started, 1e-9)
+        self.tokens_consumed += int(tokens)
+        self.last_metrics = {
+            "step": self.global_step + 1,
+            "phase": self.phase,
+            "loss": float(stats[0] / dp_size),
+            "grad_norm": grad_norm,
+            "tok_per_s": float(stats[1] / elapsed),
+            "active_slots": float(stats[3] / dp_size),
+            "hbm_gib": _hbm_gib(self.device),
+            "ram_gib": _ram_gib(),
+            "lr_factor": lr_factor,
+            "tokens": int(stats[1]),
+            "prm_active_tokens": int(stats[2]),
+            "step_seconds": elapsed,
+        }
+        self.loss_history.append(self.last_metrics["loss"])
+        if self.rank == 0 and (self.global_step + 1) % max(1, self.config.log_interval) == 0:
+            line = json.dumps(self.last_metrics)
+            logger.info("PRM_STEP %s", line)
+            if self.config.metrics_jsonl:
+                with open(self.config.metrics_jsonl, "a", encoding="utf-8") as handle:
+                    handle.write(line + "\n")
+        return self.last_metrics["loss"]
+
+    # ---- CPT ----------------------------------------------------------------------------------------------------
+
+    def _legacy_vocab_size(self) -> int:
+        with torch.no_grad():
+            return int(self.lm_head(torch.zeros(1, self.config.hidden_size, device=self.device)).shape[-1])
+
+    def _hidden_state_logits(self, batch: dict[str, Any], bank_key: str) -> torch.Tensor:
+        """Isomorphic test model: hidden states in, ``lm_head`` logits out."""
+        if self.lm_head is None:
+            raise RuntimeError("hidden-state batches need lm_head to produce logits")
+        hidden = self.model(
+            hidden_states=batch["hidden_states"].to(self.device),
+            active_bank_ids=batch[bank_key].to(self.device),
+            prm_active_mask=batch["prm_active_mask"].to(self.device),
             use_cutoff=True,
         )
+        return self.lm_head(hidden)
 
-        loss = (out**2).mean()
-        loss.backward()
-
-        self._step_causal_centerers(hidden_states, prm_active_mask)
-        self._allreduce_dense_gradients()
-
-        if self.dense_optimizer:
-            self.dense_optimizer.step()
-        if self.sparse_optimizer:
-            self.sparse_optimizer.step()
-
-        return float(loss.item())
-
-    def run_fill_phase(self, data_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
-        """Run the Fill stage for active wave banks with backbone frozen."""
-        self.phase = "fill"
-        stage_name = "fill" if self.config.wave_id == 1 else "wave2_4_cpt"
-        configure_prm_v6_trainable_stage(self.model, stage=stage_name, active_bank_ids=self.config.wave_banks)
-        self._setup_optimizers(stage_name)
-
-        logger.info(
-            "Starting Fill Phase: wave=%d, steps=%d (resuming from %d).",
-            self.config.wave_id,
-            self.config.fill_steps,
-            self.phase_step,
+    def _cpt_microbatch_loss(self, item: Any) -> tuple[torch.Tensor, float, float]:
+        """``(cross entropy, counted tokens, PRM-active tokens)`` of one microbatch."""
+        if isinstance(item, dict) and "hidden_states" in item:
+            doc_hash = item.get("doc_hash64")
+            if doc_hash is not None:
+                if doc_hash in self.seen_doc_hashes:
+                    raise RuntimeError(f"Duplicate document hash {doc_hash:016x} encountered during training!")
+                self.seen_doc_hashes.add(doc_hash)
+            if "labels" not in item:
+                raise ValueError("a hidden-state CPT batch needs next-token 'labels' for the cross entropy")
+            logits = self._hidden_state_logits(item, "active_bank_ids")
+            labels = item["labels"].to(self.device)
+            loss_mask = item.get("loss_mask")
+            loss, count = masked_lm_cross_entropy(
+                logits, labels, None if loss_mask is None else loss_mask.to(self.device)
+            )
+            return loss, float(count), float(item["prm_active_mask"].sum())
+        if self.adapter is None:
+            raise RuntimeError("token microbatches need a PRMTokenModelAdapter")
+        microbatch = self._to_microbatch(item)
+        first_step_of_wave1 = self.config.wave_id == 1 and self.global_step == 0 and not self._step0_checked
+        if self.config.check_step0_identity and first_step_of_wave1:
+            self._assert_step0_zero_perturbation(microbatch)
+        logits = self.adapter.forward_logits(microbatch, self.config.wave_banks)
+        loss, count = masked_lm_cross_entropy(
+            logits, microbatch.labels, microbatch.loss_mask, vocab_parallel=self.adapter.vocab_parallel
         )
+        return loss, float(count), float(self.adapter.last_context.prm_active_mask.sum())
 
-        iter_data = iter(data_iterator) if data_iterator is not None else None
+    def _assert_step0_zero_perturbation(self, microbatch: CPTMicrobatch) -> None:
+        """Before the first update ``v_s == 0``: the logits with and without PRM must be bit-identical."""
+        with torch.no_grad(), self._ema_recording_paused():
+            base = self.adapter.forward_logits(microbatch, self.config.wave_banks, prm=False)
+            with_prm = self.adapter.forward_logits(microbatch, self.config.wave_banks)
+        # a microbatch without a PRM-active token proves nothing: the step's next microbatch is checked instead
+        self._step0_checked = bool(self.adapter.last_context.prm_active_mask.any())
+        max_delta = float((with_prm.float() - base.float()).abs().max())
+        if max_delta != 0.0:
+            raise RuntimeError(f"PRM-V6 step-0 zero-perturbation violated: max |delta logit| = {max_delta}")
+        logger.info("PRM-V6 step-0 zero-perturbation holds on rank %d (max |delta logit| == 0.0).", self.rank)
 
-        while self.phase_step < self.config.fill_steps:
-            batch = next(iter_data) if iter_data is not None else self._make_synthetic_batch()
-            self._train_step_cpt(batch)
+    def _train_step_cpt(self, batch: Any) -> float:
+        """One optimizer step: cross entropy over the step's microbatches, EMA, gradient sync, updates."""
+        items = batch if isinstance(batch, list) else [batch]
+        started = time.perf_counter()
+        lr_factor = self._begin_step()
+        loss_sum = tokens = active_tokens = 0.0
+        for item in items:
+            loss, count, active = self._cpt_microbatch_loss(item)
+            (loss / len(items)).backward()
+            loss_sum += float(loss.detach())
+            tokens += count
+            active_tokens += active
+        self._commit_centerer_emas()
+        return self._finish_step(loss_sum / len(items), tokens, active_tokens, lr_factor, started)
 
+    def _run_cpt_steps(self, phase: str, stream_key: str, total_steps: int) -> None:
+        self._enter_phase(phase)
+        logger.info(
+            "Starting %s: wave=%d, steps=%d (from %d).", phase, self.config.wave_id, total_steps, self.phase_step
+        )
+        while self.phase_step < total_steps:
+            batches = self._fetch_step_batches(stream_key, self.config.grad_accum_steps)
+            if batches is None:
+                logger.warning(
+                    "%s: the corpus ran dry on some rank after %d of %d steps; all ranks leave the phase here.",
+                    phase,
+                    self.phase_step,
+                    total_steps,
+                )
+                break
+            self._train_step_cpt(batches)
             self.phase_step += 1
             self.global_step += 1
-
-            if self.config.wave_id >= 2:
-                self._verify_pre_attn_unaltered()
-
             if self.global_step % self.config.checkpoint_interval == 0:
                 self.save_checkpoint()
 
+    def run_fill_phase(self, data_iterator: Any | None = None) -> None:
+        """Run the Fill stage for active wave banks with backbone frozen."""
+        self.attach_data(cpt_data=data_iterator)
+        self._run_cpt_steps("fill", "cpt", self.config.fill_steps)
         self.phase_step = 0
         self.phase = "fill_done"
         logger.info("Fill Phase successfully completed at step %d.", self.global_step)
 
-    def run_polish_phase(self, data_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
-        """Run Wave 1 Polish phase: unfreeze pre_attn and seal trained weights at completion."""
+    def run_polish_phase(self, data_iterator: Any | None = None) -> None:
+        """Wave 1 Polish: also train the mounted layers' pre_attn. The seal waits for OPD."""
         if self.config.wave_id >= 2:
             logger.info("Wave %d >= 2: skipping Polish phase.", self.config.wave_id)
             self._verify_pre_attn_unaltered()
             return
-
-        self.phase = "wave1_polish"
-        # Snapshot original pre_attn before unfreezing
-        self.whitebox_teacher.swap_to_teacher()
-        self.whitebox_teacher.restore_to_student()
-
-        configure_prm_v6_trainable_stage(self.model, stage="wave1_polish", active_bank_ids=self.config.wave_banks)
-        self._setup_optimizers("wave1_polish")
-
-        logger.info(
-            "Starting Wave 1 Polish Phase: steps=%d (resuming from %d).",
-            self.config.polish_steps,
-            self.phase_step,
-        )
-
-        iter_data = iter(data_iterator) if data_iterator is not None else None
-
-        while self.phase_step < self.config.polish_steps:
-            batch = next(iter_data) if iter_data is not None else self._make_synthetic_batch()
-            self._train_step_cpt(batch)
-
-            self.phase_step += 1
-            self.global_step += 1
-
-            if self.global_step % self.config.checkpoint_interval == 0:
-                self.save_checkpoint()
-
-        # Seal trained pre_attn SHA-256
-        self.sealed_sha256 = compute_pre_attn_sha256(self.model, self.mounted_layers)
+        self.attach_data(polish_data=data_iterator)
+        self._run_cpt_steps("wave1_polish", "polish", self.config.polish_steps)
         self.phase_step = 0
         self.phase = "polish_done"
-        logger.info(
-            "Wave 1 Polish Phase completed: sealed %d pre_attn tensors.",
-            len(self.sealed_sha256),
+        logger.info("Wave 1 Polish Phase completed at step %d (pre_attn is sealed after OPD).", self.global_step)
+
+    # ---- export -------------------------------------------------------------------------------------------------
+
+    def _local_bank_weights(self) -> tuple[dict[tuple[int, int], torch.Tensor], dict[str, int]]:
+        """Packed ``[u || v]`` of the wave banks this rank holds, per mounted layer, with its stripe layout."""
+        weights: dict[tuple[int, int], torch.Tensor] = {}
+        layout = {"stripe_rank": 0, "stripe_world": 1, "slots_per_bank": 0}
+        packed_by_table: dict[tuple[int, int], torch.Tensor] = {}
+        wave = set(self.config.wave_banks)
+        for layer_idx, _, layer in resolve_prm_mounted_layers(self.model, self.mounted_layers):
+            table = layer.prm_module.memory_table
+            layout = {
+                "stripe_rank": table.local_rank,
+                "stripe_world": table.local_world_size,
+                "slots_per_bank": table.slots_per_bank,
+            }
+            for bank_id, bank in zip(table.local_bank_ids, table.banks, strict=True):
+                if bank_id not in wave:
+                    continue
+                key = (id(table), bank_id)
+                if key not in packed_by_table:
+                    packed_by_table[key] = torch.cat(
+                        [bank.u.detach().float().cpu(), bank.v.detach().float().cpu()], -1
+                    )
+                weights[(layer_idx, bank_id)] = packed_by_table[key]
+        return weights, layout
+
+    def _export_archive(self, output_dir: str, bank_weights: dict[tuple[int, int], torch.Tensor]):
+        return export_prm_manifest_and_archive(
+            output_dir=output_dir,
+            wave_id=self.config.wave_id,
+            hidden_size=self.config.hidden_size,
+            bank_weights=bank_weights,
+            active_bank_ids=self.config.wave_banks,
+            mount_layers=self.mounted_layers,
+            group_size=self.config.group_size,
+            pkm_grid_size=self.config.pkm_grid_size,
+            pkm_heads=self.config.pkm_heads,
+            total_banks=self._sparse_tables[0].total_banks if self._sparse_tables else 0,
+            pre_attn_sha256=self.sealed_sha256 or None,  # Wave 1 exports before its seal exists
         )
 
     def run_export_phase(self) -> tuple[str, dict[str, Any]]:
-        """Export active wave banks to int4_sym_g32 .bin shards with prm_manifest.json."""
+        """Export the wave's banks to int4_sym_g32 shards with ``prm_manifest.json``.
+
+        Multi-rank: the first replica of every sparse shard exports the banks (or slot stripes) it holds into its
+        own part directory; rank 0 moves whole banks into ``export_dir``, interleaves slot stripes into one file
+        per (layer, bank), verifies that every wave bank arrived complete and writes the global manifest.
+        """
         self.phase = "export"
+        self._sync_sparse()
         logger.info(
-            "Starting int4_sym_g32 export for Wave %d (banks: %s).",
-            self.config.wave_id,
-            self.config.wave_banks,
+            "Starting int4_sym_g32 export for Wave %d (banks: %s).", self.config.wave_id, self.config.wave_banks
         )
-
-        bank_weights = extract_wave_bank_weights(
-            model=self.model,
-            mounted_layers=self.mounted_layers,
-            active_bank_ids=self.config.wave_banks,
-        )
-
-        is_dist = dist.is_available() and dist.is_initialized()
-        rank = dist.get_rank() if is_dist else 0
-
-        manifest_path = os.path.join(self.config.export_dir, "prm_manifest.json")
-        manifest = {}
-        if rank == 0:
-            manifest_path, manifest = export_prm_manifest_and_archive(
-                output_dir=self.config.export_dir,
-                wave_id=self.config.wave_id,
-                hidden_size=self.config.hidden_size,
-                bank_weights=bank_weights,
-                active_bank_ids=self.config.wave_banks,
-                mount_layers=self.mounted_layers,
-                group_size=self.config.group_size,
-                pkm_grid_size=self.config.pkm_grid_size,
-                pkm_heads=self.config.pkm_heads,
-                total_banks=self.config.banks_per_wave * self.config.total_waves,
-            )
-
-        if is_dist:
+        bank_weights, layout = self._local_bank_weights()
+        manifest_path = os.path.join(self.config.export_dir, MANIFEST_FILENAME)
+        if not self._is_dist:
+            manifest_path, manifest = self._export_archive(self.config.export_dir, bank_weights)
+        else:
+            part = None
+            if self.topology.dp_rank == 0 and bank_weights:  # replicas of a shard are identical: one exports
+                part_dir = os.path.join(self.config.export_dir, EXPORT_PARTS_DIR, f"rank_{self.rank:04d}")
+                _, part_manifest = self._export_archive(part_dir, bank_weights)
+                part = {"dir": part_dir, "manifest": part_manifest, **layout}
+            parts: list[dict[str, Any] | None] = [None] * self.world_size
+            dist.all_gather_object(parts, part)
+            manifest = self._assemble_export([p for p in parts if p is not None]) if self.rank == 0 else {}
             dist.barrier()
-            if rank != 0 and os.path.isfile(manifest_path):
+            if self.rank != 0:
                 with open(manifest_path, encoding="utf-8") as f:
                     manifest = json.load(f)
-
         self.phase = "export_done"
         logger.info("int4_sym_g32 manifest and shards saved to %s", manifest_path)
         return manifest_path, manifest
 
-    def _train_step_opd(self, sample: dict[str, Any]) -> float:
-        """Execute one distillation step using PointerSwapWhiteBoxTeacher and ChunkedVocabParallelKL."""
-        sample = validate_and_prepare_opd_replay(sample=sample, current_wave_banks=self.config.wave_banks)
-
-        hidden_states = sample["hidden_states"].to(self.device)
-        bank_ids = sample["prm_stage1_bank_ids"].to(self.device)
-        active_mask = sample["prm_active_mask"].to(self.device)
-
-        if self.dense_optimizer:
-            self.dense_optimizer.zero_grad()
-        if self.sparse_optimizer:
-            self.sparse_optimizer.zero_grad()
-
-        # 1. Teacher Pass under no_grad with parameter pointers swapped
-        with torch.no_grad():
-            with self.whitebox_teacher.teacher_context():
-                h_teacher = self.model(
-                    hidden_states=hidden_states,
-                    active_bank_ids=bank_ids,
-                    prm_active_mask=active_mask,
-                    use_cutoff=True,
+    def _assemble_export(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Rank 0: merge the ranks' parts into one flat archive. ``export_dir`` must be visible to all ranks."""
+        export_dir = self.config.export_dir
+        by_key: dict[tuple[int, int], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        for part in parts:
+            for shard in part["manifest"]["shards"]:
+                by_key.setdefault((shard["layer_idx"], shard["bank_id"]), []).append((part, shard))
+        expected = {(layer, bank) for layer in self.mounted_layers for bank in self.config.wave_banks}
+        if set(by_key) != expected:
+            raise RuntimeError(
+                f"int4_sym_g32 export is incomplete: missing (layer, bank) {sorted(expected - set(by_key))[:8]}, "
+                f"unexpected {sorted(set(by_key) - expected)[:8]}"
+            )
+        slots_per_bank = parts[0]["slots_per_bank"]
+        shards = []
+        for (layer_idx, bank_id), stripes in sorted(by_key.items()):
+            stripes.sort(key=lambda entry: entry[0]["stripe_rank"])
+            world = stripes[0][0]["stripe_world"]
+            if [part["stripe_rank"] for part, _ in stripes] != list(range(world)):
+                raise RuntimeError(
+                    f"layer {layer_idx} bank {bank_id}: slot stripes {[p['stripe_rank'] for p, _ in stripes]} "
+                    f"do not cover 0..{world - 1} exactly once"
                 )
+            filename = stripes[0][1]["file"]
+            target = os.path.join(export_dir, filename)
+            sources = [os.path.join(part["dir"], shard["file"]) for part, shard in stripes]
+            for source, (_, shard) in zip(sources, stripes, strict=True):
+                if not os.path.isfile(source) or _file_sha256(source) != shard["sha256"]:
+                    raise RuntimeError(
+                        f"export part {source} is missing or corrupt on rank 0: export_dir must be shared"
+                    )
+            if world == 1:
+                os.replace(sources[0], target)
+            else:
+                stride = stripes[0][1]["byte_size"] // stripes[0][1]["num_slots"]
+                merged = np.empty((slots_per_bank, stride), dtype=np.uint8)
+                for stripe_rank, source in enumerate(sources):
+                    merged[stripe_rank::world] = np.fromfile(source, dtype=np.uint8).reshape(-1, stride)
+                merged.tofile(target)
+            shards.append(
+                {
+                    "layer_idx": layer_idx,
+                    "bank_id": bank_id,
+                    "file": filename,
+                    "byte_offset": 0,
+                    "num_slots": slots_per_bank,
+                    "byte_size": os.path.getsize(target),
+                    "sha256": _file_sha256(target),
+                }
+            )
+        manifest = {**parts[0]["manifest"], "num_slots_per_bank": slots_per_bank, "shards": shards}
+        with open(os.path.join(export_dir, MANIFEST_FILENAME), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        shutil.rmtree(os.path.join(export_dir, EXPORT_PARTS_DIR), ignore_errors=True)
+        return manifest
 
-        # 2. Student Pass with student pre_attn weights and PRM enabled
-        h_student = self.model(
-            hidden_states=hidden_states,
+    # ---- OPD ----------------------------------------------------------------------------------------------------
+
+    def _opd_token_sample(self, item: Any) -> tuple[torch.Tensor, dict[str, Any], torch.Tensor, torch.Tensor, str]:
+        """Replayed token sequence: the frozen early layers recompute the cutoff hidden states under no_grad (the
+        PRM context cuts the graph there), the student replays the recorded banks, the teacher runs without PRM
+        on the pointer-swapped original pre_attn."""
+        microbatch = self._to_microbatch(item)
+        real = microbatch.num_real_tokens
+        with torch.no_grad(), self.whitebox_teacher.teacher_context():
+            teacher_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks, prm=False)[:real]
+        student_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks)[:real]
+        # the logits are the "hidden states" of an identity head: the KL chunks them and backpropagates into them
+        loss, metrics = self.kl_loss_fn(
+            student_hidden=student_logits,
+            teacher_hidden=teacher_logits,
+            lm_head=lambda logits: logits,
+            return_token_kl=True,
+        )
+        return (
+            loss,
+            metrics,
+            microbatch.active_bank_ids[:real],
+            microbatch.prm_active_mask[:real],
+            microbatch.sample_mode,
+        )
+
+    def _opd_hidden_sample(self, sample: dict[str, Any]):
+        """Isomorphic test model: precomputed hidden states, PRM toggled by the pointer-swap teacher."""
+        sample = validate_and_prepare_opd_replay(sample=sample, current_wave_banks=self.config.wave_banks)
+        bank_ids = sample["prm_stage1_bank_ids"].to(self.device)
+        batch = {**sample, "active_bank_ids": bank_ids}
+        hidden = dict(
+            hidden_states=batch["hidden_states"].to(self.device),
             active_bank_ids=bank_ids,
-            prm_active_mask=active_mask,
+            prm_active_mask=batch["prm_active_mask"].to(self.device),
             use_cutoff=True,
         )
+        with torch.no_grad(), self.whitebox_teacher.teacher_context():
+            h_teacher = self.model(**hidden)
+        h_student = self.model(**hidden)
+        loss, metrics = self.kl_loss_fn(student_hidden=h_student, teacher_hidden=h_teacher, return_token_kl=True)
+        return loss, metrics, bank_ids, hidden["prm_active_mask"], str(sample.get("mode", ""))
 
-        # 3. Chunked Vocab-Parallel KL Divergence
-        loss, _ = self.kl_loss_fn(
-            student_hidden=h_student,
-            teacher_hidden=h_teacher,
-            active_bank_ids=bank_ids,
-        )
-
-        self._allreduce_dense_gradients()
-
-        if self.dense_optimizer:
-            self.dense_optimizer.step()
-        if self.sparse_optimizer:
-            self.sparse_optimizer.step()
-
-        return float(loss.item())
-
-    def run_opd_phase(self, opd_iterator: Sequence[dict[str, Any]] | Any | None = None) -> None:
-        """Run White-Box OPD distillation phase with sparse optimizer moment reset."""
-        self.phase = "opd"
-
-        # CPT -> OPD transition: Zero sparse optimizer moments
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.zero_moments(reset_steps=True)
-
-        if self.config.freeze_mem_dense_opd:
-            apply_freeze_mem_dense_opd(
-                model=self.model,
-                sparse_optimizer=self.sparse_optimizer,
-                reset_optimizer_moments=False,
-                is_wave1=(self.config.wave_id == 1),
-                mounted_layers=self.mounted_layers,
+    def _train_step_opd(self, sample: Any) -> float:
+        """One distillation step: teacher and student forward, chunked vocab-parallel KL, updates. Every token's
+        divergence is kept with its banks for the per-bank p95 report."""
+        items = sample if isinstance(sample, list) else [sample]
+        started = time.perf_counter()
+        lr_factor = self._begin_step()
+        loss_sum = tokens = active_tokens = 0.0
+        for item in items:
+            is_hidden = isinstance(item, dict) and "hidden_states" in item
+            loss, metrics, bank_ids, mask, mode = (
+                self._opd_hidden_sample(item) if is_hidden else self._opd_token_sample(item)
             )
+            self.opd_kl.update(
+                metrics["token_div"], metrics["token_reverse_kl"], metrics["token_forward_kl"], bank_ids, mask, mode
+            )
+            loss_sum += float(loss)
+            tokens += float(mask.numel())
+            active_tokens += float(mask.sum())
+        if len(items) > 1:  # the KL backpropagates each sample's mean; a step is their mean
+            for param in [*self._dense_params(), *self._sparse_params()]:
+                if param.grad is not None:
+                    param.grad.div_(len(items))
+        return self._finish_step(loss_sum / len(items), tokens, active_tokens, lr_factor, started)
 
-        stage_name = "wave1_opd" if self.config.wave_id == 1 else "wave2_4_opd"
-        configure_prm_v6_trainable_stage(
-            self.model,
-            stage=stage_name,
-            active_bank_ids=self.config.wave_banks,
-            freeze_mem_dense_opd=self.config.freeze_mem_dense_opd,
-        )
-        self._setup_optimizers(stage_name)
-
+    def run_opd_phase(self, opd_iterator: Any | None = None) -> None:
+        """White-box OPD with the sparse moments reset, the Reader and the EMA frozen."""
+        self.attach_data(opd_data=opd_iterator)
+        self._sync_sparse()
+        if self._enter_phase("opd"):
+            # CPT -> OPD transition: zero the sparse moments once (a mid-OPD resume keeps the restored ones)
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.zero_moments(reset_steps=True)
+            self.opd_kl = self._new_kl_accumulator()
         self.kl_loss_fn = ChunkedVocabParallelKL(
             lm_head=self.lm_head,
             chunk_size=self.config.chunk_size,
             mode=self.config.opd_kl_mode,
             temperature=self.config.opd_temperature,
-            tp_group=self.tp_group,
+            tp_group=self.tp_group if self.adapter is not None and self.adapter.vocab_parallel else None,
             tp_lm_heads=self.tp_lm_heads,
         )
-
         logger.info(
-            "Starting OPD Phase: wave=%d, mode=%s, steps=%d (resuming from %d).",
+            "Starting OPD Phase: wave=%d, mode=%s, steps=%d (from %d).",
             self.config.wave_id,
             self.config.opd_kl_mode,
             self.config.opd_steps,
             self.phase_step,
         )
-
-        iter_data = iter(opd_iterator) if opd_iterator is not None else None
-
         while self.phase_step < self.config.opd_steps:
-            sample = next(iter_data) if iter_data is not None else self._make_synthetic_opd_sample()
-            self._train_step_opd(sample)
-
+            samples = self._fetch_step_batches("opd", self.config.opd_grad_accum_steps)
+            if samples is None:
+                logger.warning("OPD replay ran dry after %d of %d steps.", self.phase_step, self.config.opd_steps)
+                break
+            self._train_step_opd(samples)
             self.phase_step += 1
             self.global_step += 1
-
-            if self.config.wave_id >= 2:
-                self._verify_pre_attn_unaltered()
-
             if self.global_step % self.config.checkpoint_interval == 0:
                 self.save_checkpoint()
 
-        # At Wave 1 OPD completion, finalize sealed SHA-256 export
+        self._sync_sparse()
+        report = self._write_opd_kl_report()
+        threshold = self.config.kl_acceptance_threshold
+        distilled = report["global"]["all_tokens"] > 0
         if self.config.wave_id == 1:
-            self.sealed_sha256 = compute_pre_attn_sha256(self.model, self.mounted_layers)
-            is_dist = dist.is_available() and dist.is_initialized()
-            rank = dist.get_rank() if is_dist else 0
-            if rank == 0:
-                os.makedirs(os.path.dirname(self.config.sealed_sha256_path), exist_ok=True)
-                with open(self.config.sealed_sha256_path, "w", encoding="utf-8") as f:
-                    json.dump({"wave_id": 1, "sha256": self.sealed_sha256}, f, indent=2)
-                logger.info("Final sealed pre_attn hashes written to %s", self.config.sealed_sha256_path)
-            if is_dist:
-                dist.barrier()
-
+            if distilled and (threshold is None or report["p95_kl"] <= threshold):
+                self._seal_pre_attn()
+            else:
+                logger.error(
+                    "Wave 1 OPD did not pass (tokens=%d, p95 D_KL %.5f, threshold %s): pre_attn is NOT sealed.",
+                    report["global"]["all_tokens"],
+                    report["p95_kl"],
+                    threshold,
+                )
+        else:
+            self._verify_pre_attn_unaltered()
         self.phase_step = 0
         self.phase = "opd_done"
-        logger.info("OPD Phase completed successfully at step %d.", self.global_step)
+        logger.info("OPD Phase completed at step %d (p95 D_KL %.5f).", self.global_step, report["p95_kl"])
+
+    def _write_opd_kl_report(self) -> dict[str, Any]:
+        """Merge the token divergences of all data-parallel ranks and write the per-bank p95 D_KL report."""
+        accumulator = self.opd_kl
+        if self._is_dist:
+            # the TP ranks of one replica saw the same tokens: only its first TP rank contributes
+            tp_rank = dist.get_group_rank(self.tp_group, self.rank) if _group_size(self.tp_group) > 1 else 0
+            states: list[dict[str, Any] | None] = [None] * self.world_size
+            dist.all_gather_object(states, self.opd_kl.state() if tp_rank == 0 else None)
+            accumulator = self._new_kl_accumulator()
+            accumulator.merge(states)
+        report = accumulator.report(
+            wave_id=self.config.wave_id,
+            wave_banks=self.config.wave_banks,
+            mode=self.config.opd_kl_mode,
+            temperature=self.config.opd_temperature,
+            **(
+                {}
+                if self.config.kl_acceptance_threshold is None
+                else {"threshold": self.config.kl_acceptance_threshold}
+            ),
+        )
+        if self.rank == 0:
+            write_opd_kl_report(self.config.opd_kl_report_path, report)
+            logger.info("Per-bank p95 D_KL report written to %s", self.config.opd_kl_report_path)
+        self.opd_kl_report = report
+        return report
+
+    # ---- lifecycle ----------------------------------------------------------------------------------------------
 
     def train_wave(
         self,
@@ -702,22 +1661,176 @@ class PRMCPTTrainer:
         polish_data: Any | None = None,
         opd_data: Any | None = None,
     ) -> None:
-        """Run the end-to-end lifecycle for the configured wave."""
+        """Run the configured wave from its current phase: Fill -> Polish -> export -> OPD."""
+        self.attach_data(cpt_data, polish_data, opd_data)
         self.preflight_wave_start()
 
         if self.phase in ("init", "fill"):
-            self.run_fill_phase(cpt_data)
+            self.run_fill_phase()
         if self.phase in ("fill_done", "wave1_polish") and self.config.wave_id == 1:
-            self.run_polish_phase(polish_data if polish_data is not None else cpt_data)
+            self.run_polish_phase()
         if self.phase in ("fill_done", "polish_done", "export"):
             self.run_export_phase()
+            self.save_checkpoint()  # the OPD launch resumes from this ``export_done`` snapshot
+        if self.config.cpt_only:
+            if self.config.wave_id >= 2:
+                self._verify_pre_attn_unaltered()
+            logger.info(
+                "Wave %d CPT finished (cpt-only): phase=%s, pre_attn not sealed.", self.config.wave_id, self.phase
+            )
+            return
         if self.phase in ("export_done", "opd"):
-            self.run_opd_phase(opd_data)
+            self.run_opd_phase()
 
         self.phase = "completed"
         if self.config.wave_id >= 2:
             self._verify_pre_attn_unaltered()
+        self.save_checkpoint()
         logger.info("Wave %d lifecycle finished successfully.", self.config.wave_id)
+
+    # ---- Stage 2 calibration benchmark --------------------------------------------------------------------------
+
+    def _first_mount_dx(self, microbatch: CPTMicrobatch) -> torch.Tensor:
+        """dX entering the first mounted layer: the graph is cut one layer earlier for this probe, so that
+        layer's input is a graph tensor whose gradient came back through the frozen backbone."""
+        first_mount = min(self.mounted_layers)
+        layers = {layer_idx: layer for layer_idx, _, layer in iter_transformer_layers(self.model)}
+        captured: list[torch.Tensor] = []
+
+        def keep_output_grad(module: nn.Module, inputs: Any, output: Any) -> None:
+            del module, inputs
+            hidden = output[0] if isinstance(output, tuple) else output
+            hidden.register_hook(lambda grad: captured.append(grad.detach().float().flatten()))
+
+        handle = layers[first_mount - 1].register_forward_hook(keep_output_grad)
+        try:
+            self.model.zero_grad(set_to_none=True)
+            with self._ema_recording_paused():
+                logits = self.adapter.forward_logits(
+                    microbatch, self.config.wave_banks, cutoff_layer_idx=first_mount - 1
+                )
+            loss, _ = masked_lm_cross_entropy(
+                logits, microbatch.labels, microbatch.loss_mask, vocab_parallel=self.adapter.vocab_parallel
+            )
+            loss.backward()
+        finally:
+            handle.remove()
+            self.model.zero_grad(set_to_none=True)
+        if not captured:
+            raise RuntimeError(f"no gradient reached the input of the first mounted layer {first_mount}")
+        return captured[0]
+
+    def _measure_first_mount_dx_cosine(self, microbatch: CPTMicrobatch) -> tuple[float, bool]:
+        """``(cosine, used BF16 dX whitelist)``: dX of the run's backward against the same backward with the
+        frozen experts' dX forced to BF16 on every layer (``set_prm_v6_expert_mode``)."""
+        from miles_plugins.models.kimi_k3 import mxfp4_experts  # heavy Megatron import, benchmark only
+
+        enabled = mxfp4_experts.prm_v6_experts_enabled()
+        whitelist = set(mxfp4_experts.prm_v6_bf16_dx_layers())
+        native = self._first_mount_dx(microbatch)
+        num_layers = max(layer_idx for layer_idx, _, _ in iter_transformer_layers(self.model)) + 1
+        mxfp4_experts.set_prm_v6_expert_mode(enabled=enabled, bf16_dx_layers=set(range(num_layers)))
+        try:
+            reference = self._first_mount_dx(microbatch)
+        finally:
+            mxfp4_experts.set_prm_v6_expert_mode(enabled=enabled, bf16_dx_layers=whitelist)
+        return float(F.cosine_similarity(native, reference, dim=0)), bool(whitelist)
+
+    def _reduce_max(self, value: float) -> float:
+        if not self._is_dist:
+            return value
+        tensor = self._comm_tensor([value], torch.float64)
+        dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
+        return float(tensor.item())
+
+    def run_stage2_benchmark(self, cpt_data: Any, steps: int, cluster: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Run ``steps`` measured Fill steps on the real model and return the metrics document that
+        ``yeto/prm_v6/stage2_k31_calibration.py --metrics-json`` reads. Every field is measured in this run."""
+        from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+        from miles_plugins.models.kimi_k3 import mxfp4_experts  # heavy Megatron imports, benchmark only
+
+        if self.adapter is None:
+            raise RuntimeError("the Stage 2 benchmark measures a token model (PRMTokenModelAdapter)")
+        self.attach_data(cpt_data=cpt_data)
+        self.preflight_wave_start()
+        self._enter_phase("fill")
+        self._lr_constant = True
+        accel = self.accel_status or check_blackwell_accel_status(self.device)
+
+        batches = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
+        if batches is None:
+            raise RuntimeError("the Stage 2 benchmark got no data")
+        probe = self._to_microbatch(batches[0])
+        dx_cosine, used_bf16_dx = self._measure_first_mount_dx_cosine(probe)
+        with torch.no_grad():
+            base_logits = self.adapter.forward_logits(probe, self.config.wave_banks, prm=False)
+
+        total_banks = self._sparse_tables[0].total_banks
+        bank_load = torch.zeros(total_banks, dtype=torch.float64)
+        measured_tokens = measured_seconds = 0.0
+        completed, oom = 0, False
+        while completed < steps and batches is not None:
+            try:
+                self._train_step_cpt(batches)
+            except torch.OutOfMemoryError:
+                oom = True
+                break
+            ctx = self.adapter.last_context
+            hit = ctx.active_bank_ids[ctx.prm_active_mask.bool()].flatten().cpu()
+            bank_load += torch.bincount(hit, minlength=total_banks).to(torch.float64)
+            if completed > 0 or steps == 1:  # the first step pays one-time compilation and allocation
+                measured_tokens += self.last_metrics["tokens"]
+                measured_seconds += self.last_metrics["step_seconds"]
+            completed += 1
+            self.phase_step += 1
+            self.global_step += 1
+            if self.global_step % self.config.checkpoint_interval == 0:
+                self.save_checkpoint()
+            if completed < steps:
+                batches = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
+        oom = self._world_any(oom)
+
+        teacher_delta = float("nan")
+        if not oom:
+            self._sync_sparse()
+            with torch.no_grad(), self.whitebox_teacher.teacher_context():
+                teacher_logits = self.adapter.forward_logits(probe, self.config.wave_banks, prm=False)
+            teacher_delta = self._reduce_max(float((teacher_logits.float() - base_logits.float()).abs().max()))
+        if _group_size(self.dp_group) > 1:
+            reduced = self._comm_tensor(bank_load.tolist(), torch.float64)
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=self.dp_group)
+            bank_load = reduced.cpu()
+        routed = self.config.wave_banks if self.adapter.stage1_router is not None else range(total_banks)
+        routed_load = bank_load[list(routed)]
+        native_w4a8 = bool(accel["w4a8_mxfp8"]["native"]) and mxfp4_experts.prm_v6_experts_enabled()
+        tmp_used = (
+            shutil.disk_usage(self.config.checkpoint_dir).used if os.path.isdir(self.config.checkpoint_dir) else 0
+        )
+        return {
+            "schema": STAGE2_METRICS_SCHEMA,
+            "l27_dx_cosine_sim": dx_cosine,
+            "first_mount_layer": min(self.mounted_layers),
+            "used_bf16_dx_fallback": used_bf16_dx,
+            "w4a8_fwd_active": native_w4a8,
+            "mxfp8_dx_active": native_w4a8 and not used_bf16_dx,
+            "router_active_banks": int((bank_load > 0).sum()),
+            "router_load_max_mean_ratio": float(routed_load.max() / routed_load.mean().clamp_min(1e-12)),
+            "bank_load_scores": {str(bank): float(load) for bank, load in enumerate(bank_load.tolist()) if load > 0},
+            "teacher_pointer_swap_max_delta_logit": teacher_delta,
+            "sustained_steps": completed,
+            "requested_steps": steps,
+            "oom_detected": oom,
+            "measured_tokens_per_sec": measured_tokens / measured_seconds if measured_seconds > 0 else 0.0,
+            "peak_hbm_gib": self._reduce_max(_hbm_gib(self.device)),
+            "peak_cgroup_ram_tib": self._reduce_max(_cgroup_peak_ram_bytes()) / float(1 << 40),
+            "tmp_data_watermark_gib": self._reduce_max(float(tmp_used)) / GIB,
+            "final_loss": self.loss_history[-1] if self.loss_history else None,
+            "accel": {"block_fp8": accel["block_fp8"]["backend"], "w4a8_mxfp8": accel["w4a8_mxfp8"]["backend"]},
+            "cluster": cluster or {},
+            "code_fingerprint": _file_sha256(os.path.abspath(__file__)),
+        }
+
+    # ---- synthetic data for the isomorphic smoke model ----------------------------------------------------------
 
     def _make_synthetic_batch(self, batch_size: int = 2) -> dict[str, Any]:
         """Generate synthetic batch for internal self-tests."""
@@ -728,6 +1841,7 @@ class PRMCPTTrainer:
             "hidden_states": torch.randn(batch_size, dim, device=self.device),
             "active_bank_ids": b_slice.repeat(batch_size, 1).to(self.device),
             "prm_active_mask": torch.ones(batch_size, dtype=torch.bool, device=self.device),
+            "labels": torch.randint(0, self._legacy_vocab_size(), (batch_size,), device=self.device),
             "doc_hash64": int(torch.randint(0, 2**60, (1,)).item()),
         }
 
@@ -744,102 +1858,564 @@ class PRMCPTTrainer:
         }
 
 
+# ----------------------------------------------------------------------------------------------------
+# CLI: the argv contract of yeto/prm_v6/launcher.py
+# ----------------------------------------------------------------------------------------------------
+
+REAL_MODEL_ONLY_ARGS = ("hf_checkpoint", "tokenizer_path", "jsonl_data", "uint32_data_dir", "opd_replay_jsonl")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Build pure-English CLI argument parser for torchrun training."""
+    """The trainer's own flags. Anything else on the command line is passed through to Megatron / miles."""
     parser = argparse.ArgumentParser(
         description="PreRouteMem-V6 (PRM-V6) Wave Trainer",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--wave-id", type=int, default=1, help="Wave index (1 to total-waves).")
-    parser.add_argument("--total-waves", type=int, default=4, help="Total number of waves.")
-    parser.add_argument("--banks-per-wave", type=int, default=64, help="Number of banks per wave.")
-    parser.add_argument("--hidden-size", type=int, default=64, help="Model hidden size.")
-    parser.add_argument("--fill-steps", type=int, default=10, help="Training steps for fill phase.")
-    parser.add_argument("--polish-steps", type=int, default=5, help="Training steps for polish phase.")
-    parser.add_argument("--opd-steps", type=int, default=5, help="Training steps for OPD phase.")
-    parser.add_argument("--checkpoint-dir", type=str, default="/tmp/prm_ckpt", help="Checkpoint storage directory.")
-    parser.add_argument("--export-dir", type=str, default="/tmp/prm_export", help="Quantized export directory.")
-    parser.add_argument("--sealed-sha256-path", type=str, default=None, help="Path to sealed pre_attn JSON.")
-    parser.add_argument(
-        "--opd-kl-mode", choices=["reverse_kl", "forward_kl", "jsd"], default="reverse_kl", help="KL mode."
-    )
-    parser.add_argument("--opd-temperature", type=float, default=1.0, help="Distillation temperature.")
-    parser.add_argument("--checkpoint-interval", type=int, default=5, help="Checkpoint frequency in steps.")
-    parser.add_argument("--distributed-backend", type=str, default="gloo", help="PyTorch distributed backend.")
-    parser.add_argument("--resume", action="store_true", help="Resume training from latest intact checkpoint.")
+    add = parser.add_argument
+    add("--synthetic-smoke", action="store_true", help="Run the small isomorphic CPU model instead of Kimi-K3.1.")
+    add("--enable-prm-v6", action="store_true", help="Mount PRM-V6 (required for the real model).")
+    add("--wave-id", type=int, default=1, help="Wave index (1 to total-waves).")
+    add("--total-waves", type=int, default=4, help="Total number of waves.")
+    add("--banks-per-wave", type=int, default=64, help="Number of banks per wave.")
+    add("--prm-active-banks", type=str, default=None, help="Comma-separated bank ids of this wave.")
+    add("--hidden-size", type=int, default=None, help="Model hidden size; checked against the built model.")
+    add("--num-layers", "--prm-num-layers", type=int, default=93, help="Kimi-K3.1 layers: 93, 16 or 4.")
+    add("--prm-model-type", type=str, default="kimi-k31", help="scripts/models/<type>.py the model is built from.")
+    add("--prm-mount-layers", type=str, default=None, help="Comma-separated 0-based PRM mount layers.")
+    add("--prm-router-layer-idx", type=int, default=None, help="Layer whose output Stage-1 routes on.")
+    add("--prm-cutoff-layer-idx", type=int, default=None, help="Layers before it run under no_grad.")
+    add("--prm-router-path", type=str, default=None, help="Fitted Hyb13Router state dict (Stage 2).")
+    add("--hf-checkpoint", type=str, default=None, help="Kimi-K3.1 MXFP4 HF checkpoint directory.")
+    add("--tokenizer-path", type=str, default=None, help="Tokenizer directory (default: --hf-checkpoint).")
+    add("--random-init-for-smoke", action="store_true", help="Real architecture with random weights (16L tests).")
+    add("--jsonl-data", type=str, default=None, help="CPT corpus: JSONL file, directory, glob or manifest.")
+    add("--uint32-data-dir", type=str, default=None, help="CPT corpus as uint32 mmap shards.")
+    add("--opd-replay-jsonl", type=str, default=None, help="OPD replay JSONL written by the rollout runner.")
+    add("--seq-len", type=int, default=8192, help="Packed sequence length.")
+    add("--global-batch-size", type=int, default=None, help="Sequences per optimizer step over all dense-DP ranks.")
+    add("--micro-batch-size", type=int, default=1, help="Sequences per forward; K3.1's DSA needs 1.")
+    add("--allow-gbs-round-down", action="store_true", help="Round an indivisible global batch size down.")
+    add("--fill-steps", type=int, default=10, help="Training steps for fill phase.")
+    add("--polish-steps", type=int, default=5, help="Training steps for polish phase.")
+    add("--opd-steps", type=int, default=5, help="Training steps for OPD phase.")
+    add("--cpt-only", action="store_true", help="Stop after the export; checkpoint, no OPD, no pre_attn seal.")
+    add("--checkpoint-dir", type=str, default="/tmp/prm_ckpt", help="Local NVMe checkpoint directory.")
+    add("--checkpoint-interval", type=int, default=5, help="Checkpoint frequency in steps.")
+    add("--export-dir", type=str, default="/tmp/prm_export", help="Quantized export directory.")
+    add("--sealed-sha256-path", type=str, default=None, help="Path to sealed pre_attn JSON.")
+    add("--sealed-dense-state-path", type=str, default=None, help="Wave 1's sealed pre_attn + Reader + EMA.")
+    add("--opd-kl-report-path", "--opd-report-path", type=str, default=None, help="Per-bank p95 D_KL report.")
+    add("--opd-kl-mode", choices=["reverse_kl", "forward_kl", "jsd"], default="forward_kl", help="KL mode.")
+    add("--opd-temperature", type=float, default=1.0, help="Distillation temperature.")
+    add("--opd-kl-threshold", type=float, default=0.030, help="Per-bank p95 D_KL acceptance; gates the seal.")
+    add("--distributed-backend", type=str, default="nccl", help="torch.distributed backend (gloo for CPU tests).")
+    add("--ep-size", type=int, default=1, help="Expert-parallel size.")
+    add("--dp-size", type=int, default=None, help="Data-parallel size; checked against the derived layout.")
+    add("--edp-size", type=int, default=None, help="Expert data-parallel size; checked against the layout.")
+    add("--tp-size", type=int, default=1, help="Tensor-parallel size.")
+    add("--pp-size", type=int, default=1, help="Pipeline-parallel size; PRM-V6 supports 1.")
+    add("--sequence-parallel", action="store_true", help="Megatron sequence parallelism.")
+    add("--require-native-blackwell-accel", action="store_true", help="Refuse any Fake-QAT kernel fallback.")
+    add("--block-fp8-backbone", action="store_true", help="Convert the frozen backbone projections to Block-FP8.")
+    add("--no-moe-recompute", action="store_true", help="Do not recompute MoE activations.")
+    add("--sparse-grad", action="store_true", help="Sparse COO bank gradients.")
+    add("--lr-sparse", type=float, default=1e-3, help="Sparse bank learning rate.")
+    add("--lr-reader", "--lr-dense", type=float, default=1e-4, help="Dense PRM Reader learning rate.")
+    add("--lr-pre-attn", type=float, default=None, help="pre_attn learning rate (default: --lr-reader).")
+    add("--lr-warmup-steps", type=int, default=0, help="Linear warmup steps.")
+    add("--lr-decay-style", choices=["cosine", "constant"], default="cosine", help="Learning-rate schedule.")
+    add("--metrics-jsonl", type=str, default=None, help="Append every step's metrics to this file (rank 0).")
+    add("--resume", action="store_true", help="Resume from the newest checkpoint step all ranks hold.")
+    add("--stage2-benchmark-steps", type=int, default=0, help="Run this many measured steps and exit.")
+    add("--stage2-metrics-out", type=str, default=None, help="Where the Stage 2 benchmark writes its metrics.")
     return parser
 
 
-def main() -> None:
-    """Main CLI entrypoint for torchrun distributed training."""
-    parser = build_arg_parser()
-    args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+def _wave_banks(args: argparse.Namespace) -> list[int]:
+    if args.prm_active_banks:
+        banks = sorted(int(bank) for bank in args.prm_active_banks.split(",") if bank.strip())
+        if len(banks) != args.banks_per_wave:
+            raise SystemExit(f"--prm-active-banks lists {len(banks)} banks, --banks-per-wave is {args.banks_per_wave}")
+        return banks
+    start = (args.wave_id - 1) * args.banks_per_wave
+    return list(range(start, start + args.banks_per_wave))
 
-    # Handle torchrun distributed environment
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
 
-    device = torch.device("cpu")
-    if (
-        hasattr(torch, "accelerator") and torch.accelerator.is_available()
-    ):  # config-access-exempt: torch.accelerator availability depends on PyTorch version
-        acc_type = torch.accelerator.current_accelerator().type
-        torch.accelerator.set_device_index(local_rank)
-        device = torch.device(f"{acc_type}:{local_rank}")
-
-    if world_size > 1 and not dist.is_initialized():
-        dist.init_process_group(
-            backend=args.distributed_backend,
-            rank=rank,
-            world_size=world_size,
-        )
-
-    config = PRMCPTConfig(
+def _config_from_args(args: argparse.Namespace, **overrides: Any) -> PRMCPTConfig:
+    fields = dict(
         wave_id=args.wave_id,
         total_waves=args.total_waves,
         banks_per_wave=args.banks_per_wave,
-        hidden_size=args.hidden_size,
+        wave_banks=_wave_banks(args),
         fill_steps=args.fill_steps,
         polish_steps=args.polish_steps,
         opd_steps=args.opd_steps,
+        cpt_only=args.cpt_only,
+        lr_reader=args.lr_reader,
+        lr_pre_attn=args.lr_pre_attn,
+        lr_sparse=args.lr_sparse,
+        lr_warmup_steps=args.lr_warmup_steps,
+        lr_decay_style=args.lr_decay_style,
         checkpoint_dir=args.checkpoint_dir,
         export_dir=args.export_dir,
         sealed_sha256_path=args.sealed_sha256_path,
+        sealed_dense_state_path=args.sealed_dense_state_path,
+        opd_kl_report_path=args.opd_kl_report_path,
         opd_kl_mode=args.opd_kl_mode,
         opd_temperature=args.opd_temperature,
+        kl_acceptance_threshold=args.opd_kl_threshold,
         checkpoint_interval=args.checkpoint_interval,
         distributed_backend=args.distributed_backend,
+        metrics_jsonl=args.metrics_jsonl,
     )
+    fields.update(overrides)
+    return PRMCPTConfig(**fields)
 
+
+def _write_stage2_metrics(path: str, metrics: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(metrics, handle, indent=2)
+    logger.info("Stage 2 measured metrics written to %s", path)
+
+
+def _run_trainer(trainer: PRMCPTTrainer, args: argparse.Namespace, cpt_data: Any, opd_data: Any, cluster: dict):
+    if args.stage2_benchmark_steps > 0:
+        if not args.stage2_metrics_out:
+            raise SystemExit("--stage2-benchmark-steps needs --stage2-metrics-out")
+        metrics = trainer.run_stage2_benchmark(cpt_data, args.stage2_benchmark_steps, cluster=cluster)
+        if trainer.rank == 0:
+            _write_stage2_metrics(args.stage2_metrics_out, metrics)
+        if metrics["oom_detected"]:
+            raise SystemExit("Stage 2 benchmark hit an out-of-memory error; see the metrics file")
+        return
+    if args.resume:
+        trainer.resume_from_checkpoint(cpt_data=cpt_data, opd_data=opd_data, allow_fresh=args.fill_steps > 0)
+    trainer.train_wave(cpt_data=cpt_data, opd_data=opd_data)
+
+
+def _main_synthetic(args: argparse.Namespace, passthrough: list[str]) -> None:
+    """``--synthetic-smoke``: the isomorphic CPU model on synthetic hidden states, with the real cross entropy."""
     from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import IsomorphicKimiK31BlockAttnResModel
 
+    given = [name for name in REAL_MODEL_ONLY_ARGS if vars(args)[name]]
+    if given or passthrough:
+        raise SystemExit(f"--synthetic-smoke takes no real-model arguments: {given + passthrough}")
+    if args.stage2_benchmark_steps > 0:
+        raise SystemExit("the Stage 2 benchmark measures the real model; drop --synthetic-smoke")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    device = torch.device("cpu")
+    if world_size > 1 and not dist.is_initialized():
+        if args.distributed_backend == "nccl" and not torch.cuda.is_available():  # nccl is CUDA's backend
+            raise SystemExit("--distributed-backend nccl needs CUDA; pass --distributed-backend gloo on CPU")
+        dist.init_process_group(backend=args.distributed_backend, rank=rank, world_size=world_size)
+    if args.require_native_blackwell_accel:
+        from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+
+        check_blackwell_accel_status(device, require_native=True)
+
+    hidden_size = args.hidden_size or 64
+    torch.manual_seed(1234)  # every rank builds the same replica
+    config = _config_from_args(args, hidden_size=hidden_size)
     model = IsomorphicKimiK31BlockAttnResModel(
-        hidden_size=config.hidden_size,
+        hidden_size=hidden_size,
         num_layers=4,
         cutoff_layer=2,
         prm_mount_layers=(2, 3),
         total_banks=config.banks_per_wave * config.total_waves,
     ).to(device)
-
-    lm_head = nn.Linear(config.hidden_size, 1024, bias=False).to(device)
-
+    lm_head = nn.Linear(hidden_size, 1024, bias=False).to(device)
     trainer = PRMCPTTrainer(
         model=model,
         config=config,
         lm_head=lm_head,
         device=device,
+        dp_group=dist.group.WORLD if world_size > 1 else None,
     )
-
-    if args.resume:
-        trainer.resume_from_checkpoint()
-
-    trainer.train_wave()
-
-    if dist.is_available() and dist.is_initialized():
+    torch.manual_seed(1234 + rank)  # each data-parallel rank draws its own synthetic data
+    _run_trainer(trainer, args, None, None, cluster={})
+    if dist.is_initialized():
         dist.destroy_process_group()
 
 
+# ----------------------------------------------------------------------------------------------------
+# The real Megatron Kimi-K3.1 path (CUDA only; imports Megatron lazily so CPU processes never load it)
+# ----------------------------------------------------------------------------------------------------
+
+# Set by ``_main_megatron`` before the model is built, applied to the TransformerConfig by ``get_prm_k31_spec``.
+_PRM_SPEC_RUNTIME: dict[str, Any] = {}
+THIS_MODULE = "miles.backends.megatron_utils.prm_cpt_trainer"
+
+
+def get_prm_k31_spec(args: Any, config: Any, vp_stage: Any) -> Any:
+    """The model's own spec function, plus the PRM-V6 runtime objects a command line cannot carry: this rank's
+    sharding layout, its stripe / bank process groups and the sparse-gradient switch."""
+    from megatron.core.transformer.spec_utils import import_module
+
+    spec = import_module(_PRM_SPEC_RUNTIME["base_spec"])(args, config, vp_stage)
+    for name, value in _PRM_SPEC_RUNTIME["config_fields"].items():
+        setattr(config, name, value)
+    return spec
+
+
+def _apply_prm_env_guards(args: argparse.Namespace) -> None:
+    """Refuse environment switches that would silently corrupt the run. Every rank sees the same environment,
+    so all ranks exit together."""
+    import inspect
+
+    from miles_plugins.models.kimi_k3 import mxfp4_experts
+
+    problems = []
+    if os.environ.get("MILES_K31_KDA_BLOCK_FP8") == "1":
+        problems.append(
+            "MILES_K31_KDA_BLOCK_FP8=1 quantizes the KDA projections before the checkpoint is loaded (random "
+            "weights); use --block-fp8-backbone, which converts after loading"
+        )
+    grouped = "m_splits" in inspect.signature(mxfp4_experts.PRMMXFP4GroupedLinearFunction.forward).parameters
+    if mxfp4_experts.prm_v6_experts_enabled() and not grouped:
+        problems.append("MILES_ENABLE_PRM_V6=1 needs grouped-expert m_splits support in mxfp4_experts (task 1.3)")
+    if os.environ.get("MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL") == "1" and not args.require_native_blackwell_accel:
+        problems.append(
+            "MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL=1 without --require-native-blackwell-accel: the CLI flag is "
+            "the source of truth, pass it"
+        )
+    if args.pp_size != 1:
+        problems.append("PRM-V6 needs --pp-size 1: the lookahead residual cannot cross a pipeline stage")
+    if not args.enable_prm_v6:
+        problems.append("this trainer trains PRM-V6: pass --enable-prm-v6")
+    if problems:
+        for problem in problems:
+            logger.error("PRM-V6 startup guard: %s", problem)
+        sys.exit(2)
+    if os.environ.get("NCCL_NVLS_ENABLE") == "1" and int(os.environ.get("RANK", "0")) == 0:
+        logger.warning("NCCL_NVLS_ENABLE=1: the K3 production recipe ran with 0; A/B it during calibration.")
+
+
+def _parallel_layout(args: argparse.Namespace, world_size: int) -> tuple[int, int, int]:
+    """``(dense DP, expert DP, gradient accumulation)`` derived from the world size, checked against the CLI."""
+    model_parallel = args.tp_size * args.pp_size
+    if world_size % model_parallel or world_size % (args.ep_size * args.pp_size):
+        raise SystemExit(f"WORLD_SIZE {world_size} does not divide into TP {args.tp_size} / EP {args.ep_size}")
+    dense_dp, expert_dp = world_size // model_parallel, world_size // (args.ep_size * args.pp_size)
+    if args.edp_size is not None and args.edp_size != expert_dp:
+        raise SystemExit(f"--edp-size {args.edp_size} != world / EP = {expert_dp}")
+    if args.dp_size is not None and args.dp_size not in (dense_dp, expert_dp):
+        raise SystemExit(f"--dp-size {args.dp_size} is neither the dense DP {dense_dp} nor the expert DP {expert_dp}")
+    if args.global_batch_size is None:
+        raise SystemExit("--global-batch-size is required")
+    per_step = dense_dp * args.micro_batch_size
+    if args.global_batch_size % per_step:
+        if not args.allow_gbs_round_down or args.global_batch_size < per_step:
+            raise SystemExit(
+                f"--global-batch-size {args.global_batch_size} is not a multiple of dense DP {dense_dp} x "
+                f"micro batch {args.micro_batch_size} (the dense DP is world / TP, not the expert DP "
+                f"{expert_dp}); fix the plan or pass --allow-gbs-round-down"
+            )
+        logger.warning(
+            "--global-batch-size %d rounded down to %d.",
+            args.global_batch_size,
+            args.global_batch_size // per_step * per_step,
+        )
+    return dense_dp, expert_dp, args.global_batch_size // per_step
+
+
+def _megatron_argv(args: argparse.Namespace, dense_dp: int, grad_accum: int, passthrough: list[str]) -> list[str]:
+    """The one place the trainer's flag names become Megatron / miles flag names."""
+    from miles.utils.external_utils.model_args_utils import load_model_args
+
+    os.environ["MODEL_ARGS_NUM_LAYERS"] = str(args.num_layers)  # kimi-k31.py reads the layer count from here
+    argv = [
+        *load_model_args(args.prm_model_type).split(),
+        "--train-backend", "megatron",
+        "--hf-checkpoint", args.hf_checkpoint,
+        "--tensor-model-parallel-size", str(args.tp_size),
+        "--pipeline-model-parallel-size", str(args.pp_size),
+        "--context-parallel-size", "1",
+        "--expert-model-parallel-size", str(args.ep_size),
+        "--expert-tensor-parallel-size", "1",
+        "--seq-length", str(args.seq_len),
+        "--micro-batch-size", str(args.micro_batch_size),
+        "--global-batch-size", str(grad_accum * dense_dp * args.micro_batch_size),
+        "--bf16",
+        "--no-gradient-accumulation-fusion",  # no Megatron DDP here, so TE linears must write param.grad
+        "--debug-disable-optimizer",
+        "--distributed-backend", args.distributed_backend,
+        "--enable-prm-v6",
+        "--prm-active-banks", ",".join(str(bank) for bank in _wave_banks(args)),
+    ]  # fmt: skip
+    if args.sequence_parallel:
+        argv.append("--sequence-parallel")
+    for flag, value in (
+        ("--prm-mount-layers", args.prm_mount_layers),
+        ("--prm-router-layer-idx", args.prm_router_layer_idx),
+        ("--prm-cutoff-layer-idx", args.prm_cutoff_layer_idx),
+    ):
+        if value is not None:
+            argv += [flag, str(value)]
+    return argv + passthrough
+
+
+def _add_prm_plugin_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    from miles_plugins.models.kimi_k3.model import add_prm_v6_args
+
+    add_prm_v6_args(parser)
+    return parser
+
+
+def _new_group_of(rank: int, rank_sets: list[tuple[int, ...]]) -> Any | None:
+    """Create every process group of ``rank_sets`` (all ranks must create all of them, in the same order) and
+    return the one ``rank`` belongs to."""
+    mine = None
+    for ranks in rank_sets:
+        group = dist.new_group(ranks=list(ranks))
+        if rank in ranks:
+            mine = group
+    return mine
+
+
+def _sharding_runtime(args: argparse.Namespace, world_size: int, expert_dp: int) -> dict[str, Any]:
+    """This rank's two-level bank layout and the groups its table communicates over."""
+    from miles_plugins.models.kimi_k3.prm_v6.sharding import TwoLevelShardingLayout
+
+    gpus_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+    layout = TwoLevelShardingLayout(
+        num_nodes=world_size // gpus_per_node,
+        ep_size=args.ep_size,
+        dp_size=expert_dp,
+        gpus_per_node=gpus_per_node,
+        wave_bank_ids=tuple(_wave_banks(args)),
+    )
+    rank = dist.get_rank()
+    stripe_sets = sorted({layout.stripe_group_ranks(r) for r in range(world_size)})
+    bank_sets = sorted({layout.bank_ep_group_ranks(r) for r in range(world_size)})
+    reduce_group = _new_group_of(rank, stripe_sets) if layout.stripe_width > 1 else None
+    bank_ep_group = _new_group_of(rank, bank_sets) if layout.nodes_per_ep_group > 1 else None
+    return {
+        "layout": layout,
+        "config_fields": {
+            "prm_sharding_layout": layout,
+            "prm_reduce_group": reduce_group,
+            "prm_bank_ep_group": bank_ep_group,
+            "prm_sparse_grad": args.sparse_grad,
+        },
+    }
+
+
+@contextlib.contextmanager
+def _hide_prm_modules_from_hf_load(model: nn.Module) -> Iterator[None]:
+    """mbridge maps every parameter to an HF weight, and the base checkpoint has no PRM-V6 weights."""
+    hidden = [(layer, layer.prm_module) for _, _, layer in resolve_prm_mounted_layers(model)]
+    for layer, _ in hidden:
+        layer.prm_module = None
+    try:
+        yield
+    finally:
+        for layer, prm_module in hidden:
+            layer.prm_module = prm_module
+
+
+def load_stage1_router_state(router: nn.Module, path: str) -> None:
+    """Load a fitted Hyb13Router. Its ``idf_weights`` buffer is empty until ``fit`` sizes it to the vocabulary,
+    so a new router's buffer takes the saved shape before the state loads."""
+    state = torch.load(path, map_location="cpu")
+    saved_idf = state.get("idf_weights")
+    if saved_idf is not None and saved_idf.shape != router.idf_weights.shape:
+        router.idf_weights = torch.empty_like(saved_idf, device=router.idf_weights.device)
+    router.load_state_dict(state)
+
+
+def _build_stage1_router(args: argparse.Namespace, config: Any, device: torch.device) -> Any | None:
+    from miles_plugins.models.kimi_k3.prm_v6.router_hyb13 import Hyb13Router
+
+    router = Hyb13Router(
+        hidden_size=config.hidden_size,
+        total_banks=config.prm_total_banks,
+        top_m=config.prm_top_m,
+        turn_window=config.prm_turn_window,
+    )
+    if args.prm_router_path:
+        load_stage1_router_state(router, args.prm_router_path)
+    elif args.random_init_for_smoke:
+        logger.warning("No --prm-router-path: random Stage-1 centroids (smoke run only).")
+        generator = torch.Generator().manual_seed(7)
+        router.centroids.copy_(F.normalize(torch.randn(router.centroids.shape, generator=generator), dim=-1))
+    elif args.fill_steps + args.polish_steps + args.stage2_benchmark_steps > 0:
+        raise SystemExit("CPT needs the fitted Stage-1 router: pass --prm-router-path")
+    else:
+        return None  # OPD replays the recorded bank ids
+    return router.to(device)
+
+
+def _build_data_streams(args: argparse.Namespace, config: PRMCPTConfig, tp_size: int) -> tuple[Any, Any]:
+    """CPT and OPD streams. Only the TP group's first rank reads; the corpus is sharded over the dense DP."""
+    from miles.backends.training_utils.parallel import get_parallel_state
+    from miles.utils.processing_utils import load_tokenizer
+
+    parallel_state = get_parallel_state()
+    reads = parallel_state.tp.rank == 0
+    dp_rank, dp_world = parallel_state.intra_dp.rank, parallel_state.intra_dp.size
+    cpt = opd = None
+    if reads and args.jsonl_data:
+        cpt = JSONLCPTStreamDataset(
+            args.jsonl_data,
+            tokenizer=load_tokenizer(args.tokenizer_path or args.hf_checkpoint, trust_remote_code=True),
+            seq_len=args.seq_len,
+            dp_rank=dp_rank,
+            dp_world_size=dp_world,
+            strict_schema=True,
+        )
+    elif reads and args.uint32_data_dir:
+        cpt = Uint32CPTStream(StreamingUint32MmapDataset(args.uint32_data_dir), args.seq_len, dp_rank, dp_world)
+    if reads and args.opd_replay_jsonl:
+        opd = OPDReplayJSONLDataset(
+            args.opd_replay_jsonl,
+            wave_banks=config.wave_banks,
+            dp_rank=dp_rank,
+            dp_world_size=dp_world,
+            max_seq_len=args.seq_len,
+            loop=True,
+        )
+    if tp_size > 1:
+        tp_group = parallel_state.tp.group
+        src = dist.get_global_rank(tp_group, 0)
+        has_cpt, has_opd = bool(args.jsonl_data or args.uint32_data_dir), bool(args.opd_replay_jsonl)
+        cpt = TPBroadcastStream(cpt, tp_group, src) if has_cpt else None
+        opd = TPBroadcastStream(opd, tp_group, src) if has_opd else None
+    return cpt, opd
+
+
+def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
+    """Build the real Kimi-K3.1 with PRM-V6 mounted and train the wave. Order matters: load the checkpoint,
+    then freeze, then convert the frozen backbone to Block-FP8, then check the kernels."""
+    if not torch.cuda.is_available():
+        raise SystemExit(
+            "the real Kimi-K3.1 path needs CUDA (Megatron, Transformer Engine); on a CPU host pass --synthetic-smoke"
+        )
+    if not args.hf_checkpoint:
+        raise SystemExit("--hf-checkpoint is required (with --random-init-for-smoke it supplies the config only)")
+    needs_cpt = args.fill_steps + args.polish_steps + args.stage2_benchmark_steps > 0
+    if needs_cpt and not (args.jsonl_data or args.uint32_data_dir):
+        raise SystemExit("CPT steps need --jsonl-data or --uint32-data-dir")
+    if args.opd_steps > 0 and not args.cpt_only and not args.opd_replay_jsonl:
+        raise SystemExit("OPD steps need --opd-replay-jsonl (or pass --cpt-only / --opd-steps 0)")
+    _apply_prm_env_guards(args)
+
+    from megatron.core.enums import ModelType
+    from megatron.training.training import get_model
+
+    from miles.backends.megatron_utils.checkpoint import _load_hf_weights_with_mbridge
+    from miles.backends.megatron_utils.initialize import init
+    from miles.backends.megatron_utils.model_provider import get_model_provider_func
+    from miles.backends.training_utils.parallel import get_parallel_state
+    from miles.utils.arguments import parse_args
+    from miles_plugins.kernels.frozen_block_fp8 import (
+        check_blackwell_accel_status,
+        quantize_frozen_backbone_to_block_fp8,
+    )
+    from miles_plugins.kernels.mxfp4_transpose_mxfp8 import set_require_native_blackwell_accel
+
+    world_size = int(os.environ["WORLD_SIZE"])
+    dense_dp, expert_dp, grad_accum = _parallel_layout(args, world_size)
+    sys.argv = [sys.argv[0], *_megatron_argv(args, dense_dp, grad_accum, passthrough)]
+    megatron_args = parse_args(add_custom_arguments=_add_prm_plugin_args, entry="train")
+    init(megatron_args)
+
+    runtime = _sharding_runtime(args, world_size, expert_dp)
+    _PRM_SPEC_RUNTIME.update(base_spec=megatron_args.backend.spec, config_fields=runtime["config_fields"])
+    with megatron_args.backend.mutable():
+        megatron_args.backend.spec = [THIS_MODULE, "get_prm_k31_spec"]
+        # no Megatron DDP: its gradient buffers are fixed at wrap time and would miss pre_attn unfrozen in Polish
+        (model,) = get_model(
+            get_model_provider_func(megatron_args, role="actor"), ModelType.encoder_or_decoder, wrap_with_ddp=False
+        )
+    if args.hidden_size is not None and args.hidden_size != model.config.hidden_size:
+        raise SystemExit(f"--hidden-size {args.hidden_size} != the built model's {model.config.hidden_size}")
+    if not args.random_init_for_smoke:
+        with _hide_prm_modules_from_hf_load(model):
+            _load_hf_weights_with_mbridge([model], megatron_args, args.hf_checkpoint)
+
+    device = next(model.parameters()).device
+    config = _config_from_args(
+        args,
+        hidden_size=model.config.hidden_size,
+        mounted_layers=list(model.config.prm_mount_layers),
+        grad_accum_steps=grad_accum,
+        opd_grad_accum_steps=grad_accum,
+        checkpoint_shard_bytes=None,
+        checkpoint_safety_margin_bytes=10 << 30,
+        local_shard_count=int(os.environ.get("LOCAL_WORLD_SIZE", "1")),
+        validate_fs=True,
+        pkm_grid_size=model.config.prm_pkm_grid_size,
+        pkm_heads=model.config.prm_pkm_heads,
+        # Waves 2-4 start from Wave 1's sealed, non-zero EMA: PRM is not a zero perturbation there
+        check_step0_identity=args.wave_id == 1 and not args.resume,
+        # each TP rank feeds its own sequence shard to a replicated table only when the table is not striped
+        ema_reduce_over_tp=args.sequence_parallel and runtime["layout"].stripe_width == 1,
+    )
+    apply_prm_stage_freeze(
+        model,
+        stage="fill" if config.wave_id == 1 else "wave2_4_cpt",
+        mount_layers=config.mounted_layers,
+        active_banks=config.wave_banks,
+    )
+    if args.block_fp8_backbone or os.environ.get("MILES_PRM_BLOCK_FP8_BACKBONE") == "1":
+        quantize_frozen_backbone_to_block_fp8(model)
+    set_require_native_blackwell_accel(args.require_native_blackwell_accel)
+    accel_status = check_blackwell_accel_status(device, require_native=args.require_native_blackwell_accel)
+    if not args.no_moe_recompute:
+        logger.info("MoE activation recompute follows the Megatron --recompute-* passthrough flags.")
+
+    coords = runtime["layout"].coords(dist.get_rank())
+    parallel_state = get_parallel_state()
+    adapter = PRMTokenModelAdapter(
+        model,
+        stage1_router=_build_stage1_router(args, model.config, device),
+        forward_fn=megatron_forward_logits,
+        vocab_parallel=args.tp_size > 1,
+        sequence_pad_multiple=args.tp_size if args.sequence_parallel else 1,
+    )
+    trainer = PRMCPTTrainer(
+        model=None,
+        adapter=adapter,
+        config=config,
+        tp_group=parallel_state.tp.group,
+        dp_group=parallel_state.intra_dp.group,
+        edp_group=parallel_state.edp.group,
+        device=device,
+        topology=ShardTopology(
+            world_size=world_size,
+            dp_rank=coords.dp_rank,
+            dp_world_size=expert_dp,
+            ep_rank=coords.ep_rank,
+            ep_size=args.ep_size,
+        ),
+        accel_status=accel_status,
+    )
+    cpt_data, opd_data = _build_data_streams(args, config, args.tp_size)
+    gpus_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
+    cluster = {
+        "num_nodes": world_size // gpus_per_node,
+        "gpus_per_node": gpus_per_node,
+        "gpu_type": accel_status["device_name"],
+    }
+    _run_trainer(trainer, args, cpt_data, opd_data, cluster=cluster)
+    dist.barrier()
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """torchrun entry point. Without ``--synthetic-smoke`` this builds the real Megatron Kimi-K3.1."""
+    args, passthrough = build_arg_parser().parse_known_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    if args.synthetic_smoke:
+        _main_synthetic(args, passthrough)
+    else:
+        _main_megatron(args, passthrough)
+
+
 if __name__ == "__main__":
-    main()
+    # Run the importable module, not ``__main__``: ``get_prm_k31_spec`` is resolved by module path and must see
+    # the same ``_PRM_SPEC_RUNTIME``.
+    from miles.backends.megatron_utils.prm_cpt_trainer import main as _canonical_main
+
+    _canonical_main()

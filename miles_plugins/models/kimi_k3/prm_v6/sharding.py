@@ -1,11 +1,13 @@
+import dataclasses
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .peer_swiglu import PeerSwiGLUMemoryTable
+from .peer_swiglu import PeerSwiGLUMemoryTable, RankShardLayout
 
 
 def snake_pair_banks(
@@ -268,3 +270,139 @@ class IntraNodeBankSharder(nn.Module):
 
         all_reduced_raw = torch.stack(partial_sums, dim=0).sum(dim=0)
         return all_reduced_raw, slot_counts
+
+
+class ShardCoords(NamedTuple):
+    """Where a global rank sits in a TwoLevelShardingLayout."""
+
+    dp_rank: int
+    ep_rank: int
+    node_in_group: int
+    stripe_rank: int
+
+
+@dataclasses.dataclass(frozen=True)
+class TwoLevelShardingLayout:
+    """Two-level placement of one wave's banks on ``num_nodes`` x ``gpus_per_node`` GPUs.
+
+    Ranks are numbered node by node, and each DP replica is one EP group of
+    ``ep_size`` consecutive ranks. Within an EP group:
+
+    - Level 1: whole banks are snake-paired across the group's nodes.
+    - Level 2: on each node, a bank's slots are striped over the group's GPUs of
+      that node by ``slot_id % stripe_width``.
+
+    An EP group smaller than a node (e.g. 1 node, ``EP=4, DP=2``) keeps all the
+    banks on its ``ep_size`` GPUs. Supported shapes include 24 nodes
+    (``EP=32, DP=6``), 8 nodes (``EP=32, DP=2``) and 1/2/4-node scale-downs.
+    """
+
+    num_nodes: int
+    ep_size: int
+    dp_size: int
+    gpus_per_node: int = 8
+    wave_bank_ids: tuple[int, ...] = tuple(range(64))
+    bank_frequencies: tuple[float, ...] | None = None
+    node_banks: tuple[tuple[int, ...], ...] = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.num_nodes * self.gpus_per_node != self.ep_size * self.dp_size:
+            raise ValueError(
+                f"num_nodes * gpus_per_node ({self.num_nodes} * {self.gpus_per_node}) must equal "
+                f"ep_size * dp_size ({self.ep_size} * {self.dp_size})"
+            )
+        large, small = max(self.ep_size, self.gpus_per_node), min(self.ep_size, self.gpus_per_node)
+        if large % small != 0:
+            raise ValueError(
+                f"ep_size ({self.ep_size}) must be a multiple or a divisor of gpus_per_node ({self.gpus_per_node})"
+            )
+        placement = snake_pair_banks(
+            self.wave_bank_ids,
+            bank_frequencies=self.bank_frequencies,
+            num_nodes=self.nodes_per_ep_group,
+        )
+        object.__setattr__(self, "node_banks", tuple(tuple(placement[n]) for n in range(self.nodes_per_ep_group)))
+
+    @property
+    def world_size(self) -> int:
+        return self.num_nodes * self.gpus_per_node
+
+    @property
+    def nodes_per_ep_group(self) -> int:
+        return max(1, self.ep_size // self.gpus_per_node)
+
+    @property
+    def stripe_width(self) -> int:
+        """Number of GPUs one bank's slots are striped over."""
+        return min(self.ep_size, self.gpus_per_node)
+
+    @property
+    def banks_per_node(self) -> int:
+        return len(self.wave_bank_ids) // self.nodes_per_ep_group
+
+    def coords(self, global_rank: int) -> ShardCoords:
+        if not 0 <= global_rank < self.world_size:
+            raise ValueError(f"global_rank {global_rank} outside [0, {self.world_size})")
+        dp_rank, ep_rank = divmod(global_rank, self.ep_size)
+        node_in_group, stripe_rank = divmod(ep_rank, self.stripe_width)
+        return ShardCoords(dp_rank=dp_rank, ep_rank=ep_rank, node_in_group=node_in_group, stripe_rank=stripe_rank)
+
+    def rank_shard(self, global_rank: int) -> RankShardLayout:
+        """Banks and slot stripe held by ``global_rank``."""
+        coords = self.coords(global_rank)
+        return RankShardLayout(
+            local_bank_ids=self.node_banks[coords.node_in_group],
+            local_world_size=self.stripe_width,
+            local_rank=coords.stripe_rank,
+            node_banks=self.node_banks,
+            node_in_group=coords.node_in_group,
+        )
+
+    def ep_group_ranks(self, dp_rank: int) -> tuple[int, ...]:
+        """Global ranks of one EP group; together they hold every wave bank once."""
+        return tuple(range(dp_rank * self.ep_size, (dp_rank + 1) * self.ep_size))
+
+    def stripe_group_ranks(self, global_rank: int) -> tuple[int, ...]:
+        """Global ranks that stripe the same banks as ``global_rank`` (its tp_slot_group)."""
+        first = global_rank - self.coords(global_rank).stripe_rank
+        return tuple(range(first, first + self.stripe_width))
+
+    def bank_ep_group_ranks(self, global_rank: int) -> tuple[int, ...]:
+        """Global ranks, one per node of the EP group in node order, with ``global_rank``'s slot stripe."""
+        coords = self.coords(global_rank)
+        first = coords.dp_rank * self.ep_size + coords.stripe_rank
+        return tuple(first + node * self.stripe_width for node in range(self.nodes_per_ep_group))
+
+    def owner_rank(self, dp_rank: int, bank_id: int, slot_id: int) -> int:
+        """Global rank in EP group ``dp_rank`` that holds ``(bank_id, slot_id)``."""
+        for node_in_group, banks in enumerate(self.node_banks):
+            if bank_id in banks:
+                ep_rank = node_in_group * self.stripe_width + slot_id % self.stripe_width
+                return dp_rank * self.ep_size + ep_rank
+        raise KeyError(f"Bank {bank_id} is not in this wave: {self.wave_bank_ids}")
+
+
+def build_rank_memory_table(
+    layout: TwoLevelShardingLayout,
+    global_rank: int,
+    total_banks: int,
+    slots_per_bank: int,
+    hidden_size: int,
+    reduce_group: object | None = None,
+    sparse_grad: bool = False,
+    bank_ep_group: object | None = None,
+) -> PeerSwiGLUMemoryTable:
+    """Build the PeerSwiGLUMemoryTable shard that ``global_rank`` holds under ``layout``.
+
+    ``reduce_group`` is the process group of ``layout.stripe_group_ranks(global_rank)`` and
+    ``bank_ep_group`` that of ``layout.bank_ep_group_ranks(global_rank)``.
+    """
+    return PeerSwiGLUMemoryTable(
+        total_banks=total_banks,
+        slots_per_bank=slots_per_bank,
+        hidden_size=hidden_size,
+        sharding_layout=layout.rank_shard(global_rank),
+        reduce_group=reduce_group,
+        sparse_grad=sparse_grad,
+        bank_ep_group=bank_ep_group,
+    )

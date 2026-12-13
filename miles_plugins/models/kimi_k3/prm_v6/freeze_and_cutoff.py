@@ -1,18 +1,34 @@
 import hashlib
+import re
 from collections.abc import Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .peer_swiglu import BlockAttnResCumulativeCap, PeerSwiGLUMemoryTable, PRMV6Layer
+from .peer_swiglu import BlockAttnResCumulativeCap, CausalMeanCenterer, PeerSwiGLUMemoryTable, PRMV6Layer
 from .pkm_lookahead import PKMLookaheadReader
+
+OPD_STAGES = frozenset({"wave1_opd", "wave2_4_opd"})
+PRE_ATTN_UNFROZEN_STAGES = frozenset({"wave1_polish", "wave1_opd"})
+VALID_STAGES = frozenset({"fill", "wave1_polish", "wave2_4_cpt"}) | OPD_STAGES
+
+# Transformer layer module path: real Megatron GPTModel ("decoder.layers.{l}") under any number of
+# wrappers (DDP: "module.decoder.layers.{l}", DDP + Float16Module: "module.module.decoder.layers.{l}")
+# or the isomorphic test model ("layers.{l}"). Anchored on both ends so nested "...layers.N" lists
+# inside a layer (e.g. expert stacks) never match.
+_LAYER_MODULE_RE = re.compile(r"^(?:module\.)*(?:decoder\.)?layers\.(\d+)$")
+# Leading wrapper prefixes; stripped from pre_attn digest keys so a seal does not depend on the wrapping.
+_WRAPPER_PREFIX_RE = re.compile(r"^(?:module\.)+")
+# Direct children of a layer that make up pre_attn. "self_attention_res_*" (BlockAttnRes) is not pre_attn.
+_PRE_ATTN_CHILDREN = ("self_attention", "input_layernorm", "pre_attn")
 
 
 def compute_param_sha256(param: torch.Tensor) -> str:
     """Compute deterministic SHA-256 hex digest of a tensor's data bytes."""
     data = param.detach().cpu().contiguous()
-    return hashlib.sha256(data.numpy().tobytes()).hexdigest()
+    # Hash the raw storage bytes: numpy has no bfloat16, which is what real Megatron params use.
+    return hashlib.sha256(data.reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
 def compute_model_frozen_params_sha256(model: nn.Module) -> dict[str, str]:
@@ -24,10 +40,119 @@ def compute_model_frozen_params_sha256(model: nn.Module) -> dict[str, str]:
     return hashes
 
 
-def configure_prm_v6_trainable_stage(
+def iter_transformer_layers(model: nn.Module) -> list[tuple[int, str, nn.Module]]:
+    """List (global_layer_idx, module_path, layer) for every transformer layer of the model.
+
+    Megatron layers carry a 1-based global ``layer_number`` (the ModuleList position is only the
+    stage-local index when PP > 1); layers without it use their ModuleList position.
+    """
+    layers: list[tuple[int, str, nn.Module]] = []
+    for path, module in model.named_modules():
+        match = _LAYER_MODULE_RE.match(path)
+        if match is None:
+            continue
+        layer_number = getattr(
+            module, "layer_number", None
+        )  # config-access-exempt: Megatron TransformerLayer has layer_number, the isomorphic test layer does not
+        layer_idx = int(match.group(1)) if layer_number is None else int(layer_number) - 1
+        layers.append((layer_idx, path, module))
+    return layers
+
+
+def _has_prm_module(layer: nn.Module) -> bool:
+    return (
+        getattr(layer, "prm_module", None) is not None
+    )  # config-access-exempt: generic nn.Module traversal inspects optional mounted prm_module
+
+
+def resolve_prm_mounted_layers(
+    model: nn.Module,
+    mount_layers: Sequence[int] | None = None,
+) -> list[tuple[int, str, nn.Module]]:
+    """Resolve the mounted PRM layers of this model (on this rank).
+
+    With ``mount_layers`` None, every layer that carries a ``prm_module`` is mounted. An explicit
+    ``mount_layers`` (93L / 16L / 4L layouts) selects exactly those global layer indices; a listed
+    layer that is present but has no ``prm_module`` is a configuration error. Listed layers absent
+    from the model are tolerated only when the model holds a strict subset of the layers (PP > 1).
+    """
+    layers = iter_transformer_layers(model)
+    if mount_layers is None:
+        return [entry for entry in layers if _has_prm_module(entry[2])]
+
+    wanted = {int(layer_idx) for layer_idx in mount_layers}
+    selected = [entry for entry in layers if entry[0] in wanted]
+    unmounted = sorted(entry[0] for entry in selected if not _has_prm_module(entry[2]))
+    if unmounted:
+        raise ValueError(f"mount_layers {unmounted} have no prm_module mounted in the model")
+    if not selected:
+        raise ValueError(f"None of mount_layers {sorted(wanted)} exist in the model")
+    return selected
+
+
+def _resolve_required_prm_mounted_layers(
+    model: nn.Module,
+    mount_layers: Sequence[int] | None,
+) -> list[tuple[int, str, nn.Module]]:
+    """:func:`resolve_prm_mounted_layers`, but auto-discovery that finds no mounted layer is an error.
+
+    Freezing or sealing over an empty layer list would be a silent no-op (no pre_attn unfrozen, an
+    empty digest map that every later seal check passes), so it is rejected here.
+    """
+    mounted = resolve_prm_mounted_layers(model, mount_layers)
+    if not mounted:
+        raise ValueError(
+            "No PRM-mounted transformer layer found in the model (mount_layers=None): no module path matches "
+            "'[module.]*[decoder.]layers.N' with a prm_module"
+        )
+    return mounted
+
+
+def _pre_attn_named_parameters(layer_path: str, layer: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    named: list[tuple[str, nn.Parameter]] = []
+    for child_name in _PRE_ATTN_CHILDREN:
+        child = getattr(
+            layer, child_name, None
+        )  # config-access-exempt: layer implementations expose optional pre_attn submodules
+        if isinstance(child, nn.Module):
+            named.extend((f"{layer_path}.{child_name}.{name}", param) for name, param in child.named_parameters())
+    return named
+
+
+def compute_pre_attn_sha256(model: nn.Module, mount_layers: Sequence[int] | None = None) -> dict[str, str]:
+    """SHA-256 digests of the pre_attn (self_attention + input_layernorm) parameters on mounted layers.
+
+    Keys are the ``named_parameters`` paths without leading ``module.`` wrapper prefixes, e.g.
+    ``decoder.layers.27.self_attention.q_a_proj.weight`` on a real Megatron GPTModel (bare, DDP-wrapped
+    or DDP + Float16Module-wrapped alike) or ``layers.2.self_attention.weight`` on the isomorphic test
+    model, so the same underlying model seals to the same map however it is wrapped.
+
+    Raises ValueError when ``mount_layers`` is None and the model has no mounted layer: an empty seal
+    would pass every later verification.
+    """
+    hashes: dict[str, str] = {}
+    for _, layer_path, layer in _resolve_required_prm_mounted_layers(model, mount_layers):
+        for name, param in _pre_attn_named_parameters(layer_path, layer):
+            canonical_name = _WRAPPER_PREFIX_RE.sub("", name)
+            if canonical_name in hashes:
+                raise ValueError(f"pre_attn parameter '{canonical_name}' is reachable through two wrapper paths")
+            hashes[canonical_name] = compute_param_sha256(param)
+    return hashes
+
+
+def _to_bank_set(active_banks: Sequence[int] | torch.Tensor | None) -> set[int] | None:
+    if active_banks is None:
+        return None
+    if isinstance(active_banks, torch.Tensor):
+        return {int(bank_id) for bank_id in active_banks.detach().cpu().view(-1).tolist()}
+    return {int(bank_id) for bank_id in active_banks}
+
+
+def apply_prm_stage_freeze(
     model: nn.Module,
     stage: str,
-    active_bank_ids: Sequence[int] | torch.Tensor | None = None,
+    mount_layers: Sequence[int] | None = None,
+    active_banks: Sequence[int] | torch.Tensor | None = None,
     freeze_mem_dense_opd: bool = False,
 ) -> None:
     """Configure trainable parameter subsets for PRM-V6 training stages.
@@ -49,61 +174,72 @@ def configure_prm_v6_trainable_stage(
         'wave2_4_opd':
             pre_attn frozen, active wave banks trainable.
             Dense reader trainable unless freeze_mem_dense_opd is True.
+
+    Both OPD stages also set ``freeze_ema = True`` on every CausalMeanCenterer so the EMA
+    statistics cannot drift during distillation. Other stages leave ``freeze_ema`` untouched.
+
+    Args:
+        mount_layers: global 0-based mounted layer indices; None means every layer with a prm_module
+            (ValueError when there is none, checked before any requires_grad is touched).
+        active_banks: bank IDs trained in the current wave; None means all banks.
     """
-    valid_stages = {"fill", "wave1_polish", "wave2_4_cpt", "wave1_opd", "wave2_4_opd"}
-    if stage not in valid_stages:
-        raise ValueError(f"Unknown PRM-V6 training stage '{stage}'. Expected one of {valid_stages}")
+    if stage not in VALID_STAGES:
+        raise ValueError(f"Unknown PRM-V6 training stage '{stage}'. Expected one of {sorted(VALID_STAGES)}")
+
+    active_set = _to_bank_set(active_banks)
+    mounted = _resolve_required_prm_mounted_layers(model, mount_layers)
 
     # 1. Start by freezing 100% of parameters
     for param in model.parameters():
         param.requires_grad = False
 
-    # Convert active_bank_ids to set of ints if given
-    active_set: set[int] | None = None
-    if active_bank_ids is not None:
-        if isinstance(active_bank_ids, torch.Tensor):
-            active_set = set(active_bank_ids.detach().cpu().view(-1).tolist())
-        else:
-            active_set = set(active_bank_ids)
-
     # 2. Configure PRM-V6 modules
-    dense_reader_trainable = stage in {"fill", "wave1_polish", "wave2_4_cpt"} or (
-        (stage in {"wave1_opd", "wave2_4_opd"}) and not freeze_mem_dense_opd
-    )
+    is_opd = stage in OPD_STAGES
+    dense_reader_trainable = not (is_opd and freeze_mem_dense_opd)
 
     for module in model.modules():
-        if isinstance(module, PKMLookaheadReader) and dense_reader_trainable:
-            for param in module.parameters():
-                param.requires_grad = True
-
+        if isinstance(module, PKMLookaheadReader):
+            if dense_reader_trainable:
+                for param in module.parameters():
+                    param.requires_grad = True
         elif isinstance(module, PeerSwiGLUMemoryTable):
-            for bank_idx, bank_table in enumerate(module.banks):
-                is_active = active_set is None or (bank_idx in active_set)
+            if active_set is not None:
+                unknown = sorted(bank_id for bank_id in active_set if not 0 <= bank_id < module.total_banks)
+                if unknown:
+                    raise ValueError(f"active_banks {unknown} out of range for a {module.total_banks}-bank table")
+            # A rank-sharded table holds only some banks: banks[i] is then global bank local_bank_ids[i].
+            held_bank_ids = getattr(
+                module, "local_bank_ids", range(len(module.banks))
+            )  # config-access-exempt: only rank-sharded tables declare local_bank_ids
+            for bank_id, bank_table in zip(held_bank_ids, module.banks, strict=True):
+                is_active = active_set is None or (bank_id in active_set)
                 bank_table.u.requires_grad = is_active
                 bank_table.v.requires_grad = is_active
+        elif isinstance(module, CausalMeanCenterer) and is_opd:
+            module.freeze_ema = True
 
-    # 3. Configure pre_attn unfreezing for wave1_polish and wave1_opd
-    unfreeze_pre_attn = stage in {"wave1_polish", "wave1_opd"}
-    if unfreeze_pre_attn:
-        # Unfreeze ONLY on mounted PRM layers
-        # Check layers that have an active PRMV6Layer attached
-        for module in model.modules():
-            # In IsomorphicKimiK31BlockAttnResModel or Megatron TransformerLayer
-            if (
-                getattr(module, "prm_module", None) is not None
-            ):  # config-access-exempt: generic nn.Module traversal inspects optional mounted prm_module
-                self_attn = getattr(
-                    module, "self_attention", None
-                )  # config-access-exempt: layer implementations expose optional self_attention submodule
-                if self_attn is not None:
-                    for param in self_attn.parameters():
-                        param.requires_grad = True
-                in_ln = getattr(
-                    module, "input_layernorm", None
-                )  # config-access-exempt: layer implementations expose optional input_layernorm submodule
-                if in_ln is not None:
-                    for param in in_ln.parameters():
-                        param.requires_grad = True
+    # 3. Unfreeze pre_attn ONLY on mounted PRM layers for wave1_polish and wave1_opd
+    if stage in PRE_ATTN_UNFROZEN_STAGES:
+        for _, layer_path, layer in mounted:
+            for _, param in _pre_attn_named_parameters(layer_path, layer):
+                param.requires_grad = True
+
+
+def configure_prm_v6_trainable_stage(
+    model: nn.Module,
+    stage: str,
+    active_bank_ids: Sequence[int] | torch.Tensor | None = None,
+    freeze_mem_dense_opd: bool = False,
+    mount_layers: Sequence[int] | None = None,
+) -> None:
+    """Established entry point of :func:`apply_prm_stage_freeze` (same stages and semantics)."""
+    apply_prm_stage_freeze(
+        model,
+        stage=stage,
+        mount_layers=mount_layers,
+        active_banks=active_bank_ids,
+        freeze_mem_dense_opd=freeze_mem_dense_opd,
+    )
 
 
 class IsomorphicLayer(nn.Module):
