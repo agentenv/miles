@@ -136,3 +136,63 @@ def test_rollout_kv_cache_dtype_defaults_to_the_platform_choice(
     validate_args(args)
 
     assert args.sglang_kv_cache_dtype == expected
+
+
+def _validate_args_namespace(**overrides: object) -> SimpleNamespace:
+    """What ``validate_args`` reads, as parsed against an SGLang whose ServerArgs has no ``enable_dp_attention``."""
+    fields: dict[str, object] = dict(
+        rollout_num_gpus_per_engine=8,
+        sglang_kv_cache_dtype="fp8_e4m3",
+        loss_type="policy_loss",
+        true_on_policy_mode=False,
+        recompute_logprobs_via_prefill=False,
+        sglang_dp_size=1,
+        sglang_attn_dp_size=1,
+        sglang_router_policy=None,
+        use_session_server=False,
+        sglang_router_ip=None,
+        router_dp_aware=False,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+class TestEnableDpAttentionRemovedUpstream:
+    """sgl-project/sglang@sglang-miles removed ``ServerArgs.enable_dp_attention`` (2026-12-12): attention DP is
+    ``attn_dp_size > 1`` there, and the namespace no longer carries ``sglang_enable_dp_attention``."""
+
+    @pytest.mark.parametrize(
+        ("fields", "expected"),
+        [
+            pytest.param(dict(sglang_enable_dp_attention=True), True, id="deprecated-flag-on"),
+            pytest.param(
+                dict(sglang_enable_dp_attention=False, sglang_attn_dp_size=8), False, id="deprecated-flag-wins"
+            ),
+            pytest.param(dict(sglang_attn_dp_size=8), True, id="attn-dp-size-fallback"),
+            pytest.param(dict(sglang_attn_dp_size=1), False, id="attn-dp-size-1"),
+            pytest.param(dict(sglang_attn_dp_size=None), False, id="attn-dp-size-none"),
+            pytest.param({}, False, id="neither-field"),
+        ],
+    )
+    def test_helper_reads_the_field_the_installed_sglang_has(self, fields, expected):
+        assert sglang_arguments._sglang_enable_dp_attention(SimpleNamespace(**fields)) is expected
+
+    def test_validate_args_passes_without_the_removed_field(self):
+        """The wheel-smoke failure: ``validate_args`` raised AttributeError on the missing field."""
+        args = _validate_args_namespace()
+
+        validate_args(args)
+
+        assert args.sglang_tp_size == 8
+        assert args.router_dp_aware is False
+
+    def test_attn_dp_size_stands_in_for_the_removed_flag(self):
+        args = _validate_args_namespace(sglang_dp_size=4, sglang_attn_dp_size=4)
+
+        validate_args(args)
+
+        assert args.router_dp_aware is True
+
+    def test_dp_size_without_attention_dp_is_still_rejected(self):
+        with pytest.raises(AssertionError):
+            validate_args(_validate_args_namespace(sglang_dp_size=4))

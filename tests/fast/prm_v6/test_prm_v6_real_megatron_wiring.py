@@ -29,7 +29,7 @@ from megatron.core.transformer.moe.moe_layer import MoELayer  # noqa: E402
 from megatron.core.transformer.transformer_config import TransformerConfig  # noqa: E402
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules  # noqa: E402
 
-from miles.data.jsonl_cpt_stream import JSONLCPTStreamDataset  # noqa: E402
+from miles.data.jsonl_cpt_stream import JSONLCPTStreamDataset, PackedCPTSample  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6 import (  # noqa: E402
     DEFAULT_PRM_MOUNT_LAYERS,
     CausalMeanCenterer,
@@ -42,8 +42,10 @@ from miles_plugins.models.kimi_k3.prm_v6 import (  # noqa: E402
     resolve_prm_mount_layers,
 )
 
+from miles_plugins.models.kimi_k3.prm_v6.init_rng import DEFAULT_PRM_INIT_SEED  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import RankShardLayout  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (  # noqa: E402
+    causal_anchor_end,
     commit_prm_centerer_emas,
     is_prm_bypass_disabled,
     prm_bypass_disabled,
@@ -126,13 +128,13 @@ def _config(enable_prm_v6: bool, shared_table: bool = True) -> TransformerConfig
     return config
 
 
-def _apply_prm_args(args, config) -> None:
+def _apply_prm_args(args, config, **backend_fields) -> None:
     """The PRM-V6 part of ``get_kimi_k3_spec``: everything else there needs a checkpoint and Transformer Engine."""
     spec_args = SimpleNamespace(
         context_parallel_size=1,
         allgather_cp=False,
         partial_experts_selection=None,
-        backend=SimpleNamespace(load=None),
+        backend=SimpleNamespace(load=None, **backend_fields),
         **vars(args),
     )
     stub = pytest.MonkeyPatch()
@@ -855,6 +857,136 @@ def test_tp_striped_table_needs_a_reduce_group_and_a_resolved_layout():
     assert len({id(table) for table in tables}) == len(MOUNT_LAYERS)
 
 
+class _FakeGroup:
+    """A process group as the table checks see it: its size and its global ranks."""
+
+    def __init__(self, ranks) -> None:
+        self.ranks = tuple(ranks)
+
+    def size(self) -> int:
+        return len(self.ranks)
+
+
+def _fake_group_ranks(monkeypatch) -> None:
+    monkeypatch.setattr(dist, "get_process_group_ranks", lambda group: list(group.ranks))
+
+
+def _tp_stack(tp_group, stripe_rank: int, width: int, reduce_group=None, **fields) -> _Stack:
+    """A model of one TP rank without sequence parallelism whose table stripe is ``stripe_rank`` of ``width``."""
+    stripe = RankShardLayout(local_bank_ids=tuple(range(TOTAL_BANKS)), local_world_size=width, local_rank=stripe_rank)
+    config_fields = dict(
+        sequence_parallel=False,
+        prm_sharding_layout=stripe,
+        prm_reduce_group=tp_group if reduce_group is None else reduce_group,
+        **fields,
+    )
+    return _Stack(enable_prm_v6=True, shared_table=False, sp_group=tp_group, config_fields=config_fields)
+
+
+def test_tp_ranks_build_bitwise_identical_dense_params_whatever_their_table_stripe(monkeypatch):
+    """PKM_GRID^2 = 36 slots over 8 stripes: ranks 0-3 hold 5 rows a bank, ranks 4-7 hold 4. The stripes'
+    initialization must not move any other parameter, so every TP rank builds the same Reader and backbone."""
+    _fake_group_ranks(monkeypatch)
+    tp_group = _FakeGroup(range(8))
+    assert {RankShardLayout((0,), 8, rank).num_local_slots(PKM_GRID**2) for rank in range(8)} == {4, 5}
+    states = []
+    for stripe_rank in range(8):
+        torch.manual_seed(0)
+        model = _tp_stack(tp_group, stripe_rank, width=8)
+        assert all(model.layers[i].prm_module.memory_table.reduce_group is tp_group for i in MOUNT_LAYERS)
+        states.append({name: t for name, t in model.state_dict().items() if ".memory_table." not in name})
+    assert any(".prm_module.reader." in name for name in states[0])
+    for state in states[1:]:
+        assert state.keys() == states[0].keys()
+        assert all(torch.equal(state[name], states[0][name]) for name in state), [
+            name for name in state if not torch.equal(state[name], states[0][name])
+        ]
+    # the mounted layers' Readers are keyed by their own layer index, and by the run's seed
+    readers = [states[0][f"layers.{i}.prm_module.reader.q_proj.weight"] for i in MOUNT_LAYERS]
+    assert not any(torch.equal(readers[0], other) for other in readers[1:])
+    torch.manual_seed(0)
+    reseeded = _tp_stack(tp_group, 0, width=8, prm_init_seed=DEFAULT_PRM_INIT_SEED + 1)
+    assert not torch.equal(reseeded.layers[MOUNT_LAYERS[0]].prm_module.reader.q_proj.weight, readers[0])
+
+
+def test_table_reduce_group_must_be_exactly_the_tp_group(monkeypatch):
+    _fake_group_ranks(monkeypatch)
+    tp_group = _FakeGroup([8, 9, 10, 11])
+    # the TP group itself (another object with the same ranks is the same group), with or without SP
+    model = _tp_stack(tp_group, 1, width=4, reduce_group=_FakeGroup([8, 9, 10, 11]))
+    assert not any(model.layers[i]._prm_gathers_sequence for i in MOUNT_LAYERS)
+    # same size, other ranks (a DP or EP group): the stripes would sum different tokens
+    for ranks in ([8, 9, 10, 12], [0, 8, 16, 24], [11, 10, 9, 8]):
+        with pytest.raises(ValueError, match="must be this layer's TP group"):
+            _tp_stack(tp_group, 1, width=4, reduce_group=_FakeGroup(ranks))
+    # no TP group at all, but a multi-rank reduce group
+    stripe = RankShardLayout(local_bank_ids=tuple(range(TOTAL_BANKS)), local_world_size=2, local_rank=0)
+    with pytest.raises(ValueError, match="no TP group"):
+        _Stack(
+            enable_prm_v6=True,
+            shared_table=False,
+            config_fields=dict(prm_sharding_layout=stripe, prm_reduce_group=_FakeGroup([0, 1])),
+        )
+    # a one-rank reduce group without a TP group is the unsharded table
+    whole = RankShardLayout(local_bank_ids=tuple(range(TOTAL_BANKS)))
+    _Stack(
+        enable_prm_v6=True,
+        shared_table=False,
+        config_fields=dict(prm_sharding_layout=whole, prm_reduce_group=_FakeGroup([0])),
+    )
+
+
+def test_resolved_mount_layers_are_reused(monkeypatch):
+    calls = []
+    resolve = layers.resolve_prm_mount_layers
+    monkeypatch.setattr(
+        layers, "resolve_prm_mount_layers", lambda value, num_layers: calls.append(value) or resolve(value, num_layers)
+    )
+    model = _Stack(enable_prm_v6=True)  # get_kimi_k3_spec resolved config.prm_mount_layers to a tuple
+    assert calls == [] and [i for i, layer in enumerate(model.layers) if layer.prm_module is not None] == list(
+        MOUNT_LAYERS
+    )
+    raw = _Stack(enable_prm_v6=True, config_fields=dict(prm_mount_layers="4,7"))  # a raw spelling still resolves
+    assert calls and [i for i, layer in enumerate(raw.layers) if layer.prm_module is not None] == [4, 7]
+
+
+def test_cutoff_layer_detaches_the_snapshot_bank_without_making_it_a_grad_leaf():
+    _, prm = _models()
+    cutoff = prm.layers[CUTOFF_LAYER]
+    seen = {}
+    forward_layer = cutoff._forward_layer
+
+    def spy(hidden_states, context, **kwargs):
+        seen.update(hidden_states=hidden_states, context=context)
+        return forward_layer(hidden_states, context, **kwargs)
+
+    cutoff._forward_layer = spy
+    with prm_microbatch_context(_context(prm)):
+        _loss(prm(_input_ids())).backward()
+    assert seen["hidden_states"].grad_fn is None and seen["hidden_states"].requires_grad
+    assert seen["context"] is not None and seen["context"].shape[-2] > 0
+    assert seen["context"].grad_fn is None and not seen["context"].requires_grad
+
+
+def test_prm_v6_rejects_full_recompute_and_records_the_run_seed():
+    check = kimi_model.check_frozen_expert_config
+    with pytest.raises(AssertionError, match="recompute-granularity full"):
+        check(SimpleNamespace(recompute_granularity="full"), mxfp4_experts=False, enable_prm_v6=True)
+    for granularity in ("selective", None):
+        check(SimpleNamespace(recompute_granularity=granularity), mxfp4_experts=False, enable_prm_v6=True)
+    check(SimpleNamespace(recompute_granularity="full"), mxfp4_experts=True, enable_prm_v6=False)  # PRM off
+
+    full_recompute = _config(enable_prm_v6=False)
+    full_recompute.recompute_granularity = "full"
+    with pytest.raises(AssertionError, match="outside prm_microbatch_context"):
+        _apply_prm_args(SimpleNamespace(enable_prm_v6=True, prm_mount_layers="4,7"), full_recompute)
+
+    assert _config(enable_prm_v6=True).prm_init_seed == DEFAULT_PRM_INIT_SEED  # args without a seed
+    seeded = _config(enable_prm_v6=False)
+    _apply_prm_args(SimpleNamespace(enable_prm_v6=True, prm_mount_layers="4,7"), seeded, seed=4321)
+    assert seeded.prm_init_seed == 4321
+
+
 # ---- MoE experts: PRM-V6 mode with the global layer index -------------------------------------------------------
 
 
@@ -1119,10 +1251,17 @@ def test_packed_cpt_samples_drive_the_real_layers_end_to_end(tmp_path, dtype, ba
             padded = sample.num_real_tokens < CPT_SEQ
             assert len(segments) == len(sample.doc_boundaries) + int(padded)
             assert [(start, end) for _, start, end in segments[: len(sample.doc_boundaries)]] == sample.doc_boundaries
-            # every turn's tokens are active, each turn on one bank set
-            for start, end in sample.turn_spans:
-                assert ctx.prm_active_mask[start:end, row].all()
-                assert (ctx.active_bank_ids[start:end, row] == ctx.active_bank_ids[start, row]).all()
+            # each turn is active from its causal anchor on, on one bank set, and off before it
+            all_segments = ctx.document_segments(CPT_SEQ, len(rows))
+            for (seg_row, doc_start, _), spans in zip(all_segments, ctx.turn_spans, strict=True):
+                if seg_row != row:
+                    continue
+                for turn_start, turn_end, anchor_end in spans:
+                    start, end, anchor = doc_start + turn_start, doc_start + turn_end, doc_start + anchor_end
+                    assert start < anchor < end
+                    assert not ctx.prm_active_mask[start:anchor, row].any()
+                    assert ctx.prm_active_mask[anchor:end, row].all()
+                    assert (ctx.active_bank_ids[anchor:end, row] == ctx.active_bank_ids[anchor, row]).all()
             for start, end in _off_ranges(sample):
                 assert not ctx.prm_active_mask[start:end, row].any()
                 for layer_idx in MOUNT_LAYERS:
@@ -1153,9 +1292,17 @@ def test_from_packed_sample_layout_and_overrides(tmp_path):
     rebuilt = [
         (start + doc_start, end + doc_start)
         for (_, doc_start, _), spans in zip(segments, ctx.turn_spans, strict=True)
-        for start, end in spans
+        for start, end, _ in spans
     ]
     assert rebuilt == padded.turn_spans
+    # every span carries its causal anchor: a leading window of the (fully supervised) CPT turn
+    for (_, doc_start, _), spans, sys_len in zip(segments, ctx.turn_spans, ctx.system_prefix_lens, strict=True):
+        for start, end, anchor in spans:
+            content_start = max(start, sys_len)
+            assert (
+                anchor == causal_anchor_end(padded.loss_mask, doc_start + content_start, doc_start + end) - doc_start
+            )
+            assert content_start < anchor <= end
     assert ctx.system_prefix_lens[:-1] == padded.sys_lens
     assert torch.equal(ctx.token_ids[:, 0], padded.input_ids)
 
@@ -1178,3 +1325,81 @@ def test_from_packed_sample_layout_and_overrides(tmp_path):
         short = copy.copy(padded)
         short.input_ids = padded.input_ids[:-1]
         PRMMicrobatchContext.from_packed_sample(prm.config, [padded, short], stage1_router=_router())
+
+
+# ---- causal Stage-1 anchors of packed samples ---------------------------------------------------------------------
+
+
+def test_causal_anchor_end_prompt_prefix_and_cpt_window():
+    ones = torch.ones(5000)
+    assert causal_anchor_end(ones, 10, 4010) == 10 + 256  # long CPT turn: the window is capped
+    assert causal_anchor_end(ones, 10, 110) == 10 + 12  # len // 8
+    assert causal_anchor_end(ones, 10, 13) == 11  # at least one anchor token
+    prompt = torch.ones(40)
+    prompt[5:12] = 0.0  # prompt tokens, then the supervised answer
+    assert causal_anchor_end(prompt, 5, 30) == 12
+    unsupervised = torch.zeros(40)
+    assert causal_anchor_end(unsupervised, 5, 30) == 30  # nothing supervised after the prompt: nothing active
+    assert causal_anchor_end(ones, 30, 30) == 30 and causal_anchor_end(ones, 31, 30) == 30  # no content
+
+
+def _chat_packed_sample() -> PackedCPTSample:
+    """Two documents and padding: a chat document whose second turn is prompt + answer, and a text document."""
+    seq_len, real = 40, 36
+    loss_mask = torch.ones(seq_len)
+    loss_mask[4:9] = 0.0  # the prompt of turn (4, 16)
+    loss_mask[30:36] = 0.0  # a turn with no supervised token
+    loss_mask[real:] = 0.0
+    prm_active = torch.ones(seq_len, dtype=torch.bool)
+    prm_active[:4] = False  # [System + Tools] of document 0
+    prm_active[real:] = False
+    return PackedCPTSample(
+        input_ids=torch.arange(seq_len) % (VOCAB - 2),
+        labels=torch.full((seq_len,), -100),
+        loss_mask=loss_mask,
+        position_ids=torch.zeros(seq_len, dtype=torch.long),
+        cu_seqlens=torch.tensor([0, 24, real], dtype=torch.int32),
+        doc_boundaries=[(0, 24), (24, real)],
+        prm_active_mask=prm_active,
+        turn_spans=[(4, 16), (16, 24), (24, 30), (30, 36)],
+        doc_hashes=[0, 1],
+        doc_indices=[0, 1],
+        sys_lens=[4, 0],
+        num_real_tokens=real,
+    )
+
+
+def _route_packed(sample: PackedCPTSample, hidden: torch.Tensor) -> PRMMicrobatchContext:
+    config = SimpleNamespace(
+        prm_mount_layers=MOUNT_LAYERS,
+        prm_router_layer_idx=ROUTER_LAYER,
+        prm_cutoff_layer_idx=None,
+        prm_active_banks=None,
+    )
+    ctx = PRMMicrobatchContext.from_packed_sample(config, sample, stage1_router=_router())
+    ctx.maybe_route(ROUTER_LAYER, hidden)
+    return ctx
+
+
+def test_from_packed_sample_routes_every_turn_from_its_past_only():
+    sample = _chat_packed_sample()
+    hidden = torch.randn(40, 1, HIDDEN, generator=torch.Generator().manual_seed(3))
+    ctx = _route_packed(sample, hidden)
+    # doc-relative (turn_start, turn_end, anchor_end): the prompt anchors the answer, a CPT turn its first tokens
+    assert ctx.turn_spans == [[(4, 16, 9), (16, 24, 17)], [(0, 6, 1), (6, 12, 12)], []]
+    expected = torch.zeros(40, dtype=torch.bool)
+    for start, end in ((9, 16), (17, 24), (25, 30)):
+        expected[start:end] = True
+    assert torch.equal(ctx.prm_active_mask[:, 0], expected)
+
+    # no future leak: rewriting any turn from its anchor on changes no bank id and no mask bit anywhere
+    for anchor, end in ((9, 16), (17, 24), (25, 30), (36, 36)):
+        future = hidden.clone()
+        future[anchor:end] = 50.0 * torch.randn(end - anchor, 1, HIDDEN)
+        rerouted = _route_packed(sample, future)
+        assert torch.equal(rerouted.active_bank_ids, ctx.active_bank_ids)
+        assert torch.equal(rerouted.prm_active_mask, ctx.prm_active_mask)
+    # while the anchor is what routes the turn
+    anchored = hidden.clone()
+    anchored[4:9] = 50.0 * torch.randn(5, 1, HIDDEN, generator=torch.Generator().manual_seed(4))
+    assert not torch.equal(_route_packed(sample, anchored).active_bank_ids[9:16], ctx.active_bank_ids[9:16])

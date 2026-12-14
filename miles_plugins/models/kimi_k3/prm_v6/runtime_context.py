@@ -40,6 +40,11 @@ if TYPE_CHECKING:
 DEFAULT_PRM_MOUNT_LAYERS = (27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75, 79, 83, 87)
 DEFAULT_PRM_ROUTER_LAYER_IDX = 2
 LOOKAHEAD_DELTA = 2
+# A plain-text (CPT) turn has no prompt / response split: Stage-1 routes it from its first
+# ``min(CPT_ANCHOR_MAX_TOKENS, len // CPT_ANCHOR_LEN_DIVISOR)`` content tokens (at least one), and only the tokens after
+# that anchor are PRM-active, so no token's bank ids are pooled from itself or a later token.
+CPT_ANCHOR_MAX_TOKENS = 256
+CPT_ANCHOR_LEN_DIVISOR = 8
 
 TurnSpan = tuple[int, ...]
 
@@ -178,8 +183,10 @@ class PRMMicrobatchContext:
         sequence of ``B`` samples the batch rows of ``[S, B, H]``.
 
         Every packed segment (a whole document, or the piece of one a sample boundary cut) is one document here,
-        with its turn spans and ``[System + Tools]`` length relative to its first token. Tail padding is one more
-        document with no turn and PRM off. ``cutoff_layer_idx`` left out keeps the config's.
+        with its turn spans and ``[System + Tools]`` length relative to its first token. Each turn span is a causal
+        ``(turn_start, turn_end, anchor_end)``: Stage-1 pools only ``[content_start, anchor_end)`` and only
+        ``[anchor_end, turn_end)`` is PRM-active (see :func:`causal_anchor_end`). Tail padding is one more document
+        with no turn and PRM off. ``cutoff_layer_idx`` left out keeps the config's.
         """
         samples = (
             # config-access-exempt: duck-types one PackedCPTSample against a sequence without importing miles.data
@@ -357,12 +364,38 @@ class PRMMicrobatchContext:
         return self.mount_layers - self.activated_layers
 
 
+def causal_anchor_end(loss_mask: torch.Tensor, content_start: int, turn_end: int) -> int:
+    """Where the Stage-1 anchor of a turn whose content is ``[content_start, turn_end)`` ends.
+
+    The router pools ``[content_start, anchor_end)`` and only ``[anchor_end, turn_end)`` is PRM-active, so a token
+    never reads bank ids pooled from itself or a later token (the inference sampler routes the same way: from the
+    context before the tokens it generates).
+
+    - A turn whose content opens with unsupervised tokens (``loss_mask == 0``, a prompt) followed by supervised ones:
+      the anchor is the prompt, up to the first supervised token.
+    - Otherwise (plain CPT text, supervised from its first content token): a leading window of
+      ``min(CPT_ANCHOR_MAX_TOKENS, max(1, len // CPT_ANCHOR_LEN_DIVISOR))`` tokens.
+
+    A turn without content, or without any supervised token after its prompt, ends its anchor at ``turn_end``: no
+    token of it is PRM-active.
+    """
+    if content_start >= turn_end:
+        return turn_end
+    supervised = loss_mask[content_start:turn_end] > 0
+    if not bool(supervised[0]):
+        first_supervised = supervised.nonzero(as_tuple=False)
+        return turn_end if first_supervised.numel() == 0 else content_start + int(first_supervised[0, 0])
+    window = min(CPT_ANCHOR_MAX_TOKENS, max(1, (turn_end - content_start) // CPT_ANCHOR_LEN_DIVISOR))
+    return min(turn_end, content_start + window)
+
+
 def _packed_sample_documents(
     sample: "PackedCPTSample",
-) -> tuple[list[int], list[list[tuple[int, int]]], list[int]]:
+) -> tuple[list[int], list[list[tuple[int, int, int]]], list[int]]:
     """``(document offsets tiling [0, seq_len], turn spans per document, [System + Tools] length per document)``
-    of one packed sample, the spans relative to their document. Tail padding is a last document without turns
-    whose whole length is prefix, so it is neither pooled nor PRM-active."""
+    of one packed sample, the spans ``(turn_start, turn_end, anchor_end)`` relative to their document with the
+    causal anchor of :func:`causal_anchor_end`. Tail padding is a last document without turns whose whole length
+    is prefix, so it is neither pooled nor PRM-active."""
     seq_len = int(sample.input_ids.shape[0])
     bounds = [(int(start), int(end)) for start, end in sample.doc_boundaries]
     offsets = [int(offset) for offset in sample.cu_seqlens.tolist()]
@@ -376,16 +409,19 @@ def _packed_sample_documents(
     if len(sample.sys_lens) != len(bounds):
         raise ValueError(f"packed sample: {len(sample.sys_lens)} sys_lens for {len(bounds)} segments")
 
-    spans: list[list[tuple[int, int]]] = [[] for _ in bounds]
+    sys_lens = [min(int(sys_len), end - start) for sys_len, (start, end) in zip(sample.sys_lens, bounds, strict=True)]
+    spans: list[list[tuple[int, int, int]]] = [[] for _ in bounds]
     doc_idx = 0
     for turn_start, turn_end in sample.turn_spans:  # pack-global, in sequence order
+        turn_start, turn_end = int(turn_start), int(turn_end)
         while doc_idx < len(bounds) and turn_start >= bounds[doc_idx][1]:
             doc_idx += 1
         if doc_idx == len(bounds) or not bounds[doc_idx][0] <= turn_start < turn_end <= bounds[doc_idx][1]:
             raise ValueError(f"packed sample: turn span {(turn_start, turn_end)} is not inside one of {bounds}")
         doc_start = bounds[doc_idx][0]
-        spans[doc_idx].append((int(turn_start) - doc_start, int(turn_end) - doc_start))
-    sys_lens = [min(int(sys_len), end - start) for sys_len, (start, end) in zip(sample.sys_lens, bounds, strict=True)]
+        content_start = max(turn_start, doc_start + sys_lens[doc_idx])
+        anchor_end = causal_anchor_end(sample.loss_mask, content_start, turn_end)
+        spans[doc_idx].append((turn_start - doc_start, turn_end - doc_start, anchor_end - doc_start))
 
     if sample.prm_active_mask[fill:].any():
         raise ValueError("packed sample: prm_active_mask is set on padding")

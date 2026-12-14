@@ -351,7 +351,8 @@ def get_mxfp4_kernel_backend_info(device: torch.device | str | None = None) -> d
 
     ``self_test`` holds the startup self-tests the device's native backends have run so far (``ok``, ``reason``,
     ``forward_cosine``, ``dx_cosine``, ``rows``), by backend; one runs before a backend's first GEMM on a CUDA
-    device, not here. A backend that failed is skipped: ``backend`` is the next one, ``self_test_failed`` names it.
+    device (or in ``run_mxfp4_startup_self_tests``), not here: the report changes once they ran, so read it again
+    rather than keep a copy from startup. A backend that failed is skipped: ``backend`` is the next one, ``self_test_failed`` names it.
     """
     if device is None:
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -808,6 +809,25 @@ def _startup_self_test(device_name: str, backend: str, device: torch.device) -> 
                 result["reason"],
             )
     return result
+
+
+def run_mxfp4_startup_self_tests(device: torch.device | str | None = None) -> dict:
+    """Run now the startup self-tests the first frozen-expert GEMMs on ``device`` would run, and return the
+    backend info that reports them (``get_mxfp4_kernel_backend_info``).
+
+    A startup check calls this before the model is loaded: a native backend whose self-test fails is then known
+    (and, under the strict check, refused) minutes earlier than at the first expert GEMM of the first training
+    step. Follows the order of a GEMM whose dimensions fit the 32-element tiles: the device's backend first, then
+    ``torch._scaled_mm`` only if that one failed. Off CUDA nothing runs. A self-test already run is not repeated.
+    """
+    info = get_mxfp4_kernel_backend_info(device)
+    if info["device_type"] != "cuda":
+        return info
+    tensor_device = torch.device(info["device"] if device is None else device)
+    for backend in _native_candidates(info, tile_shapes_ok=True):
+        if _startup_self_test(info["device"], backend, tensor_device)["ok"] or info["require_native"]:
+            break  # the backend the GEMMs will use, or a failure the strict check does not look past
+    return get_mxfp4_kernel_backend_info(device)
 
 
 def _w4a8_forward_2d(x_2d: torch.Tensor, packed_rows: torch.Tensor, group_size: int) -> torch.Tensor:

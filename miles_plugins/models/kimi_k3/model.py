@@ -18,6 +18,7 @@ from .mxfp4_experts import (
 )
 from .ops import situ_and_mul
 from .permute import load_slot_layout
+from .prm_v6.init_rng import DEFAULT_PRM_INIT_SEED
 from .prm_v6.runtime_context import DEFAULT_PRM_ROUTER_LAYER_IDX, parse_int_list, resolve_prm_mount_layers
 from .split_moe import partial_experts_spec
 from .stage_recompute import apply_stage_recompute
@@ -128,6 +129,15 @@ def check_frozen_expert_config(config, *, mxfp4_experts: bool, enable_prm_v6: bo
             f"--enable-prm-v6 needs pipeline_model_parallel_size == 1, got {pp_size}: the layers before the cutoff "
             "run under no_grad, and a PP stage made only of them sends activations without a graph"
         )
+        recompute_granularity = getattr(  # config-access-exempt: test configs omit it
+            config, "recompute_granularity", None
+        )
+        assert recompute_granularity != "full", (
+            "--enable-prm-v6 cannot run with --recompute-granularity full: block recompute re-runs whole layers in "
+            "backward, outside prm_microbatch_context (the mounted layers find no PRM context or lookahead "
+            "residual) and records every mounted layer's centering EMA statistics a second time; use selective "
+            "recompute or none"
+        )
 
 
 def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text_config=None):
@@ -212,6 +222,11 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
         config.freeze_mem_dense_opd = getattr(
             args, "freeze_mem_dense_opd", False
         )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        # the base seed of the deterministic, shard-independent PRM-V6 parameter init: the run's --seed
+        backend_args = getattr(args, "backend", None)  # config-access-exempt: spec-only test args omit it
+        config.prm_init_seed = getattr(  # config-access-exempt: spec-only test args omit the seed
+            backend_args, "seed", DEFAULT_PRM_INIT_SEED
+        )
 
     block_spec = build_kimi_k3_spec(
         config,

@@ -286,6 +286,7 @@ class IsomorphicLayer(nn.Module):
                 memory_table=shared_memory_table,
                 block_cap=shared_block_cap,
                 block_size=block_size,
+                layer_idx=layer_idx,
             )
         else:
             self.prm_module = None

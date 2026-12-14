@@ -3,17 +3,23 @@
 
 Supports one independent snapshot per sparse-shard rank on node-local NVMe, with the
 dataloader cursor and parallel topology persisted next to each shard.
+
+Every save carries a ``save_seq`` that only grows within a rank directory, and the trainer's ``phase``. A
+snapshot is identified by ``(step, phase, save_seq)``: two saves at the same step (the last Fill / Polish step
+and the ``export_done`` snapshot that follows it) are different snapshots, and all ranks must resume from the
+same one.
 """
 
 import hashlib
 import json
 import logging
 import os
+import pickle
 import shutil
 import sys
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -75,6 +81,7 @@ def _get_fs_type(path: str) -> str | None:
 
 
 DATA_FILE = "checkpoint.pt"
+DATA_TMP_FILE = DATA_FILE + ".tmp"
 META_FILE = "meta.json"
 TRAINER_STATE_FILE = "trainer_state.json"
 LATEST_FILE = "LATEST.json"
@@ -189,6 +196,27 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def _load_state_dict(data_path: str) -> dict[str, Any]:
+    """Load a ``checkpoint.pt`` whose SHA-256 the caller verified against the slot's ``meta.json``.
+
+    Checkpoints hold tensors and plain containers only and load under ``weights_only=True`` (the default from
+    PyTorch 2.6). One written before the OPD reservoirs became tensors pickles numpy arrays, which that mode
+    refuses: such a file, written by this trainer to this rank's own disk, is loaded once more without it.
+    """
+    with open(data_path, "rb") as f:
+        try:
+            state_dict = torch.load(f, map_location="cpu", weights_only=True)
+        except pickle.UnpicklingError as exc:
+            logger.warning(
+                f"{data_path} does not load with weights_only=True ({str(exc).splitlines()[0]}); it predates the "
+                "tensor-only checkpoint format, loading it as a trusted local file."
+            )
+            f.seek(0)
+            state_dict = torch.load(f, map_location="cpu", weights_only=False)
+        _drop_page_cache(f.fileno())
+    return state_dict
+
+
 def _intact_slot_meta(slot_dir: str) -> dict[str, Any] | None:
     """Return ``meta.json`` if the slot's data (and trainer state, when recorded) verify."""
     meta_path = os.path.join(slot_dir, META_FILE)
@@ -209,45 +237,100 @@ def _intact_slot_meta(slot_dir: str) -> dict[str, Any] | None:
         return None
 
 
-def intact_steps(rank_dir: str) -> dict[int, str]:
-    """Map each fully verified step in ``rank_dir`` to the slot directory holding it."""
-    steps: dict[int, str] = {}
-    for slot_name in (*_SINGLE_RANK_SLOTS, *_PER_RANK_SLOTS):
-        slot_dir = os.path.join(rank_dir, slot_name)
-        if not os.path.isdir(slot_dir):
-            continue
+class SnapshotKey(NamedTuple):
+    """Identity of one save. Metas written before ``save_seq`` existed read as ``phase=""``, ``save_seq=0``."""
+
+    step: int
+    phase: str
+    save_seq: int
+
+    @classmethod
+    def from_meta(cls, meta: dict[str, Any]) -> "SnapshotKey":
+        return cls(step=int(meta["step"]), phase=str(meta.get("phase") or ""), save_seq=int(meta.get("save_seq") or 0))
+
+    def recency(self) -> tuple[int, int, str]:
+        """Sort key, newest last: ``save_seq`` is the write order; the step orders metas that predate it."""
+        return (self.save_seq, self.step, self.phase)
+
+
+def _raw_save_seq(path: str) -> int:
+    """``save_seq`` recorded in a ``meta.json`` / ``LATEST.json``, 0 when the file is absent or unreadable."""
+    try:
+        return int(_read_json(path).get("save_seq") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def _slot_dirs(rank_dir: str) -> list[str]:
+    candidates = (os.path.join(rank_dir, name) for name in (*_SINGLE_RANK_SLOTS, *_PER_RANK_SLOTS))
+    return [slot_dir for slot_dir in candidates if os.path.isdir(slot_dir)]
+
+
+def intact_snapshots(rank_dir: str) -> dict[SnapshotKey, str]:
+    """Map each fully verified snapshot in ``rank_dir`` to the slot directory holding it."""
+    snapshots: dict[SnapshotKey, str] = {}
+    for slot_dir in _slot_dirs(rank_dir):
         meta = _intact_slot_meta(slot_dir)
         if meta is not None:
-            steps[int(meta["step"])] = slot_dir
-    return steps
+            snapshots[SnapshotKey.from_meta(meta)] = slot_dir
+    return snapshots
+
+
+def intact_steps(rank_dir: str) -> dict[int, str]:
+    """Map each fully verified step in ``rank_dir`` to the slot directory holding it (the newer save when both
+    slots hold the same step)."""
+    snapshots = intact_snapshots(rank_dir)
+    return {key.step: snapshots[key] for key in sorted(snapshots, key=SnapshotKey.recency)}
+
+
+def _newest(common: set[SnapshotKey]) -> SnapshotKey | None:
+    return max(common, key=SnapshotKey.recency) if common else None
+
+
+def find_common_consistent_snapshot(rank_dirs: Iterable[str]) -> SnapshotKey | None:
+    """Newest ``(step, phase, save_seq)`` that every rank directory holds as an intact snapshot, else None.
+
+    A rank interrupted while writing save N still has save N-1 in its other slot, so the cluster resumes from the
+    newest snapshot all shards agree on instead of each rank's latest. Agreeing on the step alone is not enough:
+    one rank's ``fill`` snapshot and another's ``export_done`` snapshot of the same step would restore different
+    phases, and the ranks would then run different collectives.
+    """
+    common: set[SnapshotKey] | None = None
+    for rank_dir in rank_dirs:
+        snapshots = set(intact_snapshots(rank_dir))
+        common = snapshots if common is None else common & snapshots
+        if not common:
+            return None
+    return _newest(common or set())
 
 
 def find_common_consistent_step(rank_dirs: Iterable[str]) -> int | None:
-    """Largest step that every rank directory holds as an intact snapshot, else None.
+    """Step of :func:`find_common_consistent_snapshot`, else None."""
+    snapshot = find_common_consistent_snapshot(rank_dirs)
+    return None if snapshot is None else snapshot.step
 
-    A rank interrupted while writing step N still has step N-1 in its other slot, so the
-    cluster resumes from the newest step all shards agree on instead of each rank's latest.
-    """
-    common: set[int] | None = None
-    for rank_dir in rank_dirs:
-        steps = set(intact_steps(rank_dir))
-        common = steps if common is None else common & steps
-        if not common:
-            return None
-    return max(common) if common else None
+
+def find_common_consistent_snapshot_across_ranks(
+    checkpointer: "DualSlotNVMeCheckpointer", group: dist.ProcessGroup | None = None
+) -> SnapshotKey | None:
+    """Distributed variant for node-local NVMe: ranks exchange their intact ``(step, phase, save_seq)`` sets and
+    every rank gets the newest snapshot all of them hold. Pass it to ``load_resume_state(snapshot=...)``."""
+    local = sorted(intact_snapshots(checkpointer.rank_dir))
+    if not (dist.is_available() and dist.is_initialized()):
+        return _newest(set(local))
+    gathered: list[list[tuple[int, str, int]] | None] = [None] * dist.get_world_size(group)
+    dist.all_gather_object(gathered, [tuple(key) for key in local], group=group)
+    common = set.intersection(*({SnapshotKey(*key) for key in keys or []} for keys in gathered))
+    return _newest(common)
 
 
 def find_common_consistent_step_across_ranks(
     checkpointer: "DualSlotNVMeCheckpointer", group: dist.ProcessGroup | None = None
 ) -> int | None:
-    """Distributed variant for node-local NVMe: ranks exchange their intact step sets."""
-    local_steps = sorted(intact_steps(checkpointer.rank_dir))
-    if not (dist.is_available() and dist.is_initialized()):
-        return max(local_steps) if local_steps else None
-    gathered: list[list[int] | None] = [None] * dist.get_world_size(group)
-    dist.all_gather_object(gathered, local_steps, group=group)
-    common = set.intersection(*(set(steps or []) for steps in gathered))
-    return max(common) if common else None
+    """Step of :func:`find_common_consistent_snapshot_across_ranks` (the intersection is over
+    ``(step, phase, save_seq)``, never over the step alone), else None."""
+    snapshot = find_common_consistent_snapshot_across_ranks(checkpointer, group)
+    return None if snapshot is None else snapshot.step
 
 
 class DualSlotNVMeCheckpointer:
@@ -300,22 +383,35 @@ class DualSlotNVMeCheckpointer:
         self.rank_dir = self.ckpt_dir if rank_id is None else os.path.join(self.ckpt_dir, rank_dir_name(rank_id))
         os.makedirs(self.rank_dir, exist_ok=True)
 
-        # Preflight check 3: Verify disk free space >= local_shards * 2 * shard_bytes + safety_margin
-        required_bytes = self.local_shard_count * 2 * self.shard_bytes + self.safety_margin_bytes
-        usage = shutil.disk_usage(self.rank_dir)
-        if usage.free < required_bytes:
-            raise RuntimeError(
-                f"Insufficient NVMe space in {self.rank_dir}: free={usage.free} bytes, "
-                f"required={required_bytes} bytes ({self.local_shard_count} * 2 * {self.shard_bytes} "
-                f"+ {self.safety_margin_bytes})"
-            )
-
         self.slot_names = _SINGLE_RANK_SLOTS if rank_id is None else _PER_RANK_SLOTS
         self.slot_paths = {name: os.path.join(self.rank_dir, name) for name in self.slot_names}
         for path in self.slot_paths.values():
             os.makedirs(path, exist_ok=True)
 
         self.latest_pointer_path = os.path.join(self.rank_dir, LATEST_FILE)
+
+        # Preflight check 3: free space + what this rank's own slots already hold (a save overwrites it)
+        # >= local_shards * 2 * shard_bytes + safety_margin. Without the credit a relaunch on a disk sized for
+        # exactly two slots per shard would be refused because of its own earlier checkpoints.
+        required_bytes = self.local_shard_count * 2 * self.shard_bytes + self.safety_margin_bytes
+        free_bytes = shutil.disk_usage(self.rank_dir).free
+        own_bytes = self.slot_usage_bytes()
+        if free_bytes + own_bytes < required_bytes:
+            raise RuntimeError(
+                f"Insufficient NVMe space in {self.rank_dir}: free={free_bytes} bytes (+ {own_bytes} bytes in "
+                f"this rank's own slots), required={required_bytes} bytes "
+                f"({self.local_shard_count} * 2 * {self.shard_bytes} + {self.safety_margin_bytes})"
+            )
+
+    def slot_usage_bytes(self) -> int:
+        """Bytes this rank's two slots hold on disk now."""
+        total = 0
+        for slot_dir in self.slot_paths.values():
+            with os.scandir(slot_dir) as entries:
+                for entry in entries:
+                    if entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+        return total
 
     def _compute_checksum(self, file_path: str) -> str:
         """Compute SHA-256 checksum of a file while dropping page cache."""
@@ -338,6 +434,65 @@ class DualSlotNVMeCheckpointer:
     def intact_steps(self) -> dict[int, str]:
         return intact_steps(self.rank_dir)
 
+    def intact_snapshots(self) -> dict[SnapshotKey, str]:
+        return intact_snapshots(self.rank_dir)
+
+    def _next_save_seq(self) -> int:
+        """One more than every ``save_seq`` this rank directory still records (slot metas and ``LATEST.json``).
+
+        The ranks save in lockstep, start from cleared slots (:meth:`reset_slots`) and, on resume, drop what is
+        newer than the common snapshot (:meth:`_adopt_restored_slot`), so they all number a save the same."""
+        recorded = [os.path.join(slot_dir, META_FILE) for slot_dir in self.slot_paths.values()]
+        return 1 + max(_raw_save_seq(path) for path in (*recorded, self.latest_pointer_path))
+
+    def _clear_slot(self, slot_name: str) -> None:
+        """Make the slot unverifiable and free its space: ``meta.json`` goes first, so a crash in between leaves
+        data nothing vouches for."""
+        slot_dir = self.slot_paths[slot_name]
+        for name in (META_FILE, DATA_FILE, DATA_TMP_FILE, TRAINER_STATE_FILE):
+            path = os.path.join(slot_dir, name)
+            if os.path.exists(path):
+                os.remove(path)
+        _fsync_dir(slot_dir)
+
+    def reset_slots(self) -> None:
+        """A run that does not resume: drop whatever an earlier run left in this rank's directory, so its
+        snapshots can never be mixed into this run's resume and ``save_seq`` starts at 1 on every rank."""
+        stale = sorted(key.step for key in self.intact_snapshots())
+        if os.path.exists(self.latest_pointer_path):
+            os.remove(self.latest_pointer_path)
+        for slot_name in self.slot_names:
+            self._clear_slot(slot_name)
+        _fsync_dir(self.rank_dir)
+        if stale:
+            logger.warning(f"Fresh run: discarded stale checkpoints of steps {stale} in {self.rank_dir}.")
+
+    def _adopt_restored_slot(self, slot_name: str, meta: dict[str, Any]) -> None:
+        """After restoring ``slot_name``: point ``LATEST.json`` at it, so the next save goes to the other slot,
+        and drop the other slot unless it holds an intact older snapshot. What it held was newer than the
+        snapshot all ranks agreed on (or unverifiable): left in place, its ``save_seq`` would put this rank's
+        numbering ahead of its peers', and a later resume could prefer it over this run's saves."""
+        restored = SnapshotKey.from_meta(meta)
+        _write_json_durable(self.latest_pointer_path, self._latest_payload(slot_name, meta))
+        for other in self.slot_names:
+            if other == slot_name:
+                continue
+            other_meta = _intact_slot_meta(self.slot_paths[other])
+            if other_meta is None or SnapshotKey.from_meta(other_meta).recency() > restored.recency():
+                self._clear_slot(other)
+        _fsync_dir(self.rank_dir)
+
+    def _latest_payload(self, slot_name: str, meta: dict[str, Any]) -> dict[str, Any]:
+        key = SnapshotKey.from_meta(meta)
+        return {
+            "latest_slot": slot_name,
+            "step": key.step,
+            "phase": key.phase,
+            "save_seq": key.save_seq,
+            "sha256": meta["sha256"],
+            "rank_id": self.rank_id,
+        }
+
     def save_checkpoint(
         self,
         step: int,
@@ -350,42 +505,51 @@ class DualSlotNVMeCheckpointer:
 
         When any of ``trainer_state`` / ``dataloader_cursor`` / ``topology`` is given they are
         written to ``trainer_state.json`` before the flip and covered by ``meta.json``'s
-        checksum. The target slot's ``meta.json`` is removed first, so a crash at any later point leaves
-        the slot unverifiable and resume falls back to the other slot.
+        checksum. The target slot's ``meta.json`` and old ``checkpoint.pt`` are removed before the new data is
+        written: a crash at any later point leaves the slot unverifiable and resume falls back to the other
+        slot, and the disk never holds more than two shards of this rank (the other slot and the one being
+        written), which is what the preflight reserves.
+
+        ``meta.json`` and ``LATEST.json`` record ``save_seq`` and the ``phase`` of ``trainer_state``.
         """
         current_active = self.get_latest_slot_name()
         first, second = self.slot_names
         target_slot = second if current_active == first else first
         target_dir = self.slot_paths[target_slot]
 
+        save_seq = self._next_save_seq()  # read before the target slot's meta is gone
         meta_path = os.path.join(target_dir, META_FILE)
-        if os.path.exists(meta_path):
-            os.remove(meta_path)
+        self._clear_slot(target_slot)
 
         data_sha = self._write_state_dict(target_dir, state_dict)
-        meta = {"step": step, "slot": target_slot, "rank_id": self.rank_id, "sha256": data_sha, "file": DATA_FILE}
+        meta = {
+            "step": step,
+            "phase": str((trainer_state or {}).get("phase") or ""),
+            "save_seq": save_seq,
+            "slot": target_slot,
+            "rank_id": self.rank_id,
+            "sha256": data_sha,
+            "file": DATA_FILE,
+        }
         state_path = os.path.join(target_dir, TRAINER_STATE_FILE)
-        if trainer_state is None and dataloader_cursor is None and topology is None:
-            # Legacy callers write trainer_state.json themselves after this returns; leave it unchecked.
-            if os.path.exists(state_path):
-                os.remove(state_path)
-        else:
+        # Legacy callers pass none of the three and write trainer_state.json themselves after this returns; it
+        # then stays outside meta.json's checksum.
+        if trainer_state is not None or dataloader_cursor is not None or topology is not None:
             payload = self._trainer_state_payload(step, trainer_state, dataloader_cursor, topology)
             _write_json_durable(state_path, payload)
             meta["trainer_state_sha256"] = _file_sha256(state_path)
         _write_json_durable(meta_path, meta)
         _fsync_dir(target_dir)
 
-        latest = {"latest_slot": target_slot, "step": step, "sha256": data_sha, "rank_id": self.rank_id}
-        _write_json_durable(self.latest_pointer_path, latest)
+        _write_json_durable(self.latest_pointer_path, self._latest_payload(target_slot, meta))
         _fsync_dir(self.rank_dir)
 
-        logger.info(f"Checkpoint successfully written to {target_dir} (step={step}).")
+        logger.info(f"Checkpoint successfully written to {target_dir} (step={step}, save_seq={save_seq}).")
         return target_dir
 
     def _write_state_dict(self, target_dir: str, state_dict: dict[str, Any]) -> str:
         data_path = os.path.join(target_dir, DATA_FILE)
-        tmp_data_path = data_path + ".tmp"
+        tmp_data_path = os.path.join(target_dir, DATA_TMP_FILE)
         torch.save(state_dict, tmp_data_path)
         with open(tmp_data_path, "rb") as f:
             os.fsync(f.fileno())
@@ -416,32 +580,37 @@ class DualSlotNVMeCheckpointer:
             payload["topology"] = topo.to_dict()
         return payload
 
-    def _choose_slot(self, step: int | None) -> str:
+    def _choose_slot(self, step: int | None, snapshot: SnapshotKey | None = None) -> str:
+        """The intact slot holding ``snapshot`` (exactly), else ``step``, else any; the newest when several
+        match, with the slot ``LATEST.json`` names breaking a tie between metas that predate ``save_seq``."""
         preferred = self.get_latest_slot_name()
-        candidates = list(self.slot_names)
-        if preferred in candidates:
-            candidates.remove(preferred)
-            candidates.insert(0, preferred)
-        for slot in candidates:
+        matches: list[tuple[tuple[int, int, str], bool, str]] = []
+        for slot in self.slot_names:
             meta = _intact_slot_meta(self.slot_paths[slot])
-            if meta is not None and (step is None or int(meta["step"]) == step):
-                return slot
+            if meta is None:
+                continue
+            key = SnapshotKey.from_meta(meta)
+            if (snapshot is None or key == snapshot) and (step is None or key.step == step):
+                matches.append((key.recency(), slot == preferred, slot))
+        if matches:
+            return max(matches)[2]
         wanted = "any step" if step is None else f"step {step}"
+        wanted = wanted if snapshot is None else f"snapshot {tuple(snapshot)}"
         raise RuntimeError(f"No intact checkpoint for {wanted} found in {self.rank_dir}.")
 
-    def load_checkpoint(self, step: int | None = None) -> tuple[dict[str, Any], int, str]:
-        """Load the latest intact slot (or the slot holding ``step``), falling back if interrupted.
+    def load_checkpoint(
+        self, step: int | None = None, snapshot: SnapshotKey | None = None
+    ) -> tuple[dict[str, Any], int, str]:
+        """Load the newest intact slot (or the slot holding ``step`` / ``snapshot``), falling back if interrupted.
 
         Returns (state_dict, step, slot_name).
         """
-        chosen_slot = self._choose_slot(step)
+        chosen_slot = self._choose_slot(step, snapshot)
         slot_dir = self.slot_paths[chosen_slot]
         meta = _read_json(os.path.join(slot_dir, META_FILE))
         loaded_step = meta.get("step", 0)
 
-        with open(os.path.join(slot_dir, DATA_FILE), "rb") as f:
-            state_dict = torch.load(f, map_location="cpu")
-            _drop_page_cache(f.fileno())
+        state_dict = _load_state_dict(os.path.join(slot_dir, DATA_FILE))
 
         logger.info(f"Loaded checkpoint from {slot_dir} at step {loaded_step}.")
         return state_dict, loaded_step, chosen_slot
@@ -451,15 +620,20 @@ class DualSlotNVMeCheckpointer:
         return _read_json(state_path) if os.path.isfile(state_path) else {}
 
     def load_resume_state(
-        self, step: int | None = None, expected_topology: ShardTopology | None = None
+        self,
+        step: int | None = None,
+        expected_topology: ShardTopology | None = None,
+        snapshot: SnapshotKey | None = None,
     ) -> LoadedCheckpoint:
         """Load state dict, trainer state, dataloader cursor and topology for ``--resume``.
 
-        Pass the cluster-wide ``find_common_consistent_step*`` result as ``step`` so every rank
-        resumes from the same step; ``expected_topology`` rejects a shard written under a
-        different parallel layout.
+        Pass the cluster-wide ``find_common_consistent_snapshot*`` result as ``snapshot`` (or, for callers that
+        save at most once per step, the ``find_common_consistent_step*`` result as ``step``) so every rank
+        resumes from the same save; ``expected_topology`` rejects a shard written under a different parallel
+        layout. The restored slot becomes the one ``LATEST.json`` names, and a slot holding anything newer is
+        dropped: the run continues from here, and what it left behind must not come back at a later resume.
         """
-        state_dict, loaded_step, slot_name = self.load_checkpoint(step)
+        state_dict, loaded_step, slot_name = self.load_checkpoint(step, snapshot)
         trainer_state = self.load_trainer_state(slot_name)
         cursor_data = trainer_state.get("dataloader_cursor")
         topology_data = trainer_state.get("topology")
@@ -468,6 +642,7 @@ class DualSlotNVMeCheckpointer:
             raise RuntimeError(
                 f"Checkpoint topology {topology} in {self.rank_dir} does not match current {expected_topology}."
             )
+        self._adopt_restored_slot(slot_name, _read_json(os.path.join(self.slot_paths[slot_name], META_FILE)))
         return LoadedCheckpoint(
             state_dict=state_dict,
             step=loaded_step,

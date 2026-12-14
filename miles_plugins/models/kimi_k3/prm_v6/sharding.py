@@ -7,7 +7,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .peer_swiglu import PeerSwiGLUMemoryTable, RankShardLayout
+from miles_plugins.models.kimi_k3.prm_v6.init_rng import (
+    DEFAULT_PRM_INIT_SEED,
+    SHARED_TABLE_LAYER,
+    fill_bank_slot_rows_,
+)
+from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import PeerSwiGLUMemoryTable, RankShardLayout
 
 
 def snake_pair_banks(
@@ -93,7 +98,11 @@ def get_edp_host_ownership(
 
 
 class ShardedRankMemorySlice(nn.Module):
-    """Local slot parameters for one GPU rank within a node under slot_id % tp_size striping."""
+    """Local slot parameters for one GPU rank within a node under slot_id % tp_size striping.
+
+    ``u`` holds the same bits as the matching rows of a ``PeerSwiGLUMemoryTable`` built with the same
+    ``init_seed`` / ``layer_idx``, under any stripe width (see ``init_rng``).
+    """
 
     def __init__(
         self,
@@ -102,6 +111,8 @@ class ShardedRankMemorySlice(nn.Module):
         hidden_size: int,
         rank: int,
         tp_size: int = 8,
+        init_seed: int = DEFAULT_PRM_INIT_SEED,
+        layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.node_banks = list(node_banks)
@@ -109,6 +120,8 @@ class ShardedRankMemorySlice(nn.Module):
         self.hidden_size = hidden_size
         self.rank = rank
         self.tp_size = tp_size
+        self._init_seed = init_seed
+        self._init_layer = SHARED_TABLE_LAYER if layer_idx is None else layer_idx
 
         # Number of slots mapped to this rank per bank
         self.local_slot_indices = [s for s in range(slots_per_bank) if s % tp_size == rank]
@@ -125,7 +138,16 @@ class ShardedRankMemorySlice(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.normal_(self.u, mean=0.0, std=1.0 / math.sqrt(self.hidden_size))
+        for bank_idx, bank_id in enumerate(self.node_banks):
+            fill_bank_slot_rows_(
+                self.u.data[bank_idx],
+                std=1.0 / math.sqrt(self.hidden_size),
+                base_seed=self._init_seed,
+                layer=self._init_layer,
+                bank_id=bank_id,
+                stripe_rank=self.rank,
+                stripe_width=self.tp_size,
+            )
         self.v.data.zero_()
 
     def load_from_unsharded(self, unsharded_table: PeerSwiGLUMemoryTable) -> None:
@@ -218,6 +240,8 @@ class IntraNodeBankSharder(nn.Module):
         slots_per_bank: int,
         hidden_size: int,
         tp_size: int = 8,
+        init_seed: int = DEFAULT_PRM_INIT_SEED,
+        layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.node_banks = list(node_banks)
@@ -233,6 +257,8 @@ class IntraNodeBankSharder(nn.Module):
                     hidden_size=hidden_size,
                     rank=r,
                     tp_size=tp_size,
+                    init_seed=init_seed,
+                    layer_idx=layer_idx,
                 )
                 for r in range(tp_size)
             ]
@@ -391,11 +417,14 @@ def build_rank_memory_table(
     reduce_group: object | None = None,
     sparse_grad: bool = False,
     bank_ep_group: object | None = None,
+    init_seed: int = DEFAULT_PRM_INIT_SEED,
+    layer_idx: int | None = None,
 ) -> PeerSwiGLUMemoryTable:
     """Build the PeerSwiGLUMemoryTable shard that ``global_rank`` holds under ``layout``.
 
     ``reduce_group`` is the process group of ``layout.stripe_group_ranks(global_rank)`` and
-    ``bank_ep_group`` that of ``layout.bank_ep_group_ranks(global_rank)``.
+    ``bank_ep_group`` that of ``layout.bank_ep_group_ranks(global_rank)``. Every slot of the shard is
+    initialized as the same slot of the unsharded table with the same ``init_seed`` / ``layer_idx``.
     """
     return PeerSwiGLUMemoryTable(
         total_banks=total_banks,
@@ -405,4 +434,6 @@ def build_rank_memory_table(
         reduce_group=reduce_group,
         sparse_grad=sparse_grad,
         bank_ep_group=bank_ep_group,
+        init_seed=init_seed,
+        layer_idx=layer_idx,
     )

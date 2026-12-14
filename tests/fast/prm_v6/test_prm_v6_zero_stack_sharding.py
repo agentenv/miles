@@ -9,8 +9,17 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.profiler import ProfilerActivity, profile
 
-from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer, PeerSwiGLUMemoryTable, RankShardLayout
-from miles_plugins.models.kimi_k3.prm_v6.sharding import TwoLevelShardingLayout, build_rank_memory_table
+from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import (
+    CausalMeanCenterer,
+    PeerSwiGLUMemoryTable,
+    PRMV6Layer,
+    RankShardLayout,
+)
+from miles_plugins.models.kimi_k3.prm_v6.sharding import (
+    IntraNodeBankSharder,
+    TwoLevelShardingLayout,
+    build_rank_memory_table,
+)
 
 ATOL = 1e-5
 WAVE_BANKS = 64
@@ -452,6 +461,134 @@ class TestMultiProcessGloo:
         else:
             # The starved rank really computed nothing locally, and still did not hang.
             assert results[1]["local_grad_mass"] == 0.0 and results[0]["local_grad_mass"] > 0.0
+
+
+PROD_GRID = 194  # 194^2 = 37636 slots: 37636 % 8 == 4, so stripes 0-3 hold 4705 rows and stripes 4-7 hold 4704
+
+
+def _reader_state(layer: PRMV6Layer) -> dict[str, torch.Tensor]:
+    return {name: tensor.clone() for name, tensor in layer.reader.state_dict().items()}
+
+
+class TestDeterministicShardIndependentInit:
+    """PRM-V6 parameters never come from the default RNG: every rank builds the same Reader, and a sparse slot's
+    ``u`` is the same bits under any stripe width / node placement, with no slot sharing another's stream."""
+
+    def test_reader_is_identical_on_every_stripe_rank_and_default_rng_is_untouched(self) -> None:
+        hidden, banks = 8, 2
+        assert [RankShardLayout((0, 1), 8, r).num_local_slots(PROD_GRID**2) for r in (0, 3, 4, 7)] == [
+            4705,
+            4705,
+            4704,
+            4704,
+        ]
+        readers = []
+        for stripe_rank in range(8):
+            torch.manual_seed(0)
+            rng_before = torch.get_rng_state()
+            # as KimiK3TransformerLayer builds a mounted layer: this rank's table stripe first, then the PRM layer
+            table = PeerSwiGLUMemoryTable(
+                total_banks=banks,
+                slots_per_bank=PROD_GRID**2,
+                hidden_size=hidden,
+                sharding_layout=RankShardLayout(local_bank_ids=(0, 1), local_world_size=8, local_rank=stripe_rank),
+                layer_idx=27,
+            )
+            layer = PRMV6Layer(
+                hidden_size=hidden,
+                total_banks=banks,
+                pkm_heads=2,
+                pkm_grid_size=PROD_GRID,
+                memory_table=table,
+                layer_idx=27,
+            )
+            assert torch.equal(torch.get_rng_state(), rng_before)  # nothing drew from the default RNG
+            readers.append(_reader_state(layer))
+            assert all(float(bank.v.abs().sum()) == 0.0 for bank in table.banks)  # step-0 exact identity
+            assert float(layer.reader.gamma) == 1.0
+        for reader in readers[1:]:
+            assert reader.keys() == readers[0].keys()
+            assert all(torch.equal(reader[name], readers[0][name]) for name in reader)
+        # the Reader is keyed by (seed, layer): another layer or seed draws another one
+        other_layer = PRMV6Layer(
+            hidden_size=hidden, total_banks=banks, pkm_heads=2, pkm_grid_size=PROD_GRID, layer_idx=31
+        )
+        other_seed = PRMV6Layer(
+            hidden_size=hidden, total_banks=banks, pkm_heads=2, pkm_grid_size=PROD_GRID, layer_idx=27, init_seed=7
+        )
+        for other in (other_layer, other_seed):
+            assert not torch.equal(other.reader.q_proj.weight, layer.reader.q_proj.weight)
+            assert not torch.equal(other.reader.k1, layer.reader.k1)
+
+    @pytest.mark.parametrize("stripe_width", [2, 3, 8])
+    def test_slot_u_is_the_same_bits_under_any_stripe_width(self, stripe_width: int) -> None:
+        hidden, banks, slots = 8, 3, PROD_GRID**2
+        full = PeerSwiGLUMemoryTable(total_banks=banks, slots_per_bank=slots, hidden_size=hidden, layer_idx=27)
+        for stripe_rank in range(stripe_width):
+            shard = PeerSwiGLUMemoryTable(
+                total_banks=banks,
+                slots_per_bank=slots,
+                hidden_size=hidden,
+                sharding_layout=RankShardLayout((2, 0), stripe_width, stripe_rank),
+                layer_idx=27,
+            )
+            for bank_id in (2, 0):
+                expected = full.local_bank(bank_id).u.detach()[stripe_rank::stripe_width]
+                assert torch.equal(shard.local_bank(bank_id).u.detach(), expected)
+
+    def test_two_level_layout_shards_reassemble_the_full_table(self) -> None:
+        hidden, slots = 4, 36
+        layout = TwoLevelShardingLayout(num_nodes=2, ep_size=16, dp_size=1, wave_bank_ids=tuple(range(4)))
+        full = PeerSwiGLUMemoryTable(total_banks=4, slots_per_bank=slots, hidden_size=hidden, layer_idx=5)
+        rebuilt = {bank_id: torch.zeros(slots, hidden) for bank_id in range(4)}
+        for rank in layout.ep_group_ranks(0):
+            shard = build_rank_memory_table(layout, rank, 4, slots, hidden, layer_idx=5)
+            for bank_id, bank in zip(shard.local_bank_ids, shard.banks, strict=True):
+                rebuilt[bank_id][shard.local_rank :: shard.local_world_size] = bank.u.detach()
+        for bank_id in range(4):
+            assert torch.equal(rebuilt[bank_id], full.local_bank(bank_id).u.detach())
+        # the simulated per-GPU slices of a node hold the same bits as well
+        sharder = IntraNodeBankSharder(
+            node_banks=[1, 3], slots_per_bank=slots, hidden_size=hidden, tp_size=8, layer_idx=5
+        )
+        for rank, rank_slice in enumerate(sharder.rank_slices):
+            for bank_idx, bank_id in enumerate((1, 3)):
+                assert torch.equal(rank_slice.u.detach()[bank_idx], full.local_bank(bank_id).u.detach()[rank::8])
+
+    def test_no_slot_row_repeats_across_banks_stripes_or_layers(self) -> None:
+        hidden, slots = 8, 37
+        rows = []
+        for layer_idx in (27, 31, None):  # None: the table every mounted layer shares
+            for stripe_rank in range(4):
+                shard = PeerSwiGLUMemoryTable(
+                    total_banks=3,
+                    slots_per_bank=slots,
+                    hidden_size=hidden,
+                    sharding_layout=RankShardLayout((0, 1, 2), 4, stripe_rank),
+                    layer_idx=layer_idx,
+                )
+                rows.extend(bank.u.detach() for bank in shard.banks)
+        all_rows = torch.cat(rows)
+        assert all_rows.shape == (3 * 3 * slots, hidden)
+        assert torch.unique(all_rows, dim=0).shape[0] == all_rows.shape[0]
+        # Normal(0, 1 / sqrt(H)) over all slots
+        assert abs(float(all_rows.mean())) < 0.05
+        assert abs(float(all_rows.std()) - hidden**-0.5) < 0.05
+
+    def test_reset_parameters_redraws_the_same_bits(self) -> None:
+        table = PeerSwiGLUMemoryTable(
+            total_banks=2, slots_per_bank=10, hidden_size=4, sharding_layout=RankShardLayout((1,), 3, 2), layer_idx=9
+        )
+        layer = PRMV6Layer(hidden_size=4, total_banks=2, pkm_heads=2, pkm_grid_size=4, memory_table=table, layer_idx=9)
+        u_before, reader_before = table.banks[0].u.detach().clone(), _reader_state(layer)
+        with torch.no_grad():
+            table.banks[0].u.add_(1.0)
+            table.banks[0].v.add_(1.0)
+            layer.reader.k1.add_(1.0)
+        table.reset_parameters()
+        layer.reader.reset_parameters()
+        assert torch.equal(table.banks[0].u, u_before) and float(table.banks[0].v.abs().sum()) == 0.0
+        assert all(torch.equal(tensor, reader_before[name]) for name, tensor in _reader_state(layer).items())
 
 
 class TestCausalMeanCentererEval:

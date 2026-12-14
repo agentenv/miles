@@ -54,6 +54,7 @@ from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import (
     dequantize_int4_sym_g32,
     export_prm_manifest_and_archive,
     merge_wave_int4_archives,
+    normalize_pre_attn_sha256,
     quantize_int4_sym_g32,
 )
 from miles_plugins.models.kimi_k3.prm_v6.router_hyb13 import Hyb13Router
@@ -371,9 +372,14 @@ def test_router_packed_matches_per_document_routing(packed_len):
         assert torch.equal(turn_banks[turn_cursor : turn_cursor + len(doc["turns"])], solo_turn_banks)
         assert torch.equal(token_banks[span], solo_token_banks)
         assert torch.equal(mask[span], solo_mask)
-        # every document's own [System + Tools] prefix is PRM-off, the rest of it is on
+        # every document's own [System + Tools] prefix is PRM-off; of each turn only the tokens after its anchor
+        # are on (its banks are pooled from the anchor, so an active token never reads itself or a later token)
         assert not mask[doc["offset"] : doc["offset"] + doc["prefix"]].any()
-        assert mask[doc["offset"] + doc["prefix"] : doc["offset"] + doc["len"]].all()
+        expected = torch.zeros(doc["len"], dtype=torch.bool)
+        for turn in doc["turns"]:
+            if len(turn) == 3:
+                expected[turn[2] : turn[1]] = True
+        assert torch.equal(mask[span], expected)
         turn_cursor += len(doc["turns"])
 
     # the same layout given as doc_boundaries / a tensor cu_seqlens / one shared prefix length
@@ -382,6 +388,37 @@ def test_router_packed_matches_per_document_routing(packed_len):
         packed_hidden, packed_turns, system_prefix_len=torch.tensor(prefix_lens), doc_boundaries=boundaries
     )
     assert torch.equal(by_boundaries[0], turn_banks) and torch.equal(by_boundaries[2], mask)
+
+
+def test_router_anchor_turns_are_strictly_causal_and_legacy_turns_unchanged():
+    torch.manual_seed(13)
+    router = _router(turn_window=2048)
+    _, hidden, turns, cu_seqlens = _packed_docs([1200, 900], [100, 0], turn_len=300)
+    prefix_lens = [100, 0]
+    base = router.route_turns(hidden, turns, system_prefix_len=prefix_lens, cu_seqlens=cu_seqlens)
+    causal = [turn for turn in turns if len(turn) == 3]
+    assert causal
+    for turn_start, turn_end, anchor_end in causal:
+        # an active token's banks come from tokens before it: rewriting the turn from its anchor on changes nothing
+        future = hidden.clone()
+        future[anchor_end:turn_end] = 50.0 * torch.randn(turn_end - anchor_end, HIDDEN)
+        out = router.route_turns(future, turns, system_prefix_len=prefix_lens, cu_seqlens=cu_seqlens)
+        for got, expected in zip(out, base, strict=True):
+            assert torch.equal(got, expected)
+        assert not base[2][turn_start:anchor_end].any() and base[2][anchor_end:turn_end].all()
+        # the anchor itself is what the turn is routed from
+        anchor = hidden.clone()
+        anchor[turn_start:anchor_end] = 50.0 * torch.randn(anchor_end - turn_start, HIDDEN)
+        rerouted = router.route_turns(anchor, turns, system_prefix_len=prefix_lens, cu_seqlens=cu_seqlens)
+        assert not torch.equal(rerouted[1][anchor_end:turn_end], base[1][anchor_end:turn_end])
+
+    # a legacy 2-tuple turn keeps pooling and activating its whole content
+    legacy = [turn[:2] for turn in turns]
+    legacy_out = router.route_turns(hidden, legacy, system_prefix_len=prefix_lens, cu_seqlens=cu_seqlens)
+    assert legacy_out[2][100:1200].all() and legacy_out[2][1200:].all() and not legacy_out[2][:100].any()
+    # an anchor at turn_end pools the whole turn and therefore activates none of it
+    whole = [(*turn[:2], turn[1]) for turn in turns]
+    assert not router.route_turns(hidden, whole, system_prefix_len=prefix_lens, cu_seqlens=cu_seqlens)[2].any()
 
 
 def test_router_perturbing_one_document_never_changes_another():
@@ -733,10 +770,17 @@ def test_soft_caps_bound_single_layer_and_cumulative_block_rms():
 
 MOUNT_LAYERS = [27, 31]
 SLOTS = 4
+# the Wave-1 pre_attn seal the test waves are exported against, unless a test says otherwise
+WAVE_SEAL = "5e" * 32
 
 
 def _export_wave(
-    root, wave_id: int, bank_ids: list[int], total_banks: int = 8, mount_layers=MOUNT_LAYERS, pre_attn_sha256=None
+    root,
+    wave_id: int,
+    bank_ids: list[int],
+    total_banks: int = 8,
+    mount_layers=MOUNT_LAYERS,
+    pre_attn_sha256=WAVE_SEAL,
 ):
     torch.manual_seed(100 + wave_id)
     weights = {
@@ -773,10 +817,10 @@ def _first_shard_path(wave_dir: str) -> str:
 
 
 def test_merge_two_waves_reads_real_bytes_and_writes_global_manifest(tmp_path):
-    wave1, weights1 = _export_wave(tmp_path, 1, [0, 1, 2, 3])
-    wave2, weights2 = _export_wave(tmp_path, 2, [4, 5])
-    out_dir = str(tmp_path / "merged")
     sealed = {"decoder.layers.27.self_attention.weight": "ab" * 32}
+    wave1, weights1 = _export_wave(tmp_path, 1, [0, 1, 2, 3], pre_attn_sha256=sealed)
+    wave2, weights2 = _export_wave(tmp_path, 2, [4, 5], pre_attn_sha256=sealed)
+    out_dir = str(tmp_path / "merged")
 
     manifest_path, merged = merge_wave_int4_archives([wave2, wave1], out_dir, pre_attn_sha256=sealed)
 
@@ -849,8 +893,67 @@ def test_export_records_pre_attn_seal_and_merge_enforces_it(tmp_path):
     assert _read_manifest(wave_digest)["pre_attn_sha256"] == "ab" * 32
     with pytest.raises(ValueError, match="different sealed pre_attn"):
         merge_wave_int4_archives([wave_digest], str(tmp_path / "digest_out"), pre_attn_sha256="cd" * 32)
-    wave_unsealed, _ = _export_wave(tmp_path / "unsealed", 1, [0, 1])
+    wave_unsealed, _ = _export_wave(tmp_path / "unsealed", 1, [0, 1], pre_attn_sha256=None)
     assert _read_manifest(wave_unsealed)["pre_attn_sha256"] is None
+
+
+def test_merge_requires_one_consistent_pre_attn_seal_on_every_wave(tmp_path):
+    sealed_map = {"decoder.layers.2.self_attention.weight": "AB" * 32, "decoder.layers.3.input_layernorm": "cd" * 32}
+    canonical = normalize_pre_attn_sha256(sealed_map)
+    assert len(canonical) == 64
+    assert canonical == normalize_pre_attn_sha256({name: digest.lower() for name, digest in sealed_map.items()})
+    assert canonical == normalize_pre_attn_sha256(dict(reversed(sealed_map.items())))  # key order does not matter
+    assert normalize_pre_attn_sha256(canonical.upper()) == canonical  # a digest string and its map are one seal
+    assert normalize_pre_attn_sha256(None) is None and normalize_pre_attn_sha256("") is None
+    assert normalize_pre_attn_sha256({}) is None
+    for malformed in ("not-a-digest", "ab" * 31, {"w": "zz" * 32}, {"w": 5}, 17):
+        with pytest.raises(ValueError):
+            normalize_pre_attn_sha256(malformed)
+
+    # str vs dict: a wave recording the map and one recording its canonical digest merge, under either seal form
+    wave_map, _ = _export_wave(tmp_path, 1, [0, 1], pre_attn_sha256=sealed_map)
+    wave_digest, _ = _export_wave(tmp_path, 2, [2, 3], pre_attn_sha256=canonical)
+    _, merged = merge_wave_int4_archives([wave_map, wave_digest], str(tmp_path / "by_map"), pre_attn_sha256=sealed_map)
+    assert merged["pre_attn_sha256"] == sealed_map
+    _, merged = merge_wave_int4_archives(
+        [wave_map, wave_digest], str(tmp_path / "by_digest"), pre_attn_sha256=canonical
+    )
+    assert merged["pre_attn_sha256"] == canonical
+    # no seal given: the waves must still agree with each other, and the merged manifest records their seal
+    _, merged = merge_wave_int4_archives([wave_map, wave_digest], str(tmp_path / "implied"))
+    assert merged["pre_attn_sha256"] == sealed_map
+
+    # waves sealed against different pre_attn states never merge, given seal or not
+    wave_other, _ = _export_wave(tmp_path, 3, [4, 5], pre_attn_sha256="ef" * 32)
+    for seal in (None, sealed_map):
+        with pytest.raises(ValueError, match="different sealed pre_attn"):
+            merge_wave_int4_archives([wave_map, wave_other], str(tmp_path / "mismatch"), pre_attn_sha256=seal)
+    with pytest.raises(ValueError, match="different sealed pre_attn"):
+        merge_wave_int4_archives(
+            [wave_map, wave_other], str(tmp_path / "mismatch"), require_pre_attn_seal=False
+        )  # opting out of the requirement never lets two different seals through
+
+    # a wave without a seal: rejected by default and whenever a seal is given
+    wave_unsealed, _ = _export_wave(tmp_path, 4, [6, 7], pre_attn_sha256=None)
+    with pytest.raises(ValueError, match="records no sealed pre_attn"):
+        merge_wave_int4_archives([wave_map, wave_unsealed], str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="records no sealed pre_attn"):
+        merge_wave_int4_archives(
+            [wave_map, wave_unsealed],
+            str(tmp_path / "missing"),
+            pre_attn_sha256=sealed_map,
+            require_pre_attn_seal=False,
+        )
+    _rewrite_manifest(wave_digest, lambda manifest: manifest.update(pre_attn_sha256={}))  # an empty map is no seal
+    with pytest.raises(ValueError, match="records no sealed pre_attn"):
+        merge_wave_int4_archives([wave_map, wave_digest], str(tmp_path / "empty"))
+    assert not any(os.path.exists(str(tmp_path / name)) for name in ("mismatch", "missing", "empty"))
+
+    # opted out explicitly with no seal given: unsealed waves merge, and the sealed one still names the seal
+    _, merged = merge_wave_int4_archives(
+        [wave_map, wave_unsealed], str(tmp_path / "opt_out"), require_pre_attn_seal=False
+    )
+    assert merged["pre_attn_sha256"] == sealed_map and merged["active_bank_ids"] == [0, 1, 6, 7]
 
 
 @pytest.mark.parametrize(
@@ -881,7 +984,7 @@ def test_merge_covers_all_256_banks(tmp_path):
     _, merged = merge_wave_int4_archives(wave_dirs, str(tmp_path / "merged"))
     assert merged["active_bank_ids"] == list(range(256))
     assert merged["covers_all_banks"] is True and merged["num_banks_covered"] == 256
-    assert len(merged["shards"]) == 256 and merged["pre_attn_sha256"] is None
+    assert len(merged["shards"]) == 256 and merged["pre_attn_sha256"] == WAVE_SEAL  # the waves' common seal
 
     # a subset of the waves is a valid partial archive covering the sum of those waves
     _, partial = merge_wave_int4_archives(wave_dirs[1:3], str(tmp_path / "partial"))
@@ -1010,9 +1113,11 @@ def test_merge_rejects_inconsistent_wave_sets(tmp_path):
         merge_wave_int4_archives([wave1, other_total], out_dir)
 
     _rewrite_manifest(wave2, lambda manifest: manifest.update(pre_attn_sha256="a" * 64))
-    with pytest.raises(ValueError, match="different sealed pre_attn"):
-        merge_wave_int4_archives([wave1, wave2], out_dir, pre_attn_sha256="b" * 64)
+    for seal in (None, "a" * 64, "b" * 64):
+        with pytest.raises(ValueError, match="different sealed pre_attn"):
+            merge_wave_int4_archives([wave1, wave2], out_dir, pre_attn_sha256=seal)
     assert not os.path.exists(os.path.join(out_dir, "prm_manifest.json"))
+    _rewrite_manifest(wave1, lambda manifest: manifest.update(pre_attn_sha256="A" * 64))  # same digest, upper case
     _, merged = merge_wave_int4_archives([wave1, wave2], out_dir, pre_attn_sha256="a" * 64)
     assert merged["pre_attn_sha256"] == "a" * 64
 

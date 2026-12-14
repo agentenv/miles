@@ -191,6 +191,13 @@ def allocate_pageable_thp(size_bytes: int, numa_node: int = 0) -> int | None:
 
 _KERNEL_NAME = "sparse_adamw_avx512"
 _AVX512_FLAGS = ("-mavx512f", "-mavx512dq", "-mavx512bw")
+# The CPU features those compiler flags let the kernel use; all must be present to run an AVX-512 build.
+_AVX512_CPU_FEATURES = ("avx512f", "avx512dq", "avx512bw")
+# Default thread budget of one rank's kernel calls, however many CPUs its share of the node has.
+MAX_DEFAULT_NUM_THREADS = 64
+# Below this many active rows a step runs the kernel on the calling thread: spawning threads costs more than the
+# update, and every rank of a node doing so at each step is a thread storm.
+SINGLE_THREAD_ACTIVE_ROWS = 64
 _HOST_FP32_STATE_KEYS = ("master_weight", "exp_avg", "exp_avg_sq")
 _STEP_COUNT_KEY = "host_sparse_step_count"
 # Bounds the bool temporary of the active-row scan (64 Mi elements = 64 MiB per chunk).
@@ -210,21 +217,62 @@ def _default_kernel_cache_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".cache", "miles_prm_kernels")
 
 
-def _compile_commands(cxx: str, cpp_src: str, out_path: str) -> list[list[str]]:
-    """AVX-512 build first on x86, then a portable build if the compiler rejects the flags."""
+def _linux_cpu_flags(cpuinfo_path: str = "/proc/cpuinfo") -> set[str]:
+    """The feature flags of the first CPU listed in ``/proc/cpuinfo`` (empty when it cannot be read)."""
+    try:
+        with open(cpuinfo_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                name, _, value = line.partition(":")
+                if name.strip() == "flags":
+                    return set(value.split())
+    except OSError:
+        pass
+    return set()
+
+
+def _macos_cpu_has(feature: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["sysctl", "-n", f"hw.optional.{feature}"], capture_output=True, text=True, timeout=5, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == "1"
+
+
+def cpu_supports_avx512() -> bool:
+    """Whether this host's CPU runs the instructions an AVX-512 build of the kernel uses.
+
+    The compiler accepts ``-mavx512*`` on any x86-64 host; a library built that way dies with SIGILL on a CPU
+    without the features. Linux reads ``/proc/cpuinfo``, macOS ``sysctl hw.optional.*``; anything else, and any
+    non-x86 machine, gets the portable build.
+    """
+    if platform.machine() not in ("x86_64", "AMD64"):
+        return False
+    if sys.platform == "linux":
+        return _linux_cpu_flags().issuperset(_AVX512_CPU_FEATURES)
+    if sys.platform == "darwin":
+        return all(_macos_cpu_has(feature) for feature in _AVX512_CPU_FEATURES)
+    return False
+
+
+def _compile_commands(cxx: str, cpp_src: str, out_path: str, avx512_supported: bool) -> list[list[str]]:
+    """AVX-512 build first when this CPU supports it, then a portable build if the compiler rejects the flags."""
     base = [cxx, "-O3", "-shared", "-std=c++17", "-fPIC"]
     commands = []
-    if platform.machine() in ("x86_64", "AMD64"):
+    if avx512_supported:
         commands.append([*base, *_AVX512_FLAGS, cpp_src, "-o", out_path])
     commands.append([*base, cpp_src, "-o", out_path])
     return commands
 
 
-def _kernel_cache_key(cpp_src: str, cxx: str) -> str:
+def _kernel_cache_key(cpp_src: str, cxx: str, avx512_supported: bool) -> str:
+    """``avx512_supported`` is part of the key: on a cache directory shared by unlike nodes, a host without
+    AVX-512 must never load the library a host with it built."""
     hasher = hashlib.sha256()
     with open(cpp_src, "rb") as f:
         hasher.update(f.read())
-    for part in (cxx, platform.machine(), sys.platform, *_AVX512_FLAGS):
+    for part in (cxx, platform.machine(), sys.platform, *_AVX512_FLAGS, f"avx512_supported={int(avx512_supported)}"):
         hasher.update(b"\0" + part.encode())
     return hasher.hexdigest()[:16]
 
@@ -244,7 +292,7 @@ def _exclusive_file_lock(lock_path: str):
         os.close(fd)
 
 
-def _compile_atomically(cxx: str, cpp_src: str, lib_path: str) -> None:
+def _compile_atomically(cxx: str, cpp_src: str, lib_path: str, avx512_supported: bool) -> None:
     """Compile into a unique temp file next to ``lib_path`` and publish it with ``os.replace``."""
     fd, tmp_path = tempfile.mkstemp(
         prefix=f".{os.path.basename(lib_path)}.", suffix=".tmp", dir=os.path.dirname(lib_path)
@@ -252,7 +300,7 @@ def _compile_atomically(cxx: str, cpp_src: str, lib_path: str) -> None:
     os.close(fd)
     try:
         last_error: subprocess.CalledProcessError | None = None
-        for cmd in _compile_commands(cxx, cpp_src, tmp_path):
+        for cmd in _compile_commands(cxx, cpp_src, tmp_path, avx512_supported):
             try:
                 subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 break
@@ -272,8 +320,9 @@ def build_sparse_adamw_library(cpp_src: str | None = None, cache_dir: str | None
     """Return the path of a compiled kernel library, building it if needed.
 
     Safe when every rank of a 24-node x 8-GPU job JITs at once, including on a shared home:
-    - the file name embeds a hash of source, compiler and target, so stale or foreign builds
-      are never reused and no cross-host mtime comparison is needed;
+    - the file name embeds a hash of source, compiler, target and whether this host's CPU supports
+      AVX-512 (only then is the AVX-512 build compiled), so stale or foreign builds are never reused
+      and no cross-host mtime comparison is needed;
     - each builder writes a private temp file in the cache directory and publishes it with
       ``os.replace``, so a reader only ever sees no library or a complete one;
     - an ``flock`` on a sibling lock file lets one node-local builder compile while the others
@@ -287,12 +336,13 @@ def build_sparse_adamw_library(cpp_src: str | None = None, cache_dir: str | None
 
     cxx = os.environ.get("CXX", "c++")
     ext = ".dylib" if sys.platform == "darwin" else ".so"
-    lib_path = os.path.join(cache_dir, f"{_KERNEL_NAME}-{_kernel_cache_key(cpp_src, cxx)}{ext}")
+    avx512_supported = cpu_supports_avx512()
+    lib_path = os.path.join(cache_dir, f"{_KERNEL_NAME}-{_kernel_cache_key(cpp_src, cxx, avx512_supported)}{ext}")
     if os.path.isfile(lib_path):
         return lib_path
     with _exclusive_file_lock(lib_path + ".lock"):
         if not os.path.isfile(lib_path):
-            _compile_atomically(cxx, cpp_src, lib_path)
+            _compile_atomically(cxx, cpp_src, lib_path, avx512_supported)
     return lib_path
 
 
@@ -338,6 +388,25 @@ def get_sparse_adamw_lib() -> ctypes.CDLL:
             _bind_kernel_signatures(lib)
             _COMPILED_LIB = lib
         return _COMPILED_LIB
+
+
+def default_num_threads(affinity_mask: set[int] | list[int] | None = None) -> int:
+    """Kernel threads of one rank: the CPUs this process may run on (``affinity_mask``, else its scheduler
+    affinity, else the machine's count), shared among the node's ``LOCAL_WORLD_SIZE`` ranks, at least 1 and at
+    most ``MAX_DEFAULT_NUM_THREADS``. ``os.cpu_count()`` alone would give each of 8 ranks every CPU of the node."""
+    if affinity_mask is not None:
+        cpus = len(set(affinity_mask))
+    elif hasattr(
+        os, "sched_getaffinity"
+    ):  # config-access-exempt: os.sched_getaffinity is Linux-only and absent on macOS Python builds
+        cpus = len(os.sched_getaffinity(0))
+    else:
+        cpus = os.cpu_count() or 1
+    try:
+        local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "1"))
+    except ValueError:
+        local_world_size = 1
+    return max(1, min(cpus // max(1, local_world_size), MAX_DEFAULT_NUM_THREADS))
 
 
 # ---------------------------------------------------------------------------
@@ -560,7 +629,7 @@ class HostSparseAdamW(Optimizer):
 
         self.sync_warmup_steps = sync_warmup_steps
         self.dense_fallback_ratio = dense_fallback_ratio
-        self.num_threads = num_threads or (os.cpu_count() or 1)
+        self.num_threads = num_threads or default_num_threads(affinity_mask)
         self.sysfs_root = sysfs_root
         self.affinity_mask = affinity_mask
         self.numa_topology = get_numa_topology(sysfs_root, affinity_mask)
@@ -970,7 +1039,7 @@ class HostSparseAdamW(Optimizer):
             update.beta2,
             update.eps,
             bf16_ptr,
-            self.num_threads,
+            1 if update.slot_ids.numel() < SINGLE_THREAD_ACTIVE_ROWS else self.num_threads,
         )
 
     def _write_back(self, update: _ParamUpdate) -> list[torch.Tensor]:
@@ -1004,17 +1073,44 @@ class HostSparseAdamW(Optimizer):
         return state_dict
 
     def load_state_dict(self, state_dict: dict) -> None:
-        """Restore host FP32 states without the base class's cast to the parameter dtype/device."""
+        """Restore the param groups through the base class and the host states in place, on the host.
+
+        The base class moves every state tensor to its parameter's device and casts it to the parameter's dtype:
+        handed the host states it would put FP32 master weights and both moments of the whole table on the GPU at
+        once (an out-of-memory error on resume) and turn the integer ``step_s`` into BF16. It therefore gets the
+        param groups only. Each saved host tensor is checked against the buffer this optimizer already holds and
+        copied into it, so the host memory keeps its placement.
+        """
         self.synchronize()
         saved_state = state_dict["state"]
-        super().load_state_dict(state_dict)
         params = [p for group in self.param_groups for p in group["params"]]
-        for idx, p in enumerate(params):
-            saved = saved_state.get(idx)
-            if saved is None:
-                continue
-            state = self.state[p]
-            for key in _HOST_FP32_STATE_KEYS:
-                state[key] = saved[key].detach().to(device="cpu", dtype=torch.float32).clone().contiguous()
-            state["step_s"] = saved["step_s"].detach().to(device="cpu", dtype=torch.int32).clone().contiguous()
+        host_states = [self.state[p] for p in params]
+        checked = [
+            None if saved_state.get(idx) is None else _checked_host_state(idx, saved_state[idx], host)
+            for idx, host in enumerate(host_states)
+        ]
+        super().load_state_dict({"param_groups": state_dict["param_groups"], "state": {}})
+        for p, host, saved in zip(params, host_states, checked, strict=True):
+            self.state[p] = host  # the base class replaced ``self.state`` with an empty one
+            for key, tensor in (saved or {}).items():
+                host[key].copy_(tensor.reshape(host[key].shape))
         self.step_count = int(state_dict.get(_STEP_COUNT_KEY, self.step_count))
+
+
+def _checked_host_state(idx: int, saved: dict, host: dict) -> dict[str, torch.Tensor]:
+    """The saved host tensors of parameter ``idx``, after checking each is present and the size of the buffer it
+    goes into. Nothing has been modified when this raises."""
+    tensors = {}
+    for key in (*_HOST_FP32_STATE_KEYS, "step_s"):
+        if key not in saved:
+            raise ValueError(f"HostSparseAdamW state of parameter {idx} has no {key!r}")
+        tensor = saved[key].detach()
+        if tensor.numel() != host[key].numel():
+            raise ValueError(
+                f"HostSparseAdamW state of parameter {idx}: saved {key} has shape {tuple(tensor.shape)}, this "
+                f"optimizer's is {tuple(host[key].shape)}"
+            )
+        if key == "step_s" and (tensor.is_floating_point() or tensor.is_complex()):
+            raise ValueError(f"HostSparseAdamW state of parameter {idx}: step_s must be an integer tensor")
+        tensors[key] = tensor
+    return tensors

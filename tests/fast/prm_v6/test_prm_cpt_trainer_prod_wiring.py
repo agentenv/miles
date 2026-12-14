@@ -61,11 +61,14 @@ from miles_plugins.models.kimi_k3.prm_v6 import (  # noqa: E402
 )
 from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import compute_sqnr  # noqa: E402
-from miles_plugins.models.kimi_k3.prm_v6.runtime_context import prm_bypass_disabled  # noqa: E402
+from miles_plugins.models.kimi_k3.prm_v6.runtime_context import causal_anchor_end, prm_bypass_disabled  # noqa: E402
 from miles_plugins.optim.nvme_dual_slot_ckpt import (  # noqa: E402
+    DATA_FILE,
     LATEST_FILE,
     META_FILE,
     TRAINER_STATE_FILE,
+    SnapshotKey,
+    intact_snapshots,
     intact_steps,
 )
 
@@ -462,7 +465,10 @@ def test_cpt_only_does_not_seal_pre_attn_and_opd_resumes_from_its_checkpoint(tmp
     assert trainer.phase == "export_done" and trainer.global_step == 12
     assert not sealed_path.exists() and trainer.sealed_sha256 == {}
     assert not (tmp_path / "export" / "opd_kl_report.json").exists()
-    _verify_manifest(str(tmp_path / "export"))
+    cpt_manifest = _verify_manifest(str(tmp_path / "export"))
+    # the CPT archive says what it is: Stage 5 must not merge it for a wave that goes on to OPD
+    assert cpt_manifest["phase"] == "cpt_done" and cpt_manifest["opd_steps"] == 0
+    assert cpt_manifest["pre_attn_sha256"] is None  # Wave 1 is not sealed before OPD
     rank_dir = tmp_path / "ckpt" / "rank_0000"
     assert 12 in intact_steps(str(rank_dir))
     state = _latest_trainer_state(rank_dir)
@@ -493,6 +499,38 @@ def test_cpt_only_does_not_seal_pre_attn_and_opd_resumes_from_its_checkpoint(tmp
     sealed = json.loads(sealed_path.read_text())  # sealed only now, after OPD
     assert sealed["wave_id"] == 1 and sealed["sha256"] == compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS)
     assert sealed["sha256"] != cpt_pre_attn  # OPD trained pre_attn after the CPT snapshot
+
+    # OPD trained the banks on: the archive was exported again, and it is that one Stage 5 merges
+    opd_manifest = _verify_manifest(str(tmp_path / "export"))
+    assert opd_manifest["phase"] == "opd_done" and opd_manifest["opd_steps"] == 4
+    assert opd_manifest["pre_attn_sha256"] == sealed["sha256"]  # exported after the seal, and carrying it
+    stale = {shard["file"]: shard["sha256"] for shard in cpt_manifest["shards"]}
+    fresh = {shard["file"]: shard["sha256"] for shard in opd_manifest["shards"]}
+    assert stale.keys() == fresh.keys()
+    assert sum(stale[name] != fresh[name] for name in stale) >= len(MOUNT_LAYERS)  # the banks OPD replayed
+    assert {
+        key: value
+        for key, value in opd_manifest.items()
+        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256")
+    } == {
+        key: value
+        for key, value in cpt_manifest.items()
+        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256")
+    }
+    # its bytes are the banks as OPD left them: exporting the model's current banks again gives the same files
+    weights, _ = opd_trainer._local_bank_weights()
+    _, reference = opd_trainer._export_archive(str(tmp_path / "reference_export"), weights)
+    assert {shard["file"]: shard["sha256"] for shard in reference["shards"]} == fresh
+    table = fresh_model.config.prm_shared_memory_table
+    for shard in opd_manifest["shards"]:
+        packed = np.fromfile(tmp_path / "export" / shard["file"], dtype=np.uint8)
+        packed = torch.from_numpy(packed).reshape(shard["num_slots"], opd_manifest["slot_stride_bytes"])
+        bank = table.banks[shard["bank_id"]]
+        after_opd = torch.cat([bank.u.detach(), bank.v.detach()], dim=-1)
+        restored = dequantize_int4_sym_g32(packed, hidden_size=HIDDEN, group_size=opd_manifest["group_size"])
+        assert compute_sqnr(after_opd, restored) >= 19.5
+    # the completed checkpoint is written after that export
+    assert _latest_trainer_state(rank_dir)["phase"] == "completed"
 
 
 def test_opd_that_fails_the_kl_threshold_leaves_pre_attn_unsealed(tmp_path):
@@ -560,9 +598,11 @@ def _dp_worker(rank: int, world_size: int, init_file: str, work_dir: str, mode: 
         dist.destroy_process_group()
 
 
-def _spawn(work_dir: Path, mode: str, world_size: int = 2) -> None:
+def _spawn(work_dir: Path, mode: str, world_size: int = 2, worker=None) -> None:
     init_file = str(work_dir / f"rendezvous_{mode}_{time.monotonic_ns()}")
-    context = mp.spawn(_dp_worker, args=(world_size, init_file, str(work_dir), mode), nprocs=world_size, join=False)
+    context = mp.spawn(
+        worker or _dp_worker, args=(world_size, init_file, str(work_dir), mode), nprocs=world_size, join=False
+    )
     deadline = time.monotonic() + SPAWN_TIMEOUT_S
     while not context.join(timeout=1.0):
         if time.monotonic() > deadline:
@@ -632,6 +672,301 @@ def test_two_ranks_checkpoint_every_shard_and_resume_matches_the_uninterrupted_r
         for run in ("continuous", "interrupted")
     ]
     assert shas[0] == shas[1]
+
+
+# ---- 3b. TP / DP replicas: gradient sum of sequence-parallel parameters, startup broadcast -------------------------
+
+
+def _replica_worker(rank: int, world_size: int, init_file: str, work_dir: str, mode: str) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=Path(init_file).as_uri(), rank=rank, world_size=world_size)
+    try:
+        work = Path(work_dir)
+        model, adapter = _build()
+        groups = dict(tp_group=dist.group.WORLD) if mode in ("tp_grad", "sync_tp") else dict(dp_group=dist.group.WORLD)
+        trainer = PRMCPTTrainer(
+            model=None, adapter=adapter, config=_config(work / mode / f"rank{rank}", grad_clip_norm=0.0), **groups
+        )
+        if mode == "tp_grad":
+            params = {name: nn.Parameter(torch.zeros(3)) for name in ("sp", "sp_off", "prm_mark", "both", "plain")}
+            params["sp"].sequence_parallel = True  # what Megatron sets on a norm under --sequence-parallel
+            params["sp_off"].sequence_parallel = False  # the same norm without sequence parallelism
+            params["prm_mark"].sum_gradients_across_tp_domain = True
+            params["both"].sequence_parallel = params["both"].sum_gradients_across_tp_domain = True
+            trainer.dense_optimizer = torch.optim.AdamW(list(params.values()), lr=0.0)
+            for param in params.values():
+                param.grad = torch.full((3,), float(rank + 1))  # each TP rank saw its own sequence shard
+            norm = trainer._allreduce_dense_gradients()
+            torch.save(
+                {"grads": {name: p.grad for name, p in params.items()}, "norm": norm}, work / f"{mode}{rank}.pt"
+            )
+            return
+
+        # every rank initialized its dense PRM state from its own RNG stream
+        generator = torch.Generator().manual_seed(100 + rank)
+        with torch.no_grad():
+            for name, tensor in model.state_dict().items():
+                if ".prm_module." in name and tensor.is_floating_point():
+                    tensor.add_(torch.randn(tensor.shape, generator=generator).to(tensor.dtype))
+        sharded_name = next(name for name, _ in model.named_parameters() if ".prm_module.reader." in name)
+        if mode == "sync_tp":  # a TP-sharded parameter holds a different shard on every TP rank
+            dict(model.named_parameters())[sharded_name].tensor_model_parallel = True
+        before = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+        if mode == "sync_broken":
+            dist.broadcast = lambda tensor, src, group=None: None  # a broadcast that silently moved nothing
+            with pytest.raises(RuntimeError, match="dense PRM state differs over the dense-DP group"):
+                trainer.sync_dense_prm_state_at_startup()
+            return
+        synced = trainer.sync_dense_prm_state_at_startup()
+        after = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+        torch.save(
+            {"before": before, "after": after, "synced": synced, "tp_sharded": sharded_name}, work / f"{mode}{rank}.pt"
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_sequence_parallel_parameters_sum_their_gradient_over_the_tp_group(tmp_path):
+    """Under sequence parallelism every TP rank backpropagates its own sequence shard into the replicated
+    pre_attn norms (unfrozen in Polish and OPD): their gradient is the sum over the TP group, as Megatron's
+    ``_allreduce_non_tensor_model_parallel_grads`` computes it. Without it the TP replicas drift apart."""
+    _spawn(tmp_path, "tp_grad", worker=_replica_worker)
+    ranks = [torch.load(tmp_path / f"tp_grad{rank}.pt") for rank in range(2)]
+    for rank, saved in enumerate(ranks):
+        for name in ("sp", "prm_mark", "both"):
+            assert saved["grads"][name].tolist() == [3.0] * 3, name  # 1 + 2, once (not twice for both marks)
+        for name in ("sp_off", "plain"):
+            assert saved["grads"][name].tolist() == [float(rank + 1)] * 3, name
+    # a TP-replicated parameter counts once in the norm: rank 0's 3 summed and 2 local parameters of 3 elements
+    assert ranks[0]["norm"] == ranks[1]["norm"] == pytest.approx((3 * 3 * 9.0 + 2 * 3 * 1.0) ** 0.5)
+
+
+def _is_dense_prm(name: str) -> bool:
+    return ".prm_module." in name and ".memory_table." not in name
+
+
+@pytest.mark.parametrize("mode", ["sync_dp", "sync_tp"])
+def test_dense_prm_state_is_broadcast_from_rank_0_at_startup(tmp_path, mode):
+    _spawn(tmp_path, mode, worker=_replica_worker)
+    rank0, rank1 = (torch.load(tmp_path / f"{mode}{rank}.pt") for rank in range(2))
+    dense = [name for name in rank0["before"] if _is_dense_prm(name)]
+    assert any(".reader." in name for name in dense) and any(".centerer." in name for name in dense)
+    tp_sharded = rank0["tp_sharded"]
+    kept_own = {tp_sharded} if mode == "sync_tp" else set()  # a TP shard is each TP rank's own
+    assert rank0["synced"] == rank1["synced"] > 0
+
+    differed = 0
+    for name in dense:
+        differed += not torch.equal(rank0["before"][name], rank1["before"][name])
+        assert torch.equal(rank0["after"][name], rank0["before"][name]), name  # rank 0 is the source
+        expected = rank1["before"][name] if name in kept_own else rank0["before"][name]
+        assert torch.equal(rank1["after"][name], expected), name
+    assert differed > 4  # the replicas really started apart
+    assert not torch.equal(rank1["after"][tp_sharded], rank0["after"][tp_sharded]) or mode == "sync_dp"
+    # bank-sharded tables and the backbone are not this broadcast's business
+    for name in rank1["before"]:
+        if not _is_dense_prm(name):
+            assert torch.equal(rank1["after"][name], rank1["before"][name]), name
+    assert any(
+        ".memory_table." in name and not torch.equal(rank1["after"][name], rank0["after"][name])
+        for name in rank1["after"]
+    )
+
+
+def test_startup_broadcast_is_verified_by_a_checksum(tmp_path):
+    _spawn(tmp_path, "sync_broken", worker=_replica_worker)
+
+
+def test_startup_sync_is_a_no_op_without_a_multi_rank_group(tmp_path):
+    model, adapter = _build()
+    before = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path))
+    names = [name for name, _, _ in trainer._replicated_dense_prm_tensors()]
+    assert names == sorted(names) and len(names) == len(set(names)) and all(_is_dense_prm(name) for name in names)
+    assert trainer.sync_dense_prm_state_at_startup() == 0
+    assert all(torch.equal(tensor, before[name]) for name, tensor in model.state_dict().items())
+
+
+# ---- 3c. checkpoints: (step, phase, save_seq), stale runs, mid-OPD resume under weights_only ----------------------
+
+
+def test_a_fresh_run_never_resumes_into_an_earlier_runs_checkpoints(tmp_path):
+    """An earlier run left step-12 snapshots in the checkpoint directory. A new run without ``--resume`` that
+    dies at step 3 must resume at its own step 2, not at the old run's step 12."""
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    _, old_adapter = _build()
+    old = PRMCPTTrainer(model=None, adapter=old_adapter, config=_config(tmp_path, cpt_only=True))
+    old.train_wave(cpt_data=_dataset(corpus))
+    rank_dir = str(tmp_path / "ckpt" / "rank_0000")
+    assert max(intact_steps(rank_dir)) == 12
+
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, cpt_only=True))
+    train_step = trainer._train_step_cpt
+
+    def dying_step(batch):
+        if trainer.global_step == 3:
+            raise _Interrupted
+        return train_step(batch)
+
+    trainer._train_step_cpt = dying_step
+    with pytest.raises(_Interrupted):
+        trainer.train_wave(cpt_data=_dataset(corpus))
+    assert set(intact_snapshots(rank_dir)) == {SnapshotKey(step=2, phase="fill", save_seq=1)}
+
+    _, resumed_adapter = _build()
+    resumed = PRMCPTTrainer(model=None, adapter=resumed_adapter, config=_config(tmp_path, cpt_only=True))
+    assert resumed.resume_from_checkpoint(cpt_data=_dataset(corpus)) == (2, "fill")
+    # a resumed run keeps the directory it restored from
+    resumed.train_wave()
+    assert resumed.phase == "export_done" and resumed.global_step == 12
+
+
+def test_the_last_polish_step_and_export_done_are_different_snapshots(tmp_path):
+    """Step 12 is saved twice: after the last Polish step and as ``export_done``. A rank that lost the second
+    save must not be paired with a rank that kept it just because both hold "step 12"."""
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, cpt_only=True))
+    trainer.train_wave(cpt_data=_dataset(corpus))
+    rank_dir = tmp_path / "ckpt" / "rank_0000"
+    snapshots = intact_snapshots(str(rank_dir))
+    assert {(key.step, key.phase) for key in snapshots} == {(12, "wave1_polish"), (12, "export_done")}
+    polish, export_done = sorted(snapshots, key=SnapshotKey.recency)
+    assert export_done.save_seq == polish.save_seq + 1 == 7  # saves at steps 2, 4, ..., 12 and export_done
+    latest = json.loads((rank_dir / LATEST_FILE).read_text())
+    assert (latest["step"], latest["phase"], latest["save_seq"]) == tuple(export_done)
+
+    # this rank's export_done save was torn: what it still holds is the Polish snapshot, and that is what it resumes
+    os.remove(Path(snapshots[export_done]) / META_FILE)
+    _, resumed_adapter = _build()
+    resumed = PRMCPTTrainer(model=None, adapter=resumed_adapter, config=_config(tmp_path, cpt_only=True))
+    assert resumed.resume_from_checkpoint(cpt_data=_dataset(corpus)) == (12, "wave1_polish")
+    assert resumed.phase_step == 4
+    resumed.train_wave()
+    assert resumed.phase == "export_done"
+    assert max(intact_snapshots(str(rank_dir)), key=SnapshotKey.recency) == SnapshotKey(12, "export_done", 7)
+
+
+def test_checkpoints_store_the_corpus_cursor_without_the_dedup_hash_set(tmp_path):
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    dataset = _dataset(corpus)
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, cpt_only=True))
+    trainer.train_wave(cpt_data=dataset)
+    assert "seen_hashes" in dataset.state_dict()  # the stream's default cursor carries the whole set
+    slot = json.loads((tmp_path / "ckpt" / "rank_0000" / LATEST_FILE).read_text())["latest_slot"]
+    saved = torch.load(tmp_path / "ckpt" / "rank_0000" / slot / DATA_FILE, weights_only=True)
+    cursor = saved["data_state"]["cpt"]
+    assert "seen_hashes" not in cursor and cursor["seen_hashes_digest"] == dataset.state_dict()["seen_hashes_digest"]
+    assert cursor["seen_doc_count"] == dataset.seen_doc_count > 0
+
+    # the set is rebuilt from the corpus on resume and checked against the digest
+    resumed_dataset = _dataset(corpus)
+    _, resumed_adapter = _build()
+    resumed = PRMCPTTrainer(model=None, adapter=resumed_adapter, config=_config(tmp_path, cpt_only=True))
+    resumed.resume_from_checkpoint(cpt_data=resumed_dataset)
+    assert resumed_dataset.seen_doc_count == dataset.seen_doc_count
+    assert resumed_dataset.state_dict()["seen_hashes"] == dataset.state_dict()["seen_hashes"]
+
+
+def test_opd_interrupted_mid_phase_resumes_from_a_weights_only_checkpoint(tmp_path):
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    replay = _write_opd_replay(tmp_path / "opd_rollouts.jsonl")
+
+    def opd_data():
+        return OPDReplayJSONLDataset(replay, wave_banks=WAVE_BANKS, loop=True)
+
+    _, continuous_adapter = _build()
+    continuous = PRMCPTTrainer(model=None, adapter=continuous_adapter, config=_config(tmp_path / "continuous"))
+    continuous.train_wave(cpt_data=_dataset(corpus), opd_data=opd_data())
+
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path / "run"))
+    train_step = trainer._train_step_opd
+
+    def dying_step(sample):
+        if trainer.global_step == 15:  # OPD steps 13 and 14 ran and step 14 was checkpointed
+            raise _Interrupted
+        return train_step(sample)
+
+    trainer._train_step_opd = dying_step
+    with pytest.raises(_Interrupted):
+        trainer.train_wave(cpt_data=_dataset(corpus), opd_data=opd_data())
+    rank_dir = tmp_path / "run" / "ckpt" / "rank_0000"
+    newest = max(intact_snapshots(str(rank_dir)), key=SnapshotKey.recency)
+    assert (newest.step, newest.phase) == (14, "opd")
+    # the archive on disk is still the one from before OPD, and says so
+    assert json.loads((tmp_path / "run" / "export" / "prm_manifest.json").read_text())["phase"] == "cpt_done"
+
+    # PyTorch >= 2.6 loads with weights_only=True by default: the mid-OPD checkpoint holds tensors only
+    saved = torch.load(Path(intact_snapshots(str(rank_dir))[newest]) / DATA_FILE, weights_only=True)
+    reservoirs = saved["opd_kl"]["reservoirs"]
+    assert {"all", "active"} <= set(reservoirs) and any(key.startswith("bank:") for key in reservoirs)
+    assert all(isinstance(count, int) and isinstance(rows, torch.Tensor) for count, rows in reservoirs.values())
+    assert saved["opd_kl"]["steps"] == 2 and reservoirs["all"][0] == 2 * 40  # 2 steps of one replayed sequence
+
+    _, resumed_adapter = _build()
+    resumed = PRMCPTTrainer(model=None, adapter=resumed_adapter, config=_config(tmp_path / "run"))
+    assert resumed.resume_from_checkpoint(opd_data=opd_data()) == (14, "opd")
+    assert resumed.phase_step == 2 and resumed.opd_kl.steps == 2
+    assert resumed.opd_kl.state()["reservoirs"].keys() == reservoirs.keys()
+    for key, (count, rows) in resumed.opd_kl.state()["reservoirs"].items():
+        assert count == reservoirs[key][0] and torch.equal(rows, reservoirs[key][1]), key
+    resumed.train_wave()
+
+    assert resumed.phase == "completed" and resumed.global_step == continuous.global_step == 16
+    assert resumed.loss_history == continuous.loss_history[14:]  # bit-identical OPD steps after the resume point
+    assert resumed.opd_kl_report["per_bank_p95_kl"] == continuous.opd_kl_report["per_bank_p95_kl"]
+    assert resumed.opd_kl_report["global"] == continuous.opd_kl_report["global"]
+    for run in ("run", "continuous"):
+        manifest = _verify_manifest(str(tmp_path / run / "export"))
+        assert manifest["phase"] == "opd_done" and manifest["opd_steps"] == 4
+    shas = [
+        {
+            s["file"]: s["sha256"]
+            for s in json.loads((tmp_path / run / "export" / "prm_manifest.json").read_text())["shards"]
+        }
+        for run in ("run", "continuous")
+    ]
+    assert shas[0] == shas[1]
+
+
+def test_per_bank_kl_state_is_tensors_and_older_numpy_states_still_load():
+    accumulator = PerBankKLAccumulator(max_samples_per_bank=8)
+    generator = torch.Generator().manual_seed(3)
+    for _ in range(3):
+        kl = torch.rand(6, generator=generator)
+        accumulator.update(kl, kl, kl, torch.tensor([[0, 1]] * 6), torch.tensor([True] * 5 + [False]), "thinking")
+    state = accumulator.state()
+    assert all(
+        isinstance(rows, torch.Tensor) and rows.dtype == torch.float32 for _, rows in state["reservoirs"].values()
+    )
+    state["reservoirs"]["all"][1].zero_()  # the state owns its rows
+    assert float(np.abs(accumulator._reservoirs["all"].rows).sum()) > 0
+    state = accumulator.state()
+
+    report_fields = dict(wave_id=1, wave_banks=[0, 1], mode="forward_kl", temperature=1.0)
+
+    def report_of(acc):
+        report = acc.report(**report_fields)
+        report.pop("created_at_utc")
+        return report
+
+    legacy = {
+        **state,
+        "reservoirs": {key: (count, rows.numpy().copy()) for key, (count, rows) in state["reservoirs"].items()},
+    }
+    for saved in (state, legacy):
+        restored = PerBankKLAccumulator(max_samples_per_bank=8)
+        restored.update(
+            torch.ones(2), torch.ones(2), torch.ones(2), torch.tensor([[1, 1]] * 2), torch.tensor([True] * 2)
+        )
+        restored.load_state(saved)  # replaces, does not add to, what the accumulator held
+        assert report_of(restored) == report_of(accumulator) and restored.steps == 3
+        merged = PerBankKLAccumulator(max_samples_per_bank=8)
+        merged.merge([saved, None])
+        assert merged.steps == 3 and merged._reservoirs["all"].count == 18
 
 
 # ---- 4. OPD: replay JSONL -> online early layers -> KL -> per-bank p95 report ------------------------------------
@@ -901,7 +1236,12 @@ def test_wave2_in_a_new_process_loads_the_sealed_dense_state_and_trains(tmp_path
     # the Wave 2 archive records the seal it was trained against
     manifest = json.loads((tmp_path / "w2" / "export" / "prm_manifest.json").read_text())
     assert manifest["pre_attn_sha256"] == wave1.sealed_sha256 and manifest["active_bank_ids"] == wave2_banks
-    assert json.loads((tmp_path / "w1" / "export" / "prm_manifest.json").read_text())["pre_attn_sha256"] is None
+    assert manifest["phase"] == "cpt_done" and manifest["opd_steps"] == 0  # this Wave 2 run is cpt-only
+    # Wave 1's archive is the one exported after OPD and after the seal: it carries the same seal, so Stage 5's
+    # merge finds one pre_attn digest on every wave
+    wave1_manifest = json.loads((tmp_path / "w1" / "export" / "prm_manifest.json").read_text())
+    assert wave1_manifest["phase"] == "opd_done" and wave1_manifest["opd_steps"] == 4
+    assert wave1_manifest["pre_attn_sha256"] == wave1.sealed_sha256 == manifest["pre_attn_sha256"]
 
 
 # ---- 4c. real-cluster startup details ------------------------------------------------------------------------------
@@ -1111,6 +1451,211 @@ def test_stage2_benchmark_writes_measured_metrics_the_calibration_gate_can_load(
         assert provenance["sha256"] == hashlib.sha256(out.read_bytes()).hexdigest()
     finally:
         sys.path.remove(str(YETO_WORKTREE))
+
+
+def test_stage2_out_of_memory_on_a_rank_leaves_a_marker_and_enters_no_collective(tmp_path, monkeypatch):
+    """The other ranks are still inside the step's TP / EP / DP collectives: a WORLD vote from the rank that ran
+    out of memory would wait for them forever. It writes its marker and dies instead."""
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, check_step0_identity=False))
+    train_step = trainer._train_step_cpt
+    collectives_after_oom: list[str] = []
+    out_of_memory = False
+
+    def step_that_runs_out_of_memory(batch):
+        nonlocal out_of_memory
+        if trainer.global_step == 2:
+            out_of_memory = True
+            raise torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 3.50 GiB\nmore detail")
+        return train_step(batch)
+
+    def spy(name, original):
+        def wrapped(*args, **kwargs):
+            if out_of_memory:
+                collectives_after_oom.append(name)
+            return original(*args, **kwargs)
+
+        return wrapped
+
+    trainer._train_step_cpt = step_that_runs_out_of_memory
+    for name in ("_world_any", "_reduce_max"):
+        monkeypatch.setattr(trainer, name, spy(name, getattr(trainer, name)))  # noqa: B009
+    for name in ("all_reduce", "barrier", "all_gather_object", "broadcast"):
+        monkeypatch.setattr(dist, name, spy(name, getattr(dist, name)))  # noqa: B009
+
+    metrics_out = tmp_path / "stage2" / "metrics.json"
+    marker_path = prm_cpt_trainer.stage2_oom_marker_path(str(metrics_out), trainer.rank)
+    assert marker_path == f"{metrics_out}.oom.rank_0000.json"
+    os.makedirs(metrics_out.parent)
+    Path(marker_path).write_text("{}")  # an earlier run's marker
+    with pytest.raises(prm_cpt_trainer.Stage2OutOfMemoryError, match="rank 0 after 2 of 4 steps") as raised:
+        trainer.run_stage2_benchmark(
+            _dataset(_write_corpus(tmp_path / "corpus.jsonl")), steps=4, oom_marker_path=marker_path
+        )
+    assert isinstance(raised.value.__cause__, torch.OutOfMemoryError)
+    assert collectives_after_oom == []
+    assert not metrics_out.exists()
+    marker = json.loads(Path(marker_path).read_text())
+    assert marker["schema"] == prm_cpt_trainer.STAGE2_OOM_MARKER_SCHEMA and marker["oom_detected"] is True
+    assert (marker["rank"], marker["sustained_steps"], marker["requested_steps"]) == (0, 2, 4)
+    assert marker["error"] == "CUDA out of memory. Tried to allocate 3.50 GiB"
+
+    # the CLI wrapper lets the error out (a non-zero exit) and writes no metrics document
+    _, cli_adapter = _build()
+    cli_trainer = PRMCPTTrainer(
+        model=None, adapter=cli_adapter, config=_config(tmp_path / "cli", check_step0_identity=False)
+    )
+    cli_trainer._train_step_cpt = lambda batch: (_ for _ in ()).throw(torch.OutOfMemoryError("oom"))
+    args = SimpleNamespace(stage2_benchmark_steps=4, stage2_metrics_out=str(metrics_out), resume=False)
+    with pytest.raises(prm_cpt_trainer.Stage2OutOfMemoryError):
+        prm_cpt_trainer._run_trainer(cli_trainer, args, _dataset(str(tmp_path / "corpus.jsonl")), None, cluster={})
+    assert not metrics_out.exists() and json.loads(Path(marker_path).read_text())["sustained_steps"] == 0
+
+
+def test_stage2_metrics_report_the_w4a8_backend_as_it_is_at_the_end_of_the_run(tmp_path, monkeypatch):
+    """The startup report is taken before any expert GEMM ran its self-test. A backend that failed one during
+    the benchmark was replaced, and the metrics must say what the measured steps really ran on."""
+    from miles_plugins.kernels import frozen_block_fp8, mxfp4_transpose_mxfp8
+    from miles_plugins.models.kimi_k3 import mxfp4_experts
+
+    startup = frozen_block_fp8.check_blackwell_accel_status("cpu")
+    startup["w4a8_mxfp8"] = dict(startup["w4a8_mxfp8"], backend="triton_dot_scaled", native=True, fake_qat=False)
+    live = dict(mxfp4_transpose_mxfp8.get_mxfp4_kernel_backend_info("cpu"))
+    monkeypatch.setattr(mxfp4_transpose_mxfp8, "get_mxfp4_kernel_backend_info", lambda device=None: dict(live))
+    monkeypatch.setattr(mxfp4_experts, "prm_v6_experts_enabled", lambda: True)
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+
+    def metrics_of(run: str) -> dict:
+        _, adapter = _build()
+        trainer = PRMCPTTrainer(
+            model=None,
+            adapter=adapter,
+            config=_config(tmp_path / run, check_step0_identity=False),
+            accel_status=startup,
+        )
+        return trainer.run_stage2_benchmark(_dataset(corpus), steps=2)
+
+    # the self-test failed since startup: the steps ran the Fake-QAT reference, whatever the startup report said
+    live.update(backend=mxfp4_transpose_mxfp8.BACKEND_REFERENCE, fake_qat=True)
+    metrics = metrics_of("fell_back")
+    assert metrics["accel"]["w4a8_mxfp8"] == mxfp4_transpose_mxfp8.BACKEND_REFERENCE
+    assert metrics["w4a8_fwd_active"] is False and metrics["mxfp8_dx_active"] is False
+    assert metrics["oom_detected"] is False
+
+    live.update(backend=mxfp4_transpose_mxfp8.BACKEND_TORCH_SCALED_MM, fake_qat=False)
+    metrics = metrics_of("native")
+    assert metrics["accel"]["w4a8_mxfp8"] == mxfp4_transpose_mxfp8.BACKEND_TORCH_SCALED_MM
+    assert metrics["w4a8_fwd_active"] is True
+
+
+# ---- Stage-1 routing of a single-document microbatch --------------------------------------------------------------
+
+
+def test_single_document_microbatch_routes_on_causal_turn_anchors(tmp_path):
+    """The uint32 corpus path hands ``(start, end)`` turns: routed as they are, a turn's bank ids would be pooled
+    from the very tokens that read them. The context gets ``(start, end, anchor_end)`` instead."""
+    _, adapter = _build()
+    generator = torch.Generator().manual_seed(5)
+    tokens = torch.randint(2, VOCAB, (50,), generator=generator)
+    mask = torch.ones(50, dtype=torch.bool)
+    mask[:4] = False
+    microbatch = prm_cpt_trainer._single_document_microbatch(
+        tokens, mask, turn_spans=[(4, 28), (28, 50)], system_prefix_len=4, pad_multiple=SEQ_LEN
+    )
+    assert microbatch.turn_spans == [[(4, 28), (28, 50)], []]  # the document, then the padding
+
+    ctx = adapter.context(microbatch, WAVE_BANKS)
+    anchors = [causal_anchor_end(microbatch.loss_mask, start, end) for start, end in ((4, 28), (28, 50))]
+    assert anchors == [4 + 24 // 8, 28 + 22 // 8]
+    assert ctx.turn_spans == [[(4, 28, anchors[0]), (28, 50, anchors[1])], []]
+    assert ctx.system_prefix_lens == microbatch.system_prefix_lens
+
+    with torch.no_grad():
+        adapter.forward_logits(microbatch, WAVE_BANKS)
+    active = adapter.last_context.prm_active_mask[:, 0]
+    expected = torch.zeros(SEQ_LEN, dtype=torch.bool)
+    for (_, end), anchor in zip(((4, 28), (28, 50)), anchors, strict=True):
+        expected[anchor:end] = True  # only the tokens after their turn's anchor
+    assert torch.equal(active.cpu(), expected)
+
+    # a span that already carries its anchor is kept; an OPD replay presets its bank ids and routes nothing
+    microbatch.turn_spans[0][0] = (4, 28, 20)
+    assert adapter.context(microbatch, WAVE_BANKS).turn_spans[0] == [(4, 28, 20), (28, 50, anchors[1])]
+    replayed = prm_cpt_trainer.microbatch_from_opd_sample(
+        next(iter(OPDReplayJSONLDataset(_write_opd_replay(tmp_path / "opd.jsonl"), wave_banks=WAVE_BANKS)))
+    )
+    assert adapter.context(replayed, WAVE_BANKS).turn_spans is None
+
+
+# ---- startup environment guards -----------------------------------------------------------------------------------
+
+
+def _guard_args(*extra: str):
+    return build_arg_parser().parse_args(["--enable-prm-v6", *extra])
+
+
+@pytest.fixture
+def _clean_guard_env(monkeypatch):
+    from miles_plugins.models.kimi_k3 import mxfp4_experts
+
+    for name in (
+        "MILES_ENABLE_PRM_V6",
+        "MILES_K31_KDA_BLOCK_FP8",
+        "MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL",
+        "NCCL_NVLS_ENABLE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(mxfp4_experts, "_prm_v6_global_enabled", False)
+
+
+def test_env_guards_pass_with_the_environment_the_launcher_exports(_clean_guard_env, monkeypatch):
+    """yeto's launcher always exports ``MILES_ENABLE_PRM_V6=1``. The guard used to look for ``m_splits`` in the
+    signature of ``PRMMXFP4GroupedLinearFunction.forward``, where it travels in ``*options``: every rank of every
+    production launch exited with status 2 before building the model."""
+    import inspect
+
+    from miles_plugins.models.kimi_k3 import mxfp4_experts
+
+    forward = inspect.signature(mxfp4_experts.PRMMXFP4GroupedLinearFunction.forward).parameters
+    assert "m_splits" not in forward and "options" in forward  # why the signature cannot be asked
+
+    assert prm_cpt_trainer._apply_prm_env_guards(_guard_args()) == 0
+    monkeypatch.setenv("MILES_ENABLE_PRM_V6", "1")
+    assert mxfp4_experts.prm_v6_experts_enabled()
+    assert prm_cpt_trainer._grouped_expert_support_present()
+    assert prm_cpt_trainer._apply_prm_env_guards(_guard_args()) == 0
+    monkeypatch.setenv("MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL", "1")
+    assert prm_cpt_trainer._apply_prm_env_guards(_guard_args("--require-native-blackwell-accel")) == 0
+
+
+@pytest.mark.parametrize(
+    "env, argv, message",
+    [
+        ({"MILES_K31_KDA_BLOCK_FP8": "1"}, (), "MILES_K31_KDA_BLOCK_FP8=1 quantizes the KDA projections"),
+        ({"MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL": "1"}, (), "without --require-native-blackwell-accel"),
+        ({}, ("--pp-size", "2"), "needs --pp-size 1"),
+    ],
+)
+def test_env_guards_still_refuse_what_corrupts_a_run(_clean_guard_env, monkeypatch, caplog, env, argv, message):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with caplog.at_level("ERROR", logger=prm_cpt_trainer.logger.name), pytest.raises(SystemExit) as exited:
+        prm_cpt_trainer._apply_prm_env_guards(_guard_args(*argv))
+    assert exited.value.code == 2 and message in caplog.text
+
+
+def test_env_guards_refuse_prm_v6_experts_without_the_grouped_kernel_path(_clean_guard_env, monkeypatch, caplog):
+    from miles_plugins.kernels import mxfp4_transpose_mxfp8
+    from miles_plugins.models.kimi_k3 import mxfp4_experts
+
+    monkeypatch.setenv(mxfp4_experts.ENABLE_PRM_V6_ENV, "1")
+    monkeypatch.delattr(mxfp4_transpose_mxfp8, "_grouped_apply")
+    assert not prm_cpt_trainer._grouped_expert_support_present()
+    with caplog.at_level("ERROR", logger=prm_cpt_trainer.logger.name), pytest.raises(SystemExit) as exited:
+        prm_cpt_trainer._apply_prm_env_guards(_guard_args())
+    assert exited.value.code == 2 and "needs grouped-expert m_splits support" in caplog.text
+    monkeypatch.delenv(mxfp4_experts.ENABLE_PRM_V6_ENV)
+    assert prm_cpt_trainer._apply_prm_env_guards(_guard_args()) == 0  # without the switch the path is not needed
 
 
 # ---- CLI contract -------------------------------------------------------------------------------------------------

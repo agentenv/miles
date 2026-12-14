@@ -399,6 +399,44 @@ def test_resume_is_elementwise_identical(tmp_path, include_seen_hashes, dp_rank,
     assert saw_pending
 
 
+@pytest.mark.parametrize("include_seen_hashes", [True, False])
+def test_resume_with_whole_documents_held_back_is_elementwise_identical(tmp_path, include_seen_hashes):
+    """``split_short_docs=False`` moves a document that does not fit the rest of a sample whole to the next one. A
+    checkpoint taken in between has it pending at token offset 0, which the resume used to reject as invalid."""
+    paths = mixed_corpus(tmp_path)
+    kw = dict(seq_len=48, split_short_docs=False)
+    continuous = list(make_dataset(paths, **kw))
+    assert len(continuous) > 6
+    pending_offsets = set()
+    for cut in range(1, len(continuous)):
+        ds = make_dataset(paths, **kw)
+        it = iter(ds)
+        head = [next(it) for _ in range(cut)]
+        state = json.loads(json.dumps(ds.state_dict(include_seen_hashes=include_seen_hashes)))
+        if state["pending"] is not None:
+            pending_offsets.add(state["pending"]["token_offset"] == 0)
+        resumed = make_dataset(paths, **kw)
+        resumed.load_state_dict(state)
+        assert_samples_equal(head + list(resumed), continuous)
+        assert resumed.stats() == make_dataset_stats(paths, kw)
+    assert pending_offsets == {True, False}  # both a document held back whole and one split mid-way were resumed
+
+
+def test_resume_still_rejects_a_pending_offset_outside_the_document(tmp_path):
+    paths = mixed_corpus(tmp_path)
+    kw = dict(seq_len=48, split_short_docs=False)
+    ds = make_dataset(paths, **kw)
+    it = iter(ds)
+    state = None
+    while state is None or state["pending"] is None:
+        next(it)
+        state = ds.state_dict()
+    for bad in (-1, 10**6):
+        broken = dict(state, pending=dict(state["pending"], token_offset=bad))
+        with pytest.raises(RuntimeError, match="Pending token_offset"):
+            make_dataset(paths, **kw).load_state_dict(broken)
+
+
 def make_dataset_stats(paths, kw):
     ds = make_dataset(paths, **kw)
     list(ds)

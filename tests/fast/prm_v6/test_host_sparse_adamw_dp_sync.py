@@ -3,10 +3,13 @@
 per-rank dual-slot NVMe snapshots with dataloader cursors, and atomic kernel JIT."""
 
 import ctypes
+import json
 import os
+import shutil
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
@@ -14,15 +17,21 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 
-from miles_plugins.optim import host_sparse_adamw
+from miles_plugins.optim import host_sparse_adamw, nvme_dual_slot_ckpt
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW, build_sparse_adamw_library
 from miles_plugins.optim.nvme_dual_slot_ckpt import (
+    DATA_FILE,
+    LATEST_FILE,
+    META_FILE,
     DataloaderCursor,
     DualSlotNVMeCheckpointer,
     ShardTopology,
+    SnapshotKey,
     compute_seen_hashes_digest,
+    find_common_consistent_snapshot,
     find_common_consistent_step,
     find_common_consistent_step_across_ranks,
+    intact_snapshots,
     rank_dir_name,
 )
 
@@ -467,6 +476,389 @@ def test_tampered_trainer_state_invalidates_slot(tmp_path):
     assert (step, slot) == (1, "slot_a")
     with pytest.raises(RuntimeError, match="No intact checkpoint for step 2"):
         ckpt.load_checkpoint(step=2)
+
+
+# ---------------------------------------------------------------------------
+# save_seq, (step, phase, save_seq) snapshots, stale slots, disk budget
+# ---------------------------------------------------------------------------
+
+
+def _rank_ckpt(root: Path, rank: int, **kwargs) -> DualSlotNVMeCheckpointer:
+    fields = dict(shard_bytes=1024, safety_margin_bytes=0, validate_fs=False, rank_id=rank)
+    fields.update(kwargs)
+    return DualSlotNVMeCheckpointer(str(root), **fields)
+
+
+def _save(ckpt: DualSlotNVMeCheckpointer, step: int, phase: str, value: float = 0.0) -> str:
+    return ckpt.save_checkpoint(
+        step=step, state_dict={"x": torch.full((4,), value)}, trainer_state={"phase": phase, "global_step": step}
+    )
+
+
+def _json(path: str | Path) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def test_save_seq_grows_with_every_save_and_is_recorded_with_the_phase(tmp_path):
+    ckpt = _rank_ckpt(tmp_path, 0)
+    seen = []
+    for step, phase in ((2, "fill"), (4, "fill"), (4, "export_done"), (6, "opd")):
+        slot_dir = _save(ckpt, step, phase)
+        meta, latest = _json(Path(slot_dir) / META_FILE), _json(Path(ckpt.rank_dir) / LATEST_FILE)
+        assert (meta["step"], meta["phase"]) == (step, phase)
+        assert (latest["step"], latest["phase"], latest["save_seq"]) == (step, phase, meta["save_seq"])
+        assert latest["latest_slot"] == meta["slot"] == os.path.basename(slot_dir)
+        seen.append(meta["save_seq"])
+    assert seen == [1, 2, 3, 4]
+    assert set(intact_snapshots(ckpt.rank_dir)) == {SnapshotKey(4, "export_done", 3), SnapshotKey(6, "opd", 4)}
+
+    # a new process on the same directory keeps counting from what the directory records
+    assert _json(Path(_save(_rank_ckpt(tmp_path, 0), 8, "opd")) / META_FILE)["save_seq"] == 5
+
+
+def test_ranks_agree_on_step_phase_and_save_seq_not_on_the_step_alone(tmp_path):
+    """Rank 0 holds the last Fill step and the ``export_done`` snapshot of the same step; rank 1 died while
+    writing the latter. Agreeing on "step 4" would restore ``export_done`` on rank 0 and ``fill`` on rank 1."""
+    ckpts = [_rank_ckpt(tmp_path, rank) for rank in range(2)]
+    for ckpt in ckpts:
+        _save(ckpt, 2, "fill")
+        _save(ckpt, 4, "fill", value=1.0)
+    _save(ckpts[0], 4, "export_done", value=2.0)  # overwrites rank 0's step-2 slot
+    torn_dir = _save(ckpts[1], 4, "export_done", value=2.0)
+    os.remove(os.path.join(torn_dir, META_FILE))
+
+    rank_dirs = [ckpt.rank_dir for ckpt in ckpts]
+    common = find_common_consistent_snapshot(rank_dirs)
+    assert common == SnapshotKey(step=4, phase="fill", save_seq=2)
+    assert find_common_consistent_step(rank_dirs) == 4
+    # the step alone names two different snapshots on rank 0
+    assert {key.phase for key in intact_snapshots(rank_dirs[0]) if key.step == 4} == {"fill", "export_done"}
+
+    for ckpt in ckpts:
+        loaded = _rank_ckpt(tmp_path, ckpt.rank_id).load_resume_state(snapshot=common)
+        assert loaded.trainer_state["phase"] == "fill" and torch.equal(loaded.state_dict["x"], torch.ones(4))
+    with pytest.raises(RuntimeError, match="No intact checkpoint for snapshot"):
+        ckpts[1].load_resume_state(snapshot=SnapshotKey(4, "export_done", 3))
+
+
+def test_restoring_a_snapshot_repoints_latest_and_drops_what_is_newer(tmp_path):
+    ckpts = [_rank_ckpt(tmp_path, rank) for rank in range(2)]
+    for ckpt in ckpts:
+        _save(ckpt, 2, "fill")
+        _save(ckpt, 4, "fill")
+    _save(ckpts[0], 6, "fill")  # rank 0 got one save further than rank 1 before the crash
+    common = find_common_consistent_snapshot([ckpt.rank_dir for ckpt in ckpts])
+    assert common == SnapshotKey(4, "fill", 2)
+
+    for ckpt in ckpts:
+        loaded = ckpt.load_resume_state(snapshot=common)
+        latest = _json(Path(ckpt.rank_dir) / LATEST_FILE)
+        assert (latest["latest_slot"], latest["step"], latest["save_seq"]) == (loaded.slot_name, 4, 2)
+    # rank 0's step 6 is gone; rank 1 keeps its older step 2 as the fallback slot
+    assert set(intact_snapshots(ckpts[0].rank_dir)) == {common}
+    assert set(intact_snapshots(ckpts[1].rank_dir)) == {SnapshotKey(2, "fill", 1), common}
+
+    # the run continues: both ranks number the next save alike and it never lands on the restored slot
+    for ckpt in ckpts:
+        slot_dir = _save(ckpt, 6, "fill")
+        assert _json(Path(slot_dir) / META_FILE)["save_seq"] == 3
+        assert set(intact_snapshots(ckpt.rank_dir)) == {common, SnapshotKey(6, "fill", 3)}
+    assert find_common_consistent_snapshot([ckpt.rank_dir for ckpt in ckpts]) == SnapshotKey(6, "fill", 3)
+
+
+def test_reset_slots_keeps_an_earlier_run_out_of_this_run(tmp_path):
+    old_run = _rank_ckpt(tmp_path, 0)
+    for step in (50, 100):
+        _save(old_run, step, "opd")
+
+    new_run = _rank_ckpt(tmp_path, 0)
+    new_run.reset_slots()
+    assert intact_snapshots(new_run.rank_dir) == {} and new_run.slot_usage_bytes() == 0
+    assert not os.path.exists(new_run.latest_pointer_path)
+    _save(new_run, 2, "fill")
+    # without the reset the old run's step 100 (save_seq 2) would still be the newest snapshot here
+    assert set(intact_snapshots(new_run.rank_dir)) == {SnapshotKey(2, "fill", 1)}
+    assert new_run.load_resume_state().step == 2
+
+
+def test_metas_written_before_save_seq_still_resume(tmp_path):
+    ckpts = [_rank_ckpt(tmp_path, rank) for rank in range(2)]
+    for ckpt in ckpts:
+        for step in (2, 4):
+            slot_dir = _save(ckpt, step, "fill")
+            meta = _json(Path(slot_dir) / META_FILE)
+            legacy = {key: value for key, value in meta.items() if key not in ("save_seq", "phase")}
+            (Path(slot_dir) / META_FILE).write_text(json.dumps(legacy))
+        latest = _json(Path(ckpt.rank_dir) / LATEST_FILE)
+        (Path(ckpt.rank_dir) / LATEST_FILE).write_text(
+            json.dumps({key: value for key, value in latest.items() if key not in ("save_seq", "phase")})
+        )
+    common = find_common_consistent_snapshot([ckpt.rank_dir for ckpt in ckpts])
+    assert common == SnapshotKey(step=4, phase="", save_seq=0)
+    assert ckpts[0].load_resume_state(snapshot=common).step == 4
+    assert ckpts[1].load_resume_state(step=4).step == 4
+    assert _json(Path(_save(ckpts[0], 6, "fill")) / META_FILE)["save_seq"] == 1
+
+
+def test_disk_preflight_credits_this_ranks_own_slots(tmp_path, monkeypatch):
+    shard = 1 << 20
+    first = _rank_ckpt(tmp_path, 0, shard_bytes=shard)
+    for step in (1, 2):
+        first.save_checkpoint(step=step, state_dict={"x": torch.zeros(shard // 4)}, trainer_state={"phase": "fill"})
+    held = first.slot_usage_bytes()
+    assert held >= 2 * shard
+
+    # a disk sized for exactly two slots, both now full: the free space alone is below what a new run asks for
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(
+        nvme_dual_slot_ckpt.shutil, "disk_usage", lambda path: usage._replace(free=2 * shard + 4096 - held)
+    )
+    relaunched = _rank_ckpt(tmp_path, 0, shard_bytes=shard, safety_margin_bytes=4096)
+    assert relaunched.slot_usage_bytes() == held
+    with pytest.raises(RuntimeError, match="Insufficient NVMe space"):
+        _rank_ckpt(tmp_path, 1, shard_bytes=shard, safety_margin_bytes=4096)  # another rank has no such credit
+
+
+def test_a_save_never_holds_three_shards(tmp_path, monkeypatch):
+    """The old data of the target slot is gone before the new ``checkpoint.pt.tmp`` is written."""
+    ckpt = _rank_ckpt(tmp_path, 0)
+    data_files_while_writing = []
+    write_state_dict = ckpt._write_state_dict
+
+    def recording(target_dir, state_dict):
+        present = [
+            os.path.join(name, entry)
+            for name, slot_dir in ckpt.slot_paths.items()
+            for entry in sorted(os.listdir(slot_dir))
+        ]
+        data_files_while_writing.append(present)
+        assert not os.path.exists(os.path.join(target_dir, DATA_FILE))
+        assert not os.path.exists(os.path.join(target_dir, META_FILE))
+        return write_state_dict(target_dir, state_dict)
+
+    monkeypatch.setattr(ckpt, "_write_state_dict", recording)
+    for step in range(1, 5):
+        _save(ckpt, step, "fill")
+    # from the third save on: exactly one complete shard (the other slot) on disk while the new one is written
+    for present in data_files_while_writing[2:]:
+        assert [entry for entry in present if entry.endswith(DATA_FILE)] in (
+            ["slot_a/checkpoint.pt"],
+            ["slot_b/checkpoint.pt"],
+        )
+    assert set(intact_snapshots(ckpt.rank_dir)) == {SnapshotKey(3, "fill", 3), SnapshotKey(4, "fill", 4)}
+
+
+def test_checkpoints_load_with_weights_only_and_older_numpy_ones_still_load(tmp_path, caplog):
+    ckpt = _rank_ckpt(tmp_path, 0)
+    slot_dir = ckpt.save_checkpoint(step=1, state_dict={"rows": (3, torch.ones(3, 3))}, trainer_state={})
+    assert torch.equal(torch.load(os.path.join(slot_dir, DATA_FILE), weights_only=True)["rows"][1], torch.ones(3, 3))
+
+    # what a checkpoint held before the OPD reservoirs were saved as tensors
+    slot_dir = ckpt.save_checkpoint(step=2, state_dict={"rows": (3, np.ones((3, 3), dtype=np.float32))})
+    with pytest.raises(Exception, match="(?i)weights_only|unsupported global|numpy"):
+        torch.load(os.path.join(slot_dir, DATA_FILE), weights_only=True)
+    with caplog.at_level("WARNING", logger=nvme_dual_slot_ckpt.logger.name):
+        state_dict, step, _ = ckpt.load_checkpoint(step=2)
+    assert step == 2 and isinstance(state_dict["rows"][1], np.ndarray)
+    assert "weights_only=True" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# HostSparseAdamW: resume stays on the host, thread budget, AVX-512 detection
+# ---------------------------------------------------------------------------
+
+
+def _trained_optimizer(dtype: torch.dtype = torch.bfloat16) -> tuple[nn.Parameter, HostSparseAdamW]:
+    param = nn.Parameter(_initial_table(dtype))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    for step in range(3):
+        _local_grad(param, 0, step)
+        opt.step()
+        param.grad = None
+    opt.synchronize()
+    return param, opt
+
+
+def test_load_state_dict_keeps_host_state_away_from_the_base_class(monkeypatch):
+    """``Optimizer.load_state_dict`` moves every state tensor to the parameter's device and dtype: handed the
+    host states it would put the whole FP32 table on the GPU and turn ``step_s`` into BF16."""
+    _, source = _trained_optimizer()
+    saved = source.state_dict()
+    assert int(saved["state"][0]["step_s"].max()) >= 1  # per-slot integer step counts
+
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR * 7, num_threads=1)
+    host = opt.state[param]
+    buffers = {key: (tensor, tensor.data_ptr()) for key, tensor in host.items()}
+    handed_to_base = []
+    base_load = torch.optim.Optimizer.load_state_dict
+
+    def spying(self, state_dict):
+        handed_to_base.append(state_dict)
+        return base_load(self, state_dict)
+
+    monkeypatch.setattr(torch.optim.Optimizer, "load_state_dict", spying)
+    opt.load_state_dict(saved)
+
+    assert [set(handed) for handed in handed_to_base] == [{"param_groups", "state"}]
+    assert handed_to_base[0]["state"] == {}
+    assert opt.state[param] is host and opt.param_groups[0]["lr"] == LR and opt.step_count == source.step_count
+    for key, (tensor, pointer) in buffers.items():
+        assert host[key] is tensor and tensor.data_ptr() == pointer, f"{key} was reallocated"
+        assert host[key].device.type == "cpu"
+        assert torch.equal(host[key], saved["state"][0][key].reshape(host[key].shape))
+    assert host["step_s"].dtype == torch.int32 and host["master_weight"].dtype == torch.float32
+    assert host["exp_avg"].dtype == host["exp_avg_sq"].dtype == torch.float32
+
+
+def test_resumed_optimizer_continues_bit_identically():
+    param_a, continuous = _trained_optimizer()
+    saved = continuous.state_dict()
+    param_b = nn.Parameter(param_a.detach().clone())
+    resumed = HostSparseAdamW([param_b], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    resumed.load_state_dict(saved)
+    for param, opt in ((param_a, continuous), (param_b, resumed)):
+        for step in range(3, 6):
+            _local_grad(param, 0, step)
+            opt.step()
+            param.grad = None
+        opt.synchronize()
+    for key in ("master_weight", "exp_avg", "exp_avg_sq", "step_s"):
+        assert torch.equal(continuous.state[param_a][key], resumed.state[param_b][key]), key
+    assert torch.equal(param_a, param_b)
+
+
+@pytest.mark.parametrize(
+    "corrupt, message",
+    [
+        (lambda state: state.update(exp_avg=state["exp_avg"][:-1]), "saved exp_avg has shape"),
+        (lambda state: state.pop("exp_avg_sq"), "has no 'exp_avg_sq'"),
+        (lambda state: state.update(step_s=state["step_s"].to(torch.bfloat16)), "step_s must be an integer tensor"),
+    ],
+)
+def test_load_state_dict_rejects_a_foreign_state_before_touching_anything(corrupt, message):
+    _, source = _trained_optimizer()
+    saved = source.state_dict()
+    saved["state"] = {0: dict(saved["state"][0])}
+    corrupt(saved["state"][0])
+
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR * 7, num_threads=1)
+    before = {key: tensor.clone() for key, tensor in opt.state[param].items()}
+    with pytest.raises(ValueError, match=message):
+        opt.load_state_dict(saved)
+    assert opt.param_groups[0]["lr"] == LR * 7
+    assert all(torch.equal(opt.state[param][key], tensor) for key, tensor in before.items())
+
+
+@pytest.mark.parametrize(
+    "affinity_cpus, local_world_size, expected",
+    [
+        (128, "8", 16),  # a node's CPUs are shared by its 8 ranks
+        (128, None, 64),  # capped
+        (4, "8", 1),  # never below one
+        (48, "not-a-number", 48),
+    ],
+)
+def test_default_num_threads_shares_the_affinity_among_the_nodes_ranks(
+    monkeypatch, affinity_cpus, local_world_size, expected
+):
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(affinity_cpus)), raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 512)  # the machine's count is not this process's share
+    if local_world_size is None:
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+    assert host_sparse_adamw.default_num_threads() == expected
+    assert HostSparseAdamW([nn.Parameter(_initial_table(torch.float32))]).num_threads == expected
+    assert HostSparseAdamW([nn.Parameter(_initial_table(torch.float32))], num_threads=3).num_threads == 3
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    assert host_sparse_adamw.default_num_threads(affinity_mask=range(12)) == 6
+
+
+class _RecordingKernel:
+    """The compiled kernel, recording the thread count of every update call."""
+
+    def __init__(self, lib) -> None:
+        self._lib = lib
+        self.update_threads: list[int] = []
+        self.zero_moments_c = lib.zero_moments_c
+
+    def sparse_adamw_update(self, *args):
+        self.update_threads.append(args[-1])
+        return self._lib.sparse_adamw_update(*args)
+
+
+def test_a_step_with_few_active_rows_runs_on_one_thread():
+    num_slots = 4 * host_sparse_adamw.SINGLE_THREAD_ACTIVE_ROWS
+    outs = []
+    for num_threads in (1, 8):
+        param = nn.Parameter(torch.zeros(num_slots, SLOT_DIM))
+        opt = HostSparseAdamW([param], lr=LR, num_threads=num_threads, sync_warmup_steps=10**6)
+        opt._c_lib = kernel = _RecordingKernel(opt._c_lib)
+        generator = torch.Generator().manual_seed(5)
+        for active in (
+            1,
+            host_sparse_adamw.SINGLE_THREAD_ACTIVE_ROWS - 1,
+            host_sparse_adamw.SINGLE_THREAD_ACTIVE_ROWS,
+            num_slots,
+        ):
+            opt.step(
+                active_slot_ids=list(range(active)), active_grads=torch.randn(active, SLOT_DIM, generator=generator)
+            )
+        opt.synchronize()
+        assert kernel.update_threads == [1, 1, num_threads, num_threads]
+        outs.append(opt.state[param]["master_weight"].clone())
+    assert torch.equal(outs[0], outs[1])  # the thread count never changes the result
+
+
+def test_avx512_is_compiled_only_for_a_cpu_that_has_it(tmp_path, monkeypatch):
+    with_avx = host_sparse_adamw._compile_commands("c++", "k.cpp", "k.so", avx512_supported=True)
+    without = host_sparse_adamw._compile_commands("c++", "k.cpp", "k.so", avx512_supported=False)
+    assert "-mavx512f" in with_avx[0] and "-mavx512f" not in with_avx[-1]  # the portable build stays the fallback
+    assert len(without) == 1 and not any(flag.startswith("-mavx512") for flag in without[0])
+
+    source = Path(__file__).resolve().parents[3] / "csrc" / "sparse_adamw_avx512.cpp"
+    keys = {host_sparse_adamw._kernel_cache_key(str(source), "c++", supported) for supported in (True, False)}
+    assert len(keys) == 2  # hosts with and without AVX-512 never share a cached library
+
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text(
+        "processor\t: 0\nflags\t\t: fpu sse2 avx2 avx512f avx512dq avx512bw\n\nprocessor\t: 1\nflags\t\t: fpu\n"
+    )
+    assert {"avx512f", "avx512dq", "avx512bw"} <= host_sparse_adamw._linux_cpu_flags(str(cpuinfo))
+    assert host_sparse_adamw._linux_cpu_flags(str(tmp_path / "missing")) == set()
+
+    monkeypatch.setattr(host_sparse_adamw.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(host_sparse_adamw.sys, "platform", "linux")
+    monkeypatch.setattr(host_sparse_adamw, "_linux_cpu_flags", lambda: {"fpu", "avx2", "avx512f"})  # e.g. no BW/DQ
+    assert host_sparse_adamw.cpu_supports_avx512() is False
+    monkeypatch.setattr(host_sparse_adamw, "_linux_cpu_flags", lambda: {"avx512f", "avx512dq", "avx512bw", "avx2"})
+    assert host_sparse_adamw.cpu_supports_avx512() is True
+    monkeypatch.setattr(host_sparse_adamw.sys, "platform", "darwin")
+    monkeypatch.setattr(host_sparse_adamw, "_macos_cpu_has", lambda feature: feature != "avx512bw")
+    assert host_sparse_adamw.cpu_supports_avx512() is False
+    monkeypatch.setattr(host_sparse_adamw.platform, "machine", lambda: "arm64")
+    assert host_sparse_adamw.cpu_supports_avx512() is False
+
+
+def test_an_x86_host_without_avx512_gets_the_portable_build(tmp_path, monkeypatch):
+    """The compiler accepts ``-mavx512f`` anywhere; the library it builds dies with SIGILL on such a CPU."""
+    commands = []
+    monkeypatch.setattr(host_sparse_adamw, "cpu_supports_avx512", lambda: False)
+    monkeypatch.setattr(host_sparse_adamw.platform, "machine", lambda: "x86_64")
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"portable")
+
+    monkeypatch.setattr(host_sparse_adamw.subprocess, "run", fake_run)
+    portable = build_sparse_adamw_library(cache_dir=str(tmp_path))
+    assert len(commands) == 1 and not any(flag.startswith("-mavx512") for flag in commands[0])
+
+    monkeypatch.setattr(host_sparse_adamw, "cpu_supports_avx512", lambda: True)
+    with_avx512 = build_sparse_adamw_library(cache_dir=str(tmp_path))
+    assert with_avx512 != portable and "-mavx512f" in commands[1]
 
 
 # ---------------------------------------------------------------------------

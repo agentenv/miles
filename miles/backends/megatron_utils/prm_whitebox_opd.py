@@ -883,6 +883,14 @@ class _Reservoir:
         }
 
 
+def _reservoir_rows(rows: torch.Tensor | np.ndarray) -> np.ndarray:
+    """Saved reservoir rows as a float32 array: tensors from ``PerBankKLAccumulator.state()``, numpy arrays from
+    states written before it returned tensors."""
+    if isinstance(rows, torch.Tensor):
+        rows = rows.detach().cpu().numpy()
+    return np.asarray(rows, dtype=np.float32)
+
+
 class PerBankKLAccumulator:
     """Collects OPD token divergences per bank for the per-bank p95 report, in bounded memory.
 
@@ -936,11 +944,26 @@ class PerBankKLAccumulator:
         self.steps += 1
 
     def state(self) -> dict[str, Any]:
+        """The reservoirs as plain tensors: a checkpoint holding this loads under ``torch.load``'s
+        ``weights_only=True`` (the default from PyTorch 2.6), which refuses pickled numpy arrays."""
         return {
             "max_samples_per_bank": self.max_samples_per_bank,
             "steps": self.steps,
-            "reservoirs": {key: (r.count, r.rows.copy()) for key, r in self._reservoirs.items()},
+            "reservoirs": {
+                key: (int(r.count), torch.from_numpy(r.rows.copy())) for key, r in self._reservoirs.items()
+            },
         }
+
+    def load_state(self, state: Mapping[str, Any]) -> None:
+        """Replace this accumulator's content with a saved ``state()`` (a mid-OPD resume). Reads the reservoir
+        rows as tensors and, from checkpoints written before they were tensors, as numpy arrays."""
+        self._reservoirs = {}
+        for key in sorted(state["reservoirs"]):
+            count, rows = state["reservoirs"][key]
+            reservoir = self._reservoir(key)
+            reservoir.rows = _reservoir_rows(rows)[: self.max_samples_per_bank].copy()
+            reservoir.count = int(count)
+        self.steps = int(state["steps"])
 
     def merge(self, states: Sequence[Mapping[str, Any] | None]) -> None:
         for state in states:
@@ -948,7 +971,7 @@ class PerBankKLAccumulator:
                 continue
             for key in sorted(state["reservoirs"]):
                 count, rows = state["reservoirs"][key]
-                self._reservoir(key).merge(int(count), rows)
+                self._reservoir(key).merge(int(count), _reservoir_rows(rows))
             self.steps += int(state["steps"])
 
     def report(

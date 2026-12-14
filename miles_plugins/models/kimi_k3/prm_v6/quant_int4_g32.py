@@ -286,16 +286,77 @@ def _copy_verified_shard(src_path: str, dst_path: str, byte_size: int, sha256: s
             os.remove(tmp_path)
 
 
-def _check_wave_pre_attn_seal(wave_dir: str, manifest: dict[str, Any], pre_attn_sha256: Any) -> None:
-    wave_seal = manifest.get("pre_attn_sha256")
-    if pre_attn_sha256 is not None and wave_seal is not None and wave_seal != pre_attn_sha256:
-        raise ValueError(f"Wave archive {wave_dir} was exported against a different sealed pre_attn SHA-256")
+_SHA256_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _normalize_sha256_hex(digest: str, what: str) -> str:
+    normalized = digest.strip().lower()
+    if len(normalized) != 64 or not set(normalized) <= _SHA256_HEX_DIGITS:
+        raise ValueError(f"{what} {digest!r} is not a SHA-256 hex digest")
+    return normalized
+
+
+def normalize_pre_attn_sha256(seal: str | dict[str, str] | None) -> str | None:
+    """One canonical SHA-256 hex digest for a sealed pre_attn record, or None when there is no seal.
+
+    A digest string is lower-cased; a per-parameter map (``compute_pre_attn_sha256``) becomes the SHA-256 of its
+    canonical JSON (sorted keys, lower-case digests, no whitespace), so a map and the digest of that map compare
+    equal. ``None``, ``""`` and ``{}`` are no seal; anything else malformed raises.
+    """
+    if seal is None or (isinstance(seal, (str, dict)) and not seal):
+        return None
+    if isinstance(seal, str):
+        return _normalize_sha256_hex(seal, "pre_attn_sha256")
+    if isinstance(seal, dict):
+        if not all(isinstance(name, str) and isinstance(digest, str) for name, digest in seal.items()):
+            raise ValueError("pre_attn_sha256 map must map parameter names to SHA-256 hex digests")
+        canonical = {
+            name: _normalize_sha256_hex(digest, f"pre_attn_sha256[{name!r}]") for name, digest in seal.items()
+        }
+        payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    raise ValueError(f"pre_attn_sha256 must be a digest string or a per-parameter map, got {type(seal).__name__}")
+
+
+def _check_waves_pre_attn_seal(
+    waves: Sequence[tuple[str, dict[str, Any]]],
+    pre_attn_sha256: str | dict[str, str] | None,
+    require_pre_attn_seal: bool,
+) -> str | dict[str, str] | None:
+    """Check every wave's recorded pre_attn seal and return the seal the merged archive records.
+
+    A wave without a seal is rejected when a seal is required or given; every sealed wave must carry the same
+    seal (str and map forms compared canonically), and the given one when there is one.
+    """
+    expected = normalize_pre_attn_sha256(pre_attn_sha256)
+    reference_dir, reference_seal, reference_raw = None, None, None
+    for wave_dir, manifest in waves:
+        raw = manifest.get("pre_attn_sha256")
+        wave_seal = normalize_pre_attn_sha256(raw)
+        if wave_seal is None:
+            if require_pre_attn_seal or expected is not None:
+                raise ValueError(
+                    f"Wave archive {wave_dir} records no sealed pre_attn SHA-256: it cannot be shown to share the "
+                    "pre_attn the other waves were trained against"
+                )
+            continue
+        if expected is not None and wave_seal != expected:
+            raise ValueError(f"Wave archive {wave_dir} was exported against a different sealed pre_attn SHA-256")
+        if reference_seal is None:
+            reference_dir, reference_seal, reference_raw = wave_dir, wave_seal, raw
+        elif wave_seal != reference_seal:
+            raise ValueError(
+                f"Wave archive {wave_dir} was exported against a different sealed pre_attn SHA-256 than "
+                f"{reference_dir}"
+            )
+    return pre_attn_sha256 if expected is not None else reference_raw
 
 
 def merge_wave_int4_archives(
     wave_dirs: Sequence[str],
     output_dir: str,
     pre_attn_sha256: str | dict[str, str] | None = None,
+    require_pre_attn_seal: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Merge per-wave int4_sym_g32 archives into one archive with a global prm_manifest.json.
 
@@ -309,8 +370,12 @@ def merge_wave_int4_archives(
     Args:
         wave_dirs: one export directory per wave, as written by export_prm_manifest_and_archive.
         output_dir: destination directory; must not be one of wave_dirs.
-        pre_attn_sha256: the sealed Wave-1 pre_attn digest (a digest or the per-parameter map). It is
-            recorded in the merged manifest, and a wave manifest that carries a different one is rejected.
+        pre_attn_sha256: the sealed Wave-1 pre_attn digest (a digest or the per-parameter map). Every wave
+            manifest must carry it (compared canonically, see normalize_pre_attn_sha256); a wave without a
+            seal or with another one is rejected. It is recorded in the merged manifest.
+        require_pre_attn_seal: with no pre_attn_sha256 given, every wave must still carry a seal and all
+            seals must agree; the merged manifest records that seal. False lets unsealed waves through
+            (sealed ones must still agree), e.g. for archives that never had a Wave-1 seal.
 
     Returns (merged_manifest_path, merged_manifest).
     """
@@ -328,6 +393,7 @@ def merge_wave_int4_archives(
         raise ValueError(f"Duplicate wave_id among wave archives: {wave_ids}")
 
     # Pass 1: metadata only, so a bad plan fails before any shard is copied.
+    merged_seal = _check_waves_pre_attn_seal(waves, pre_attn_sha256, require_pre_attn_seal)
     bank_owner: dict[int, int] = {}
     shard_plan: dict[tuple[int, int], tuple[str, dict[str, Any]]] = {}
     target_files: set[str] = set()
@@ -339,7 +405,6 @@ def merge_wave_int4_archives(
                     f"Wave archives disagree on '{key}': {manifest[key]!r} in {wave_dir} vs "
                     f"{reference[key]!r} in {reference_dir}"
                 )
-        _check_wave_pre_attn_seal(wave_dir, manifest, pre_attn_sha256)
         for bank_id in manifest["active_bank_ids"]:
             if not 0 <= bank_id < manifest["total_banks"]:
                 raise ValueError(f"Wave {wave_id} bank {bank_id} is outside [0, {manifest['total_banks']})")
@@ -385,7 +450,7 @@ def merge_wave_int4_archives(
             "active_bank_ids": covered_banks,
             "num_banks_covered": len(covered_banks),
             "covers_all_banks": len(covered_banks) == reference["total_banks"],
-            "pre_attn_sha256": pre_attn_sha256,
+            "pre_attn_sha256": merged_seal,
             "merged_from": [
                 {
                     "wave_id": manifest["wave_id"],

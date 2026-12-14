@@ -7,7 +7,12 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .pkm_lookahead import PKMLookaheadReader
+from miles_plugins.models.kimi_k3.prm_v6.init_rng import (
+    DEFAULT_PRM_INIT_SEED,
+    SHARED_TABLE_LAYER,
+    fill_bank_slot_rows_,
+)
+from miles_plugins.models.kimi_k3.prm_v6.pkm_lookahead import PKMLookaheadReader
 
 
 def rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -16,18 +21,37 @@ def rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 class BankSlotTable(nn.Module):
-    """Holds slot parameters [u_s || v_s] for a single memory bank."""
+    """Holds slot parameters [u_s || v_s] for a single memory bank, or one rank's slot stripe of it.
 
-    def __init__(self, slots_per_bank: int, hidden_size: int) -> None:
+    ``slots_per_bank`` is the number of rows held here: global slots ``stripe_rank + r * stripe_width``. Row ``r``
+    of ``u`` is drawn from the generator of ``(base_seed, layer, bank_id, global slot)`` (see ``init_rng``), so a
+    global slot gets the same bits under any stripe width and no two slots share a stream; the default RNG is not
+    used. ``v`` is zero.
+    """
+
+    def __init__(
+        self,
+        slots_per_bank: int,
+        hidden_size: int,
+        *,
+        bank_id: int = 0,
+        layer: object = SHARED_TABLE_LAYER,
+        base_seed: int = DEFAULT_PRM_INIT_SEED,
+        stripe_rank: int = 0,
+        stripe_width: int = 1,
+    ) -> None:
         super().__init__()
         self.slots_per_bank = slots_per_bank
         self.hidden_size = hidden_size
+        self._init_key = dict(
+            base_seed=base_seed, layer=layer, bank_id=bank_id, stripe_rank=stripe_rank, stripe_width=stripe_width
+        )
         self.u = nn.Parameter(torch.empty(slots_per_bank, hidden_size))
         self.v = nn.Parameter(torch.empty(slots_per_bank, hidden_size))
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.normal_(self.u, mean=0.0, std=1.0 / math.sqrt(self.hidden_size))
+        fill_bank_slot_rows_(self.u.data, std=1.0 / math.sqrt(self.hidden_size), **self._init_key)
         # Critical zero-initialization for v
         self.v.data.zero_()
 
@@ -178,9 +202,12 @@ class PeerSwiGLUMemoryTable(nn.Module):
 
     CRITICAL INITIALIZATION CONTRACT:
         v_s is strictly zero-initialized (0.0).
-        u_s is initialized from Normal(0, 1 / sqrt(H)).
+        u_s is initialized from Normal(0, 1 / sqrt(H)), one deterministic stream per
+        ``(init_seed, layer_idx, global bank, global slot)``.
     This ensures step-0 exact identity (max |Delta_logit| == 0.0) while guaranteeing
-    non-zero gradients for v_s at step 1.
+    non-zero gradients for v_s at step 1. A slot's ``u_s`` is the same on every rank
+    and under every sharding layout, and the default RNG is never consumed.
+    ``layer_idx=None`` keys a table that several mounted layers share.
 
     The lookup indexes the per-bank parameters in place, one group of hit rows per
     hit bank, so temporaries scale with the hit count (tokens * K), never with the
@@ -209,6 +236,8 @@ class PeerSwiGLUMemoryTable(nn.Module):
         reduce_group: object | None = None,
         sparse_grad: bool = False,
         bank_ep_group: object | None = None,
+        init_seed: int = DEFAULT_PRM_INIT_SEED,
+        layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.total_banks = total_banks
@@ -233,7 +262,20 @@ class PeerSwiGLUMemoryTable(nn.Module):
         self._holds_every_slot = self.local_world_size == 1 and len(self.local_bank_ids) == total_banks
 
         num_local_slots = sharding_layout.num_local_slots(slots_per_bank)
-        self.banks = nn.ModuleList([BankSlotTable(num_local_slots, hidden_size) for _ in self.local_bank_ids])
+        self.banks = nn.ModuleList(
+            [
+                BankSlotTable(
+                    num_local_slots,
+                    hidden_size,
+                    bank_id=bank_id,
+                    layer=SHARED_TABLE_LAYER if layer_idx is None else layer_idx,
+                    base_seed=init_seed,
+                    stripe_rank=self.local_rank,
+                    stripe_width=self.local_world_size,
+                )
+                for bank_id in self.local_bank_ids
+            ]
+        )
 
         bank_to_local = torch.full((total_banks,), -1, dtype=torch.long)
         bank_to_local[list(self.local_bank_ids)] = torch.arange(len(self.local_bank_ids))
@@ -651,6 +693,8 @@ class PRMV6Layer(nn.Module):
         block_cap: BlockAttnResCumulativeCap | None = None,
         block_size: int = 12,
         eps: float = 1e-6,
+        init_seed: int = DEFAULT_PRM_INIT_SEED,
+        layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -665,6 +709,8 @@ class PRMV6Layer(nn.Module):
             pkm_grid_size=pkm_grid_size,
             subkey_dim=subkey_dim,
             eps=eps,
+            init_seed=init_seed,
+            layer_idx=layer_idx,
         )
 
         if memory_table is None:
@@ -672,6 +718,8 @@ class PRMV6Layer(nn.Module):
                 total_banks=total_banks,
                 slots_per_bank=self.slots_per_bank,
                 hidden_size=hidden_size,
+                init_seed=init_seed,
+                layer_idx=layer_idx,
             )
         else:
             self.memory_table = memory_table

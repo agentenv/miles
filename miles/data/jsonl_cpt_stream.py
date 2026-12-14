@@ -1302,7 +1302,9 @@ class JSONLCPTStreamDataset:
             )
         tdoc = self._tokenize(doc, file_idx=fidx, line_offset=off, doc_idx=int(p["doc_idx"]), doc_hash=h)
         tdoc.offset = int(p["token_offset"])
-        if not 0 < tdoc.offset < len(tdoc.tokens):
+        # 0 is a document held back whole: with split_short_docs=False one that does not fit the rest of a
+        # sample is moved, untouched, to the next sample, and a checkpoint taken in between has it pending
+        if not 0 <= tdoc.offset < len(tdoc.tokens):
             raise RuntimeError(f"Pending token_offset {tdoc.offset} invalid for doc of {len(tdoc.tokens)} tokens")
         self._pending = tdoc
 

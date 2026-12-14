@@ -35,6 +35,7 @@ from miles_plugins.kernels.mxfp4_transpose_mxfp8 import (
     REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV,
     get_mxfp4_kernel_backend_info,
     require_native_blackwell_accel_enabled,
+    run_mxfp4_startup_self_tests,
 )
 
 logger = logging.getLogger(__name__)
@@ -988,13 +989,22 @@ def quantize_frozen_backbone_to_block_fp8(
 # ----------------------------------------------------------------------------------------------------
 
 
-def _w4a8_mxfp8_backend_info(device: torch.device) -> dict:
-    """Backend report of the frozen routed-expert W4A8 forward / transposed MXFP8 dX kernels."""
+def _w4a8_mxfp8_backend_info(device: torch.device, run_self_tests: bool = False) -> dict:
+    """Backend report of the frozen routed-expert W4A8 forward / transposed MXFP8 dX kernels.
+
+    ``run_self_tests`` first runs, on a CUDA device, the startup self-tests its first expert GEMMs would run, so
+    the report already names the backend those GEMMs will really use."""
+    if run_self_tests:
+        run_mxfp4_startup_self_tests(device)
     info = dict(get_mxfp4_kernel_backend_info(device))
     info["native"] = not info["fake_qat"]
+    failures = "; ".join(
+        f"{name} failed its startup self-test ({info['self_test'][name]['reason']})"
+        for name in info["self_test_failed"]
+    )
     info["detail"] = (
         f"backend {info['backend']} (triton_dot_scaled={info['triton_dot_scaled']}, "
-        f"torch_scaled_mm={info['torch_scaled_mm']})"
+        f"torch_scaled_mm={info['torch_scaled_mm']})" + (f"; {failures}" if failures else "")
     )
     return info
 
@@ -1003,15 +1013,22 @@ def check_blackwell_accel_status(device: torch.device | str | None = None, requi
     """Startup self-check of the low-precision kernels: Block-FP8 (frozen KDA / MLA / shared experts / latent
     projections) and W4A8 / MXFP8 (frozen routed experts).
 
+    On a CUDA device the W4A8 startup self-tests run here, not at the first expert GEMM: a trainer that calls
+    this before loading the model learns about a broken kernel before it spent the load.
+
     Raises RuntimeError when ``require_native`` (or the process-wide strict mode) is on and any of them does
-    not reach a native hardware path on ``device``.
+    not reach a native hardware path on ``device``, or a W4A8 backend failed its self-test there (the strict
+    check then refuses every expert GEMM on the device, whatever backend is next in line).
     """
     device = _resolve_device(device)
     block_fp8 = get_block_fp8_backend_info(device)
-    w4a8 = _w4a8_mxfp8_backend_info(device)
+    w4a8 = _w4a8_mxfp8_backend_info(device, run_self_tests=True)
     components = {"block_fp8": block_fp8, "w4a8_mxfp8": w4a8}
-    fake_qat = [name for name, info in components.items() if not info["native"]]
     require = require_native or require_native_blackwell_accel_enabled()
+    fake_qat = [name for name, info in components.items() if not info["native"]]
+    refused = list(fake_qat)
+    if w4a8["self_test_failed"] and "w4a8_mxfp8" not in refused:
+        refused.append("w4a8_mxfp8")
     status = {
         "device": block_fp8["device"],
         "device_name": block_fp8["device_name"],
@@ -1032,13 +1049,14 @@ def check_blackwell_accel_status(device: torch.device | str | None = None, requi
         w4a8["backend"],
         fake_qat or "none",
     )
-    if require and fake_qat:
+    if require and refused:
         block_fp8["detail"] = (
             f"deep_gemm[{block_fp8['deep_gemm']['detail']}], scaled_mm[{block_fp8['scaled_mm']['detail']}]"
         )
-        details = "; ".join(f"{name}: {components[name]['detail']}" for name in fake_qat)
+        details = "; ".join(f"{name}: {components[name]['detail']}" for name in refused)
+        what = "would run as Fake QAT" if fake_qat else "failed a startup self-test"
         raise RuntimeError(
-            f"require_native_blackwell_accel: {', '.join(fake_qat)} would run as Fake QAT on "
+            f"require_native_blackwell_accel: {', '.join(refused)} {what} on "
             f"{status['device']} ({status['sm']}): {details}"
         )
     return status

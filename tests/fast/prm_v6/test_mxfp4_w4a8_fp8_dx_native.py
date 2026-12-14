@@ -681,6 +681,101 @@ def test_self_test_does_not_run_off_cuda(monkeypatch):
 
 
 # ----------------------------------------------------------------------------------------------------------------
+# 7b) the startup check runs the self-tests itself, before any expert GEMM (and before the model is loaded)
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _fake_cuda_for_accel_check(monkeypatch, capability: tuple[int, int], dot_scaled: bool = False) -> None:
+    """``_fake_cuda``, also for ``check_blackwell_accel_status``: its W4A8 report reads the same ``cuda:0`` info, and
+    the Block-FP8 family (not under test here) reports a native backend."""
+    from miles_plugins.kernels import frozen_block_fp8
+
+    block_fp8 = dict(frozen_block_fp8.get_block_fp8_backend_info("cpu"), backend="deep_gemm", native=True)
+    _fake_cuda(monkeypatch, capability, dot_scaled=dot_scaled)
+    monkeypatch.setattr(frozen_block_fp8, "get_block_fp8_backend_info", lambda device=None: block_fp8)
+    monkeypatch.setattr(frozen_block_fp8, "get_mxfp4_kernel_backend_info", kernels.get_mxfp4_kernel_backend_info)
+
+
+def test_startup_self_tests_run_on_request_and_only_once(monkeypatch):
+    _fake_cuda(monkeypatch, (9, 0))
+    shapes = _emulate_scaled_mm(monkeypatch)
+    self_test = [(48, kernels.SELF_TEST_IN_FEATURES), (48, kernels.SELF_TEST_OUT_FEATURES)]
+
+    info = kernels.run_mxfp4_startup_self_tests("cpu")
+    assert shapes == self_test  # no GEMM was needed to trigger it
+    assert info["backend"] == kernels.BACKEND_TORCH_SCALED_MM
+    assert info["self_test"][kernels.BACKEND_TORCH_SCALED_MM]["ok"] is True
+    kernels.run_mxfp4_startup_self_tests("cpu")
+    packed, _ = _packed_weight(93)
+    mxfp8_grouped_gemm_forward(_randn(16, IN_FEATURES, seed=94), packed)
+    assert shapes == [*self_test, (16, IN_FEATURES)]  # neither the second request nor the first GEMM repeats it
+
+
+def test_startup_self_tests_do_not_run_off_cuda(monkeypatch):
+    shapes = _emulate_scaled_mm(monkeypatch, corrupt=lambda out: torch.full_like(out, float("nan")))
+    info = kernels.run_mxfp4_startup_self_tests("cpu")
+    assert shapes == [] and info["self_test"] == {} and info["backend"] == kernels.BACKEND_REFERENCE
+
+
+def test_accel_check_runs_the_w4a8_self_test_before_any_gemm(monkeypatch):
+    from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+
+    _fake_cuda_for_accel_check(monkeypatch, (9, 0))
+    shapes = _emulate_scaled_mm(monkeypatch)
+    assert get_mxfp4_kernel_backend_info("cuda:0")["self_test"] == {}
+
+    status = check_blackwell_accel_status("cpu", require_native=True)
+    assert shapes == [(48, kernels.SELF_TEST_IN_FEATURES), (48, kernels.SELF_TEST_OUT_FEATURES)]
+    assert status["native"] is True and status["fake_qat_fallback"] == []
+    assert status["w4a8_mxfp8"]["backend"] == kernels.BACKEND_TORCH_SCALED_MM
+    assert status["w4a8_mxfp8"]["self_test"][kernels.BACKEND_TORCH_SCALED_MM]["ok"] is True
+
+
+def test_accel_check_trips_the_strict_mode_on_a_failed_self_test_before_the_model_is_loaded(monkeypatch):
+    """Without the early self-test the status said ``torch_scaled_mm`` (native), the model was loaded, and the
+    first expert GEMM of the first step raised."""
+    from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+
+    _fake_cuda_for_accel_check(monkeypatch, (9, 0))
+    shapes = _emulate_scaled_mm(monkeypatch, corrupt=_garbage_past_the_last_full_16_rows)
+
+    with pytest.raises(RuntimeError, match=r"require_native_blackwell_accel: w4a8_mxfp8 .*torch_scaled_mm failed"):
+        check_blackwell_accel_status("cpu", require_native=True)
+    assert len(shapes) == 2  # the self-test, and nothing else, ran
+
+    # not strict: the report names the backend the GEMMs really fall back to
+    status = check_blackwell_accel_status("cpu")
+    assert status["w4a8_mxfp8"]["backend"] == kernels.BACKEND_REFERENCE and status["native"] is False
+    assert status["fake_qat_fallback"] == ["w4a8_mxfp8"]
+    assert "torch_scaled_mm failed its startup self-test" in status["w4a8_mxfp8"]["detail"]
+    assert len(shapes) == 2
+
+
+def test_accel_check_under_strict_mode_refuses_a_failed_backend_even_with_another_one_left(monkeypatch):
+    """SM100: ``dot_scaled`` fails, ``torch._scaled_mm`` would pass. Every expert GEMM raises under the strict
+    check (no quiet move to the other backend), so the startup check must raise too."""
+    from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+
+    _fake_cuda_for_accel_check(monkeypatch, (10, 0), dot_scaled=True)
+    _emulate_dot_scaled(monkeypatch, corrupt_dx=lambda out: torch.full_like(out, float("inf")))
+    mm_shapes = _emulate_scaled_mm(monkeypatch)
+    set_require_native_blackwell_accel(True)
+
+    with pytest.raises(RuntimeError, match=r"w4a8_mxfp8 failed a startup self-test .*triton_dot_scaled failed"):
+        check_blackwell_accel_status("cpu")
+    assert mm_shapes == []
+    with pytest.raises(RuntimeError, match="triton_dot_scaled failed its startup self-test"):
+        mxfp8_grouped_gemm_forward(_randn(5, IN_FEATURES, seed=95), _packed_weight(96)[0])
+
+    # without the strict check the next backend takes over, and the status says which
+    set_require_native_blackwell_accel(False)
+    status = check_blackwell_accel_status("cpu")
+    assert status["w4a8_mxfp8"]["backend"] == kernels.BACKEND_TORCH_SCALED_MM and status["native"] is True
+    assert status["w4a8_mxfp8"]["self_test_failed"] == [kernels.BACKEND_TRITON_DOT_SCALED]
+    assert mm_shapes == [(48, kernels.SELF_TEST_IN_FEATURES), (48, kernels.SELF_TEST_OUT_FEATURES)]
+
+
+# ----------------------------------------------------------------------------------------------------------------
 # 8) model-config guards: TE op fuser off, PRM-V6 on one pipeline stage
 # ----------------------------------------------------------------------------------------------------------------
 

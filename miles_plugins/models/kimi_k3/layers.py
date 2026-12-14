@@ -3,6 +3,7 @@ import logging
 import os
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
@@ -25,6 +26,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, get_tr
 from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import LinearAttnHeads
 from miles_plugins.models.kimi_k3.ops import KimiRMSNorm, attn_res_aggregate
 from miles_plugins.models.kimi_k3.pipeline import bank_num_rows, pack_stage_boundary, unpack_stage_boundary
+from miles_plugins.models.kimi_k3.prm_v6.init_rng import DEFAULT_PRM_INIT_SEED
 from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
     PRMMicrobatchContext,
     all_gather_sequence,
@@ -365,9 +367,18 @@ class KimiK3TransformerLayer(TransformerLayer):
             if callable(set_mode):
                 set_mode(True, layer_idx=layer_idx)
 
-    def _build_prm_memory_table(self, total_banks: int, slots_per_bank: int, hidden_size: int) -> nn.Module:
+    def _prm_init_seed(self) -> int:
+        """The base seed of the PRM-V6 parameters: the run's ``--seed``, which ``get_kimi_k3_spec`` records."""
+        return getattr(
+            self.config, "prm_init_seed", DEFAULT_PRM_INIT_SEED
+        )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+
+    def _build_prm_memory_table(
+        self, total_banks: int, slots_per_bank: int, hidden_size: int, layer_idx: int
+    ) -> nn.Module:
         """This rank's sparse table under ``config.prm_sharding_layout``: a ``RankShardLayout``, a
-        ``TwoLevelShardingLayout`` (this rank's shard of it), or ``None`` for the whole table."""
+        ``TwoLevelShardingLayout`` (this rank's shard of it), or ``None`` for the whole table. Its ``u`` rows are
+        keyed by ``(seed, layer_idx, global bank, global slot)``, so they do not depend on the layout."""
         from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import PeerSwiGLUMemoryTable, RankShardLayout
         from miles_plugins.models.kimi_k3.prm_v6.sharding import TwoLevelShardingLayout
 
@@ -395,6 +406,8 @@ class KimiK3TransformerLayer(TransformerLayer):
             bank_ep_group=getattr(
                 self.config, "prm_bank_ep_group", None
             ),  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+            init_seed=self._prm_init_seed(),
+            layer_idx=layer_idx,
         )
 
     def _check_prm_table_groups(self) -> None:
@@ -406,28 +419,48 @@ class KimiK3TransformerLayer(TransformerLayer):
                 f"PRM-V6 layer {layer_idx}: the sparse table holds slot stripe {table.local_rank} of "
                 f"{table.local_world_size} but has no reduce_group (config.prm_reduce_group) to sum the stripes over"
             )
+        if table.reduce_group is not None:
+            # the stripe ranks must feed the same tokens: exactly this layer's TP ranks, with or without sequence
+            # parallelism (any other group, a DP or EP one, would sum stripes of different tokens)
+            self._check_prm_reduce_group_is_tp(table.reduce_group, layer_idx)
         if self._prm_sp_group is None:
             return
         if table.reduce_group is not None:
-            # the stripe ranks must feed the same tokens: they are the TP ranks, each holding one sequence shard
-            if table.reduce_group.size() != self._prm_sp_group.size():
-                raise ValueError(
-                    f"PRM-V6 layer {layer_idx}: under sequence parallelism the table's reduce_group "
-                    f"({table.reduce_group.size()} ranks) must be the TP group ({self._prm_sp_group.size()} ranks)"
-                )
+            # each TP rank holds one sequence shard: the bypass runs over the gathered sequence
             self._prm_gathers_sequence = True
         else:
             # every TP rank holds a replica and sees one sequence shard: its gradients are partial sums
             _mark_tp_replicated(self.prm_module)
 
+    def _check_prm_reduce_group_is_tp(self, reduce_group: object, layer_idx: int) -> None:
+        """The sparse table's ``reduce_group`` must hold exactly the global ranks of this layer's TP group."""
+        if self.tp_group is None:
+            if reduce_group.size() > 1:
+                raise ValueError(
+                    f"PRM-V6 layer {layer_idx}: the table's reduce_group spans {reduce_group.size()} ranks, but the "
+                    "layer has no TP group whose ranks feed it the same tokens"
+                )
+            return
+        reduce_ranks = dist.get_process_group_ranks(reduce_group)
+        tp_ranks = dist.get_process_group_ranks(self.tp_group)
+        if reduce_ranks != tp_ranks:
+            raise ValueError(
+                f"PRM-V6 layer {layer_idx}: the table's reduce_group (config.prm_reduce_group) holds ranks "
+                f"{reduce_ranks}, but it must be this layer's TP group, ranks {tp_ranks}: only the TP ranks feed "
+                "the stripe all-reduce the same tokens"
+            )
+
+    def _prm_mount_layers(self) -> tuple[int, ...] | set[int] | list[int]:
+        """``config.prm_mount_layers``, which ``get_kimi_k3_spec`` already resolved; raw spellings are resolved."""
+        mount_layers = getattr(
+            self.config, "prm_mount_layers", None
+        )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
+        if isinstance(mount_layers, (tuple, list, set, frozenset)):
+            return mount_layers
+        return resolve_prm_mount_layers(mount_layers, self.config.num_layers)
+
     def _init_prm_v6(self, layer_idx: int, hidden_size: int) -> None:
-        mount_layers = resolve_prm_mount_layers(
-            getattr(
-                self.config, "prm_mount_layers", None
-            ),  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
-            self.config.num_layers,
-        )
-        if layer_idx in mount_layers:
+        if layer_idx in self._prm_mount_layers():
             from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import BlockAttnResCumulativeCap, PRMV6Layer
 
             shared_table = getattr(
@@ -451,7 +484,11 @@ class KimiK3TransformerLayer(TransformerLayer):
                 self.config, "prm_pkm_grid_size", 194
             )  # config-access-exempt: Megatron TransformerConfig carries dynamic PRM-V6 plugin fields
             if shared_table is None:
-                shared_table = self._build_prm_memory_table(total_banks, pkm_grid_size * pkm_grid_size, hidden_size)
+                shared_table = self._build_prm_memory_table(
+                    total_banks, pkm_grid_size * pkm_grid_size, hidden_size, layer_idx
+                )
+            # every PRM-V6 parameter comes from its own generator keyed by (seed, layer_idx, ...), never from the
+            # default RNG: the Reader is bit-identical on every TP / DP / EP rank whatever size its table stripe is
             self.prm_module = PRMV6Layer(
                 hidden_size=hidden_size,
                 total_banks=total_banks,
@@ -460,6 +497,8 @@ class KimiK3TransformerLayer(TransformerLayer):
                 memory_table=shared_table,
                 block_cap=shared_block_cap,
                 block_size=self.attn_res_block_size,
+                init_seed=self._prm_init_seed(),
+                layer_idx=layer_idx,
             )
             self._check_prm_table_groups()
 
@@ -515,10 +554,11 @@ class KimiK3TransformerLayer(TransformerLayer):
             with torch.no_grad():
                 return self._forward_layer(hidden_states, context, prm_ctx=prm_ctx, **layer_kwargs)
         if prm_ctx.is_cutoff_layer(layer_idx) and self.training and torch.is_grad_enabled():
-            # cut the backward graph at the boundary the early layers hand over
+            # cut the backward graph at the boundary the early layers hand over; the snapshot bank is only read
+            # (no gradient is wanted for it), so it is detached without becoming a leaf that requires grad
             hidden_states = hidden_states.detach().requires_grad_(True)
             if context is not None:
-                context = context.detach().requires_grad_(True)
+                context = context.detach()
         return self._forward_layer(hidden_states, context, prm_ctx=prm_ctx, **layer_kwargs)
 
     def _prm_delta(

@@ -123,6 +123,22 @@ def sglang_attention_dp_enabled(*, attn_dp_size: int, enable_dp_attention: bool,
     return attn_dp_size > 1 or (enable_dp_attention and dp_size > 1)
 
 
+def _sglang_enable_dp_attention(args) -> bool:
+    """Whether the deprecated ``--sglang-enable-dp-attention`` is on.
+
+    Newer SGLang ``ServerArgs`` dropped ``enable_dp_attention`` (attention DP is ``attn_dp_size > 1`` there), so
+    the argument is no longer registered and the namespace has no such field; ``attn_dp_size`` then answers.
+    """
+    if hasattr(
+        args, "sglang_enable_dp_attention"
+    ):  # config-access-exempt: newer SGLang ServerArgs removed enable_dp_attention in favor of attn_dp_size
+        return bool(args.sglang_enable_dp_attention)
+    attn_dp_size = getattr(
+        args, "sglang_attn_dp_size", 1
+    )  # config-access-exempt: newer SGLang ServerArgs removed enable_dp_attention in favor of attn_dp_size
+    return int(attn_dp_size or 1) > 1
+
+
 def add_sglang_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     from miles.backends.sglang_utils.sglang_config import SglangConfig
 
@@ -152,12 +168,13 @@ def validate_args(args):
         args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
+    enable_dp_attention = _sglang_enable_dp_attention(args)
     if args.sglang_dp_size > 1:
-        assert args.sglang_enable_dp_attention
+        assert enable_dp_attention
 
     # A dp-aware router builds one worker per dp_size rank, which an --attn-dp-size engine reports as 1,
     # so it would send every request to DP rank 0; such an engine spreads them with --sglang-load-balance-method.
-    if args.sglang_enable_dp_attention and args.sglang_dp_size > 1:
+    if enable_dp_attention and args.sglang_dp_size > 1:
         args.router_dp_aware = True
 
     if args.sglang_router_policy is None and args.use_session_server:

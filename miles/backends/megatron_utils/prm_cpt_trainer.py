@@ -75,6 +75,7 @@ from miles_plugins.models.kimi_k3.prm_v6.pkm_lookahead import PKMLookaheadReader
 from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import MANIFEST_FILENAME, export_prm_manifest_and_archive
 from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
     PRMMicrobatchContext,
+    causal_anchor_end,
     commit_prm_centerer_emas,
     prm_bypass_disabled,
     prm_microbatch_context,
@@ -85,7 +86,7 @@ from miles_plugins.optim.nvme_dual_slot_ckpt import (
     DualSlotNVMeCheckpointer,
     ShardTopology,
     compute_seen_hashes_digest,
-    find_common_consistent_step_across_ranks,
+    find_common_consistent_snapshot_across_ranks,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,11 @@ __all__ = [
 ]
 
 EXPORT_PARTS_DIR = ".rank_parts"
+# ``phase`` of ``prm_manifest.json``: what the archive's banks have been through. yeto's Stage 5 merges only an
+# ``opd_done`` archive of a wave that ran OPD.
+EXPORT_PHASE_CPT_DONE, EXPORT_PHASE_OPD_DONE = "cpt_done", "opd_done"
 STAGE2_METRICS_SCHEMA = "miles.prm_v6.stage2_metrics/v1"
+STAGE2_OOM_MARKER_SCHEMA = "miles.prm_v6.stage2_oom_marker/v1"
 GIB = float(1 << 30)
 
 
@@ -119,8 +124,10 @@ class CPTMicrobatch:
 
     ``cu_seqlens`` tile ``[0, T]`` (padding is a trailing pseudo-document with PRM off). A JSONL microbatch keeps
     its ``packed_sample``, from which ``PRMMicrobatchContext.from_packed_sample`` derives the documents and turn
-    spans; a single-document microbatch (uint32 corpus, OPD replay) carries ``turn_spans`` and
-    ``system_prefix_lens`` per document itself. ``active_bank_ids`` is preset for OPD replay only.
+    spans; a single-document microbatch (uint32 corpus, OPD replay) carries ``turn_spans`` (``(start, end)`` per
+    turn, which Stage-1 routing gets with a causal anchor, see ``_causal_turn_spans``) and ``system_prefix_lens``
+    per document itself. ``active_bank_ids`` is preset for OPD replay only: its recorded bank ids and mask are
+    replayed, nothing is routed.
     """
 
     input_ids: torch.Tensor
@@ -209,6 +216,30 @@ def _single_document_microbatch(
     )
 
 
+def _causal_turn_spans(microbatch: CPTMicrobatch) -> list[list[tuple[int, int, int]]]:
+    """A microbatch's own per-document ``(turn_start, turn_end)`` spans as the causal
+    ``(turn_start, turn_end, anchor_end)`` Stage-1 routes on, the anchor from ``causal_anchor_end`` (the owner of
+    that rule, which the packed JSONL path applies too): the router pools ``[content_start, anchor_end)`` and only
+    ``[anchor_end, turn_end)`` is PRM-active, so no token reads bank ids pooled from itself or a later token of
+    its turn. A span that already carries its anchor is kept."""
+    offsets = [int(offset) for offset in microbatch.cu_seqlens.tolist()]
+    causal = []
+    for doc_start, spans, sys_len in zip(
+        offsets[:-1], microbatch.turn_spans, microbatch.system_prefix_lens, strict=True
+    ):
+        doc_spans = []
+        for span in spans:
+            turn_start, turn_end = int(span[0]), int(span[1])
+            if len(span) > 2:
+                doc_spans.append((turn_start, turn_end, int(span[2])))
+                continue
+            content_start = doc_start + max(turn_start, int(sys_len))
+            anchor_end = causal_anchor_end(microbatch.loss_mask, content_start, doc_start + turn_end) - doc_start
+            doc_spans.append((turn_start, turn_end, anchor_end))
+        causal.append(doc_spans)
+    return causal
+
+
 def microbatch_from_opd_sample(
     sample: OPDReplaySample, pad_multiple: int = 1, filler_bank_id: int | None = None
 ) -> CPTMicrobatch:
@@ -281,6 +312,17 @@ class Uint32CPTStream:
         self._skip = self.windows_emitted = int(state["windows_emitted"])
 
 
+def _stream_cursor_state(stream: Any) -> dict[str, Any] | None:
+    """A stream's resume cursor as a checkpoint stores it. The JSONL corpus stream leaves its dedup hash set out
+    (8 bytes per document seen, about 1 GB per shard at 10^8 documents): its digest is stored and the set is
+    rebuilt on resume by a hash-only replay up to the cursor."""
+    if isinstance(stream, TPBroadcastStream):
+        return None if stream.stream is None else _stream_cursor_state(stream.stream)
+    if isinstance(stream, JSONLCPTStreamDataset):
+        return stream.state_dict(include_seen_hashes=False)
+    return stream.state_dict()
+
+
 class TPBroadcastStream:
     """Only the TP group's source rank reads the corpus; the other TP ranks receive each of its microbatches, so
     one node tokenizes once and all its TP ranks see the same tokens."""
@@ -302,7 +344,7 @@ class TPBroadcastStream:
         return payload[0]
 
     def state_dict(self) -> dict[str, Any] | None:
-        return None if self.stream is None else self.stream.state_dict()
+        return _stream_cursor_state(self)
 
     def load_state_dict(self, state: dict[str, Any] | None) -> None:
         if self.stream is not None and state is not None:
@@ -417,7 +459,7 @@ class PRMTokenModelAdapter:
         )
         if routed:
             fields.update(
-                turn_spans=microbatch.turn_spans,
+                turn_spans=_causal_turn_spans(microbatch),
                 system_prefix_lens=microbatch.system_prefix_lens,
                 stage1_router=self.stage1_router,
             )
@@ -548,6 +590,20 @@ def _communication_device(device: torch.device) -> torch.device:
     return device
 
 
+def _sums_gradient_over_tp(param: nn.Parameter) -> bool:
+    """A TP-replicated parameter whose TP ranks each saw only their own sequence shard, so its gradient is the
+    sum over the TP group: PRM parameters marked ``sum_gradients_across_tp_domain``, and under sequence
+    parallelism the unfrozen pre_attn norms Megatron marks ``sequence_parallel`` (what its
+    ``_allreduce_non_tensor_model_parallel_grads`` sums)."""
+    marked_prm = getattr(
+        param, "sum_gradients_across_tp_domain", False
+    )  # config-access-exempt: only TP-replicated PRM parameters fed sequence shards carry the mark
+    marked_sequence_parallel = getattr(
+        param, "sequence_parallel", False
+    )  # config-access-exempt: Megatron / TE set it on norm parameters only when sequence parallelism is on
+    return bool(marked_prm or marked_sequence_parallel)
+
+
 def _group_size(group: Any | None) -> int:
     if group is None or not (dist.is_available() and dist.is_initialized()):
         return 1
@@ -595,6 +651,25 @@ def _file_sha256(path: str) -> str:
         while chunk := handle.read(16 * 1024 * 1024):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def _write_json_atomically(path: str, payload: dict[str, Any]) -> None:
+    """A reader (yeto's Stage 5) sees the previous file or the complete new one, never a partial write."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp_path, path)
+
+
+class Stage2OutOfMemoryError(RuntimeError):
+    """This rank ran out of memory in a Stage 2 benchmark step; the process must exit without a collective."""
+
+
+def stage2_oom_marker_path(metrics_out: str, rank: int) -> str:
+    """Where a rank that ran out of memory during the Stage 2 benchmark leaves its marker."""
+    return f"{metrics_out}.oom.rank_{rank:04d}.json"
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -703,6 +778,8 @@ class PRMCPTTrainer:
         self._resumed_phase: str | None = None
         self._lr_constant = False
         self._step0_checked = False
+        self._opd_steps_completed = 0
+        self._checkpoint_dir_claimed = False
 
     # ---- data ---------------------------------------------------------------------------------------------------
 
@@ -1047,7 +1124,7 @@ class PRMCPTTrainer:
             if hasattr(
                 stream, "state_dict"
             ):  # config-access-exempt: plain lists and iterators are valid streams without a cursor
-                states[key] = stream.state_dict()
+                states[key] = _stream_cursor_state(stream)
         return states
 
     def _dataloader_cursor(self, data_states: dict[str, Any]) -> DataloaderCursor:
@@ -1097,6 +1174,15 @@ class PRMCPTTrainer:
             dist.barrier()
         return slot_dir
 
+    def _begin_fresh_run(self) -> None:
+        """Before the first save of a run that does not continue a checkpoint: drop what an earlier run left in
+        this rank's checkpoint directory. Its snapshots carry higher ``save_seq`` and steps than this run's first
+        saves, and a later ``--resume`` would restore them. Every rank decides alike (same phase, same flags).
+        A resumed run has claimed the directory by restoring from it and keeps what is there."""
+        if not self._checkpoint_dir_claimed:
+            self.checkpointer.reset_slots()
+            self._checkpoint_dir_claimed = True
+
     def resume_from_checkpoint(
         self,
         cpt_data: Any | None = None,
@@ -1104,20 +1190,24 @@ class PRMCPTTrainer:
         opd_data: Any | None = None,
         allow_fresh: bool = False,
     ) -> tuple[int, str]:
-        """Restore every rank from the newest step all ranks hold intact, including the data cursors.
+        """Restore every rank from the newest snapshot all ranks hold intact, including the data cursors. The
+        ranks agree on ``(step, phase, save_seq)``, not on the step alone: the last Fill / Polish step and the
+        ``export_done`` snapshot share a step, and ranks restoring different ones would run different collectives.
 
         ``allow_fresh`` starts from scratch when no rank holds any checkpoint (a first launch with ``--resume``).
         """
-        step = find_common_consistent_step_across_ranks(self.checkpointer)
-        if step is None:
-            if allow_fresh and not self._world_any(bool(self.checkpointer.intact_steps())):
+        snapshot = find_common_consistent_snapshot_across_ranks(self.checkpointer)
+        if snapshot is None:
+            if allow_fresh and not self._world_any(bool(self.checkpointer.intact_snapshots())):
                 logger.warning("--resume: no checkpoint under %s, starting fresh.", self.config.checkpoint_dir)
+                self._begin_fresh_run()
                 self.attach_data(cpt_data, polish_data, opd_data)
                 return self.global_step, self.phase
             raise RuntimeError(
-                f"--resume: the ranks share no intact checkpoint step under {self.config.checkpoint_dir}"
+                f"--resume: the ranks share no intact checkpoint snapshot under {self.config.checkpoint_dir}"
             )
-        loaded = self.checkpointer.load_resume_state(step=step, expected_topology=self.topology)
+        loaded = self.checkpointer.load_resume_state(snapshot=snapshot, expected_topology=self.topology)
+        self._checkpoint_dir_claimed = True
         state_dict = loaded.state_dict
         trainer_state = state_dict.get("trainer_state", {})
         if trainer_state.get("wave_id", self.config.wave_id) != self.config.wave_id:
@@ -1152,7 +1242,7 @@ class PRMCPTTrainer:
                     param.copy_(master.view_as(param).to(device=param.device, dtype=param.dtype))
         if state_dict.get("opd_kl") is not None:
             self.opd_kl = self._new_kl_accumulator()
-            self.opd_kl.merge([state_dict["opd_kl"]])
+            self.opd_kl.load_state(state_dict["opd_kl"])
         self._resumed_phase = self.phase if mid_phase else None
 
         self._pending_data_state = dict(state_dict.get("data_state") or {})
@@ -1190,9 +1280,7 @@ class PRMCPTTrainer:
         for param in params:
             if param.grad is None:
                 param.grad = torch.zeros_like(param)
-            if tp_size > 1 and getattr(
-                param, "sum_gradients_across_tp_domain", False
-            ):  # config-access-exempt: only TP-replicated PRM parameters fed sequence shards carry the mark
+            if tp_size > 1 and _sums_gradient_over_tp(param):
                 dist.all_reduce(param.grad, op=dist.ReduceOp.SUM, group=self.tp_group)
         dp_size = _group_size(self.dp_group)
         if dp_size > 1:
@@ -1219,6 +1307,67 @@ class PRMCPTTrainer:
             for param in params:
                 param.grad.mul_(clip / (grad_norm + 1e-6))
         return grad_norm
+
+    # ---- startup sync of the replicated dense PRM state --------------------------------------------------------
+
+    def _replicated_dense_prm_tensors(self) -> list[tuple[str, torch.Tensor, bool]]:
+        """``(name, tensor, TP-replicated)`` of the dense PRM state every replica must hold alike: parameters and
+        buffers of the PRM modules (Reader, centerer EMA, AttnRes caps) outside the bank-sharded memory tables."""
+        table_ids = {id(t) for table in self._sparse_tables for t in (*table.parameters(), *table.buffers())}
+        found: dict[int, tuple[str, torch.Tensor, bool]] = {}
+        for path, module in self.model.named_modules():
+            if not isinstance(module, (PRMV6Layer, BlockAttnResCumulativeCap)):
+                continue
+            for name, tensor in (*module.named_parameters(), *module.named_buffers()):
+                if id(tensor) in table_ids or id(tensor) in found:
+                    continue
+                tp_sharded = getattr(
+                    tensor, "tensor_model_parallel", False
+                )  # config-access-exempt: Megatron marks TP-sharded parameters, plain modules and buffers do not
+                found[id(tensor)] = (f"{path}.{name}" if path else name, tensor, not tp_sharded)
+        return sorted(found.values(), key=lambda entry: entry[0])
+
+    def _broadcast_and_verify(self, group: Any, tensors: list[tuple[str, torch.Tensor]], what: str) -> None:
+        """Broadcast ``tensors`` from the group's rank 0, then compare every member's SHA-256 over them."""
+        src = dist.get_global_rank(group, 0)
+        comm_device = _communication_device(self.device)
+        hasher = hashlib.sha256()
+        with torch.no_grad():
+            for name, tensor in tensors:
+                buffer = tensor.detach().to(comm_device).contiguous()
+                dist.broadcast(buffer, src=src, group=group)
+                tensor.copy_(buffer)
+                hasher.update(name.encode())
+                hasher.update(tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
+        digests: list[str | None] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(digests, hasher.hexdigest(), group=group)
+        if len(set(digests)) != 1:
+            raise RuntimeError(
+                f"dense PRM state differs over the {what} group after the startup broadcast (rank {self.rank}): "
+                f"SHA-256 {digests}"
+            )
+
+    def sync_dense_prm_state_at_startup(self) -> int:
+        """Make the dense PRM state bit-identical on all replicas before the first step: every rank initialized
+        it from its own RNG stream, and the gradient sync keeps replicas equal only if they start equal.
+
+        TP-replicated tensors take TP rank 0's values within each TP group, then all take DP rank 0's within each
+        dense-DP group; each broadcast is followed by a checksum comparison over its group. Returns the number of
+        tensors synchronized (0 without a multi-rank group)."""
+        tensors = self._replicated_dense_prm_tensors()
+        if not self._is_dist or not tensors:
+            return 0
+        synced = 0
+        if _group_size(self.tp_group) > 1:
+            replicated = [(name, tensor) for name, tensor, is_replicated in tensors if is_replicated]
+            self._broadcast_and_verify(self.tp_group, replicated, "TP")
+            synced = len(replicated)
+        if _group_size(self.dp_group) > 1:
+            self._broadcast_and_verify(self.dp_group, [(name, tensor) for name, tensor, _ in tensors], "dense-DP")
+            synced = len(tensors)
+        if synced and self.rank == 0:
+            logger.info("Dense PRM state broadcast from TP / DP rank 0 and verified: %d tensors.", synced)
+        return synced
 
     def _finish_step(self, loss: float, tokens: float, active_tokens: float, lr_factor: float, started: float):
         active_slots = float(sum(_active_slot_count(p.grad) for p in self._sparse_params()))
@@ -1415,22 +1564,38 @@ class PRMCPTTrainer:
             pre_attn_sha256=self.sealed_sha256 or None,  # Wave 1 exports before its seal exists
         )
 
-    def run_export_phase(self) -> tuple[str, dict[str, Any]]:
+    def run_export_phase(
+        self, export_phase: str = EXPORT_PHASE_CPT_DONE, opd_steps: int = 0
+    ) -> tuple[str, dict[str, Any]]:
         """Export the wave's banks to int4_sym_g32 shards with ``prm_manifest.json``.
+
+        ``export_phase`` and ``opd_steps`` go into the manifest: ``cpt_done`` is the export after Fill / Polish,
+        ``opd_done`` the one after OPD, which replaces it (OPD keeps training the banks, so the first archive is
+        stale by then). The trainer's own phase only moves for the ``cpt_done`` export.
 
         Multi-rank: the first replica of every sparse shard exports the banks (or slot stripes) it holds into its
         own part directory; rank 0 moves whole banks into ``export_dir``, interleaves slot stripes into one file
         per (layer, bank), verifies that every wave bank arrived complete and writes the global manifest.
         """
-        self.phase = "export"
+        if export_phase not in (EXPORT_PHASE_CPT_DONE, EXPORT_PHASE_OPD_DONE):
+            raise ValueError(f"export_phase must be cpt_done or opd_done, got {export_phase!r}")
+        stamp = {"phase": export_phase, "opd_steps": int(opd_steps)}
+        after_cpt = export_phase == EXPORT_PHASE_CPT_DONE
+        if after_cpt:
+            self.phase = "export"
         self._sync_sparse()
         logger.info(
-            "Starting int4_sym_g32 export for Wave %d (banks: %s).", self.config.wave_id, self.config.wave_banks
+            "Starting int4_sym_g32 export (%s) for Wave %d (banks: %s).",
+            export_phase,
+            self.config.wave_id,
+            self.config.wave_banks,
         )
         bank_weights, layout = self._local_bank_weights()
         manifest_path = os.path.join(self.config.export_dir, MANIFEST_FILENAME)
         if not self._is_dist:
             manifest_path, manifest = self._export_archive(self.config.export_dir, bank_weights)
+            manifest = {**manifest, **stamp}
+            _write_json_atomically(manifest_path, manifest)
         else:
             part = None
             if self.topology.dp_rank == 0 and bank_weights:  # replicas of a shard are identical: one exports
@@ -1439,17 +1604,19 @@ class PRMCPTTrainer:
                 part = {"dir": part_dir, "manifest": part_manifest, **layout}
             parts: list[dict[str, Any] | None] = [None] * self.world_size
             dist.all_gather_object(parts, part)
-            manifest = self._assemble_export([p for p in parts if p is not None]) if self.rank == 0 else {}
+            manifest = self._assemble_export([p for p in parts if p is not None], stamp) if self.rank == 0 else {}
             dist.barrier()
             if self.rank != 0:
                 with open(manifest_path, encoding="utf-8") as f:
                     manifest = json.load(f)
-        self.phase = "export_done"
-        logger.info("int4_sym_g32 manifest and shards saved to %s", manifest_path)
+        if after_cpt:
+            self.phase = "export_done"
+        logger.info("int4_sym_g32 manifest (%s) and shards saved to %s", export_phase, manifest_path)
         return manifest_path, manifest
 
-    def _assemble_export(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
-        """Rank 0: merge the ranks' parts into one flat archive. ``export_dir`` must be visible to all ranks."""
+    def _assemble_export(self, parts: list[dict[str, Any]], stamp: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Rank 0: merge the ranks' parts into one flat archive. ``export_dir`` must be visible to all ranks.
+        ``stamp`` (the export phase and its OPD step count) is added to the manifest."""
         export_dir = self.config.export_dir
         by_key: dict[tuple[int, int], list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         for part in parts:
@@ -1498,9 +1665,8 @@ class PRMCPTTrainer:
                     "sha256": _file_sha256(target),
                 }
             )
-        manifest = {**parts[0]["manifest"], "num_slots_per_bank": slots_per_bank, "shards": shards}
-        with open(os.path.join(export_dir, MANIFEST_FILENAME), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        manifest = {**parts[0]["manifest"], "num_slots_per_bank": slots_per_bank, "shards": shards, **(stamp or {})}
+        _write_json_atomically(os.path.join(export_dir, MANIFEST_FILENAME), manifest)
         shutil.rmtree(os.path.join(export_dir, EXPORT_PARTS_DIR), ignore_errors=True)
         return manifest
 
@@ -1622,6 +1788,7 @@ class PRMCPTTrainer:
                 )
         else:
             self._verify_pre_attn_unaltered()
+        self._opd_steps_completed = self.phase_step
         self.phase_step = 0
         self.phase = "opd_done"
         logger.info("OPD Phase completed at step %d (p95 D_KL %.5f).", self.global_step, report["p95_kl"])
@@ -1661,8 +1828,13 @@ class PRMCPTTrainer:
         polish_data: Any | None = None,
         opd_data: Any | None = None,
     ) -> None:
-        """Run the configured wave from its current phase: Fill -> Polish -> export -> OPD."""
+        """Run the configured wave from its current phase: Fill -> Polish -> export -> OPD -> export again.
+
+        OPD keeps training the banks, so the archive written before it is stale once OPD ran: the ``opd_done``
+        export replaces it before the ``completed`` checkpoint, which therefore implies that archive exists."""
         self.attach_data(cpt_data, polish_data, opd_data)
+        if self.phase == "init":
+            self._begin_fresh_run()
         self.preflight_wave_start()
 
         if self.phase in ("init", "fill"):
@@ -1681,6 +1853,8 @@ class PRMCPTTrainer:
             return
         if self.phase in ("export_done", "opd"):
             self.run_opd_phase()
+        if self.phase == "opd_done":
+            self.run_export_phase(export_phase=EXPORT_PHASE_OPD_DONE, opd_steps=self._opd_steps_completed)
 
         self.phase = "completed"
         if self.config.wave_id >= 2:
@@ -1743,14 +1917,48 @@ class PRMCPTTrainer:
         dist.all_reduce(tensor, op=dist.ReduceOp.MAX)
         return float(tensor.item())
 
-    def run_stage2_benchmark(self, cpt_data: Any, steps: int, cluster: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _abort_stage2_on_oom(self, error: BaseException, completed: int, steps: int, marker_path: str | None):
+        """A rank that ran out of memory leaves a marker file and dies. It must not enter another collective:
+        its peers are still inside the step's TP / EP / DP collectives waiting for it, and a WORLD vote here
+        would hang the job. The non-zero exit lets the launcher take the other ranks down."""
+        logger.error("Stage 2 benchmark: out of memory on rank %d after %d steps: %s", self.rank, completed, error)
+        if marker_path:
+            os.makedirs(os.path.dirname(os.path.abspath(marker_path)), exist_ok=True)
+            marker = {
+                "schema": STAGE2_OOM_MARKER_SCHEMA,
+                "oom_detected": True,
+                "rank": self.rank,
+                "sustained_steps": completed,
+                "requested_steps": steps,
+                "peak_hbm_gib": _hbm_gib(self.device),
+                "error": str(error).splitlines()[0] if str(error) else type(error).__name__,
+            }
+            _write_json_atomically(marker_path, marker)
+        raise Stage2OutOfMemoryError(
+            f"Stage 2 benchmark hit an out-of-memory error on rank {self.rank} after {completed} of {steps} steps"
+        ) from error
+
+    def run_stage2_benchmark(
+        self,
+        cpt_data: Any,
+        steps: int,
+        cluster: dict[str, Any] | None = None,
+        oom_marker_path: str | None = None,
+    ) -> dict[str, Any]:
         """Run ``steps`` measured Fill steps on the real model and return the metrics document that
-        ``yeto/prm_v6/stage2_k31_calibration.py --metrics-json`` reads. Every field is measured in this run."""
+        ``yeto/prm_v6/stage2_k31_calibration.py --metrics-json`` reads. Every field is measured in this run.
+
+        An out-of-memory error on this rank writes ``oom_marker_path`` (when given) and raises
+        :class:`Stage2OutOfMemoryError` without another collective; no metrics document exists then."""
         from miles_plugins.kernels.frozen_block_fp8 import check_blackwell_accel_status
+        from miles_plugins.kernels.mxfp4_transpose_mxfp8 import get_mxfp4_kernel_backend_info
         from miles_plugins.models.kimi_k3 import mxfp4_experts  # heavy Megatron imports, benchmark only
 
         if self.adapter is None:
             raise RuntimeError("the Stage 2 benchmark measures a token model (PRMTokenModelAdapter)")
+        if oom_marker_path and os.path.exists(oom_marker_path):
+            os.remove(oom_marker_path)  # an earlier run's marker says nothing about this one
+        self._begin_fresh_run()
         self.attach_data(cpt_data=cpt_data)
         self.preflight_wave_start()
         self._enter_phase("fill")
@@ -1768,13 +1976,12 @@ class PRMCPTTrainer:
         total_banks = self._sparse_tables[0].total_banks
         bank_load = torch.zeros(total_banks, dtype=torch.float64)
         measured_tokens = measured_seconds = 0.0
-        completed, oom = 0, False
+        completed = 0
         while completed < steps and batches is not None:
             try:
                 self._train_step_cpt(batches)
-            except torch.OutOfMemoryError:
-                oom = True
-                break
+            except torch.OutOfMemoryError as error:
+                self._abort_stage2_on_oom(error, completed, steps, oom_marker_path)
             ctx = self.adapter.last_context
             hit = ctx.active_bank_ids[ctx.prm_active_mask.bool()].flatten().cpu()
             bank_load += torch.bincount(hit, minlength=total_banks).to(torch.float64)
@@ -1788,21 +1995,22 @@ class PRMCPTTrainer:
                 self.save_checkpoint()
             if completed < steps:
                 batches = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
-        oom = self._world_any(oom)
 
-        teacher_delta = float("nan")
-        if not oom:
-            self._sync_sparse()
-            with torch.no_grad(), self.whitebox_teacher.teacher_context():
-                teacher_logits = self.adapter.forward_logits(probe, self.config.wave_banks, prm=False)
-            teacher_delta = self._reduce_max(float((teacher_logits.float() - base_logits.float()).abs().max()))
+        # every rank is at the same step boundary here and none ran out of memory: collectives are safe again
+        self._sync_sparse()
+        with torch.no_grad(), self.whitebox_teacher.teacher_context():
+            teacher_logits = self.adapter.forward_logits(probe, self.config.wave_banks, prm=False)
+        teacher_delta = self._reduce_max(float((teacher_logits.float() - base_logits.float()).abs().max()))
         if _group_size(self.dp_group) > 1:
             reduced = self._comm_tensor(bank_load.tolist(), torch.float64)
             dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=self.dp_group)
             bank_load = reduced.cpu()
         routed = self.config.wave_banks if self.adapter.stage1_router is not None else range(total_banks)
         routed_load = bank_load[list(routed)]
-        native_w4a8 = bool(accel["w4a8_mxfp8"]["native"]) and mxfp4_experts.prm_v6_experts_enabled()
+        # read now, not from the startup report: the first expert GEMMs ran their self-tests since, and a
+        # backend that failed one was replaced (by the Fake-QAT reference when none was left)
+        w4a8 = get_mxfp4_kernel_backend_info(self.device)
+        native_w4a8 = not w4a8["fake_qat"] and mxfp4_experts.prm_v6_experts_enabled()
         tmp_used = (
             shutil.disk_usage(self.config.checkpoint_dir).used if os.path.isdir(self.config.checkpoint_dir) else 0
         )
@@ -1819,13 +2027,13 @@ class PRMCPTTrainer:
             "teacher_pointer_swap_max_delta_logit": teacher_delta,
             "sustained_steps": completed,
             "requested_steps": steps,
-            "oom_detected": oom,
+            "oom_detected": False,  # a rank that ran out of memory raised above and left a marker file instead
             "measured_tokens_per_sec": measured_tokens / measured_seconds if measured_seconds > 0 else 0.0,
             "peak_hbm_gib": self._reduce_max(_hbm_gib(self.device)),
             "peak_cgroup_ram_tib": self._reduce_max(_cgroup_peak_ram_bytes()) / float(1 << 40),
             "tmp_data_watermark_gib": self._reduce_max(float(tmp_used)) / GIB,
             "final_loss": self.loss_history[-1] if self.loss_history else None,
-            "accel": {"block_fp8": accel["block_fp8"]["backend"], "w4a8_mxfp8": accel["w4a8_mxfp8"]["backend"]},
+            "accel": {"block_fp8": accel["block_fp8"]["backend"], "w4a8_mxfp8": w4a8["backend"]},
             "cluster": cluster or {},
             "code_fingerprint": _file_sha256(os.path.abspath(__file__)),
         }
@@ -1983,11 +2191,14 @@ def _run_trainer(trainer: PRMCPTTrainer, args: argparse.Namespace, cpt_data: Any
     if args.stage2_benchmark_steps > 0:
         if not args.stage2_metrics_out:
             raise SystemExit("--stage2-benchmark-steps needs --stage2-metrics-out")
-        metrics = trainer.run_stage2_benchmark(cpt_data, args.stage2_benchmark_steps, cluster=cluster)
+        metrics = trainer.run_stage2_benchmark(
+            cpt_data,
+            args.stage2_benchmark_steps,
+            cluster=cluster,
+            oom_marker_path=stage2_oom_marker_path(args.stage2_metrics_out, trainer.rank),
+        )
         if trainer.rank == 0:
             _write_stage2_metrics(args.stage2_metrics_out, metrics)
-        if metrics["oom_detected"]:
-            raise SystemExit("Stage 2 benchmark hit an out-of-memory error; see the metrics file")
         return
     if args.resume:
         trainer.resume_from_checkpoint(cpt_data=cpt_data, opd_data=opd_data, allow_fresh=args.fill_steps > 0)
@@ -2059,25 +2270,41 @@ def get_prm_k31_spec(args: Any, config: Any, vp_stage: Any) -> Any:
     return spec
 
 
-def _apply_prm_env_guards(args: argparse.Namespace) -> None:
-    """Refuse environment switches that would silently corrupt the run. Every rank sees the same environment,
-    so all ranks exit together."""
-    import inspect
+def _grouped_expert_support_present() -> bool:
+    """The frozen experts' grouped ``m_splits`` path exists: the autograd Function and the kernel's per-expert
+    dispatch. ``m_splits`` travels in the Function's ``*options``, so its signature cannot be asked for it."""
+    from miles_plugins.kernels import mxfp4_transpose_mxfp8  # deferred with the Megatron-side import below
+    from miles_plugins.models.kimi_k3 import mxfp4_experts  # heavy Megatron import, real-model path only
 
-    from miles_plugins.models.kimi_k3 import mxfp4_experts
+    has_function = hasattr(
+        mxfp4_experts, "PRMMXFP4GroupedLinearFunction"
+    )  # config-access-exempt: an older mxfp4_experts without the PRM-V6 grouped Function must fail the guard
+    has_dispatch = hasattr(
+        mxfp4_transpose_mxfp8, "_grouped_apply"
+    )  # config-access-exempt: an older kernel module without the m_splits dispatch must fail the guard
+    return has_function and has_dispatch
+
+
+def _apply_prm_env_guards(args: argparse.Namespace) -> int:
+    """Refuse environment switches that would silently corrupt the run: exits with status 2 on a problem, returns
+    0 otherwise. Every rank sees the same environment, so all ranks exit together."""
+    from miles_plugins.kernels.mxfp4_transpose_mxfp8 import REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV
+    from miles_plugins.models.kimi_k3 import mxfp4_experts  # heavy Megatron imports, real-model path only
+    from miles_plugins.models.linear_attn import KDA_BLOCK_FP8_ENV
 
     problems = []
-    if os.environ.get("MILES_K31_KDA_BLOCK_FP8") == "1":
+    if os.environ.get(KDA_BLOCK_FP8_ENV) == "1":
         problems.append(
-            "MILES_K31_KDA_BLOCK_FP8=1 quantizes the KDA projections before the checkpoint is loaded (random "
+            f"{KDA_BLOCK_FP8_ENV}=1 quantizes the KDA projections before the checkpoint is loaded (random "
             "weights); use --block-fp8-backbone, which converts after loading"
         )
-    grouped = "m_splits" in inspect.signature(mxfp4_experts.PRMMXFP4GroupedLinearFunction.forward).parameters
-    if mxfp4_experts.prm_v6_experts_enabled() and not grouped:
-        problems.append("MILES_ENABLE_PRM_V6=1 needs grouped-expert m_splits support in mxfp4_experts (task 1.3)")
-    if os.environ.get("MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL") == "1" and not args.require_native_blackwell_accel:
+    if mxfp4_experts.prm_v6_experts_enabled() and not _grouped_expert_support_present():
         problems.append(
-            "MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL=1 without --require-native-blackwell-accel: the CLI flag is "
+            f"{mxfp4_experts.ENABLE_PRM_V6_ENV}=1 needs grouped-expert m_splits support in mxfp4_experts (task 1.3)"
+        )
+    if os.environ.get(REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV) == "1" and not args.require_native_blackwell_accel:
+        problems.append(
+            f"{REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV}=1 without --require-native-blackwell-accel: the CLI flag is "
             "the source of truth, pass it"
         )
     if args.pp_size != 1:
@@ -2090,6 +2317,7 @@ def _apply_prm_env_guards(args: argparse.Namespace) -> None:
         sys.exit(2)
     if os.environ.get("NCCL_NVLS_ENABLE") == "1" and int(os.environ.get("RANK", "0")) == 0:
         logger.warning("NCCL_NVLS_ENABLE=1: the K3 production recipe ran with 0; A/B it during calibration.")
+    return 0
 
 
 def _parallel_layout(args: argparse.Namespace, world_size: int) -> tuple[int, int, int]:
@@ -2286,8 +2514,8 @@ def _build_data_streams(args: argparse.Namespace, config: PRMCPTConfig, tp_size:
 
 
 def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
-    """Build the real Kimi-K3.1 with PRM-V6 mounted and train the wave. Order matters: load the checkpoint,
-    then freeze, then convert the frozen backbone to Block-FP8, then check the kernels."""
+    """Build the real Kimi-K3.1 with PRM-V6 mounted and train the wave. Order matters: check the kernels, load
+    the checkpoint, then freeze, then convert the frozen backbone to Block-FP8, then report the kernels again."""
     if not torch.cuda.is_available():
         raise SystemExit(
             "the real Kimi-K3.1 path needs CUDA (Megatron, Transformer Engine); on a CPU host pass --synthetic-smoke"
@@ -2320,6 +2548,9 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
     sys.argv = [sys.argv[0], *_megatron_argv(args, dense_dp, grad_accum, passthrough)]
     megatron_args = parse_args(add_custom_arguments=_add_prm_plugin_args, entry="train")
     init(megatron_args)
+    # The kernels' own startup self-tests, on this rank's device, before the model is built and loaded: under
+    # --require-native-blackwell-accel a broken kernel stops the run here, not at the first step.
+    check_blackwell_accel_status(require_native=args.require_native_blackwell_accel)
 
     runtime = _sharding_runtime(args, world_size, expert_dp)
     _PRM_SPEC_RUNTIME.update(base_spec=megatron_args.backend.spec, config_fields=runtime["config_fields"])
@@ -2392,6 +2623,7 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         ),
         accel_status=accel_status,
     )
+    trainer.sync_dense_prm_state_at_startup()
     cpt_data, opd_data = _build_data_streams(args, config, args.tp_size)
     gpus_per_node = int(os.environ.get("LOCAL_WORLD_SIZE", world_size))
     cluster = {

@@ -69,6 +69,13 @@ def resolve_doc_spans(
     return spans
 
 
+def _active_start(span: tuple[int, ...], content_start: int, anchor_end: int) -> int:
+    """First PRM-active position of a turn. A causal ``(turn_start, turn_end, anchor_end)`` turn activates only
+    ``[anchor_end, turn_end)``: those tokens come after every token its bank ids were pooled from. A legacy
+    ``(turn_start, turn_end)`` turn pools and activates its whole content (the anchor is the turn itself)."""
+    return max(content_start, anchor_end) if len(span) > 2 else content_start
+
+
 def _turn_content_bounds(
     span: tuple[int, ...],
     system_prefix_len: int | Sequence[int] | torch.Tensor,
@@ -282,7 +289,10 @@ class Hyb13Router(nn.Module):
         Args:
             hidden_states: [seq_len, hidden_size] float or half tensor.
             turn_boundaries: list of (turn_start, turn_end) or (turn_start, turn_end, anchor_end),
-                in positions of the (packed) sequence.
+                in positions of the (packed) sequence. A turn's banks are pooled from its content up to
+                anchor_end. With an explicit anchor_end only [anchor_end, turn_end) is PRM-active, so no
+                active token's banks depend on itself or a later token (strictly causal, as at inference);
+                a 2-tuple keeps the legacy behaviour: anchor_end = turn_end and the whole content is active.
             token_ids: optional [seq_len] token ID tensor for IDF weighting.
             system_prefix_len: tokens in [0, system_prefix_len) are forced inactive. With packed
                 documents: one length for every document, or one length per document, each counted
@@ -351,10 +361,11 @@ class Hyb13Router(nn.Module):
             sorted_bank_ids, _ = torch.sort(top_indices)
             turn_bank_ids[turn_idx] = sorted_bank_ids
 
-            # Mark tokens in this turn's valid content region as active
-            if turn_end > content_start:
-                prm_active_mask[content_start:turn_end] = True
-                token_bank_ids[content_start:turn_end] = sorted_bank_ids
+            # Mark the turn's tokens after its anchor (all of its content for a legacy 2-tuple) as active
+            active_start = _active_start(span, content_start, content_end)
+            if turn_end > active_start:
+                prm_active_mask[active_start:turn_end] = True
+                token_bank_ids[active_start:turn_end] = sorted_bank_ids
 
         # Enforce exact system + tool prefix PRM = OFF (per document when packed)
         prefix_ranges = (
