@@ -137,8 +137,8 @@ def _sample_book_batch_files() -> dict[str, bytes]:
         "README.md": b"# batch-books-test\n",
         "data/records-00001.jsonl.zst": _zst_compress_lines(lines),
         "text/9780262015066.md": (
-            "Chapter 1: Linear algebra foundations for quantum computation and spectral decomposition.\n"
-        ).encode("utf-8"),
+            b"Chapter 1: Linear algebra foundations for quantum computation and spectral decomposition.\n"
+        ),
         "files/9780000000002.epub": _make_minimal_epub(
             "<h1>Systems</h1><p>Kernel scheduling, memory allocators, and lock-free ring buffers in depth.</p>"
         ),
@@ -356,9 +356,7 @@ def test_end_to_end_zip_and_dir_conversion_and_cpt_stream_consumption(tmp_path: 
         cr_pilot_stage,
         files={
             "README.md": b"# batch-pilot\n",
-            "data/records-00001.jsonl.zst": _zst_compress_lines(
-                [json.dumps(pilot_dup), json.dumps(pilot_unique)]
-            ),
+            "data/records-00001.jsonl.zst": _zst_compress_lines([json.dumps(pilot_dup), json.dumps(pilot_unique)]),
         },
     )
     _pack_dir_to_zip(cr_pilot_stage, in_root / "chromium" / "batch-pilot-20261207.zip", write_outer_sha=True)
@@ -734,7 +732,7 @@ def test_github_cleaning_redline5_case_dedup_unescape_bots_and_diff_filter(tmp_p
             "diff --git a/package-lock.json b/package-lock.json",
             "--- a/package-lock.json",
             "+++ b/package-lock.json",
-            "+  \"version\": \"1.0.0\"",
+            '+  "version": "1.0.0"',
             "diff --git a/static/app.min.js b/static/app.min.js",
             "--- a/static/app.min.js",
             "+++ b/static/app.min.js",
@@ -972,8 +970,7 @@ def test_native_messages_and_conversations_passthrough_unmodified_by_cleaning(tm
             {
                 "role": "assistant",
                 "content": (
-                    "Keeping exact literal text: "
-                    "[Empty comment from Monorail migration] and ![$$x$$](img.png)."
+                    "Keeping exact literal text: [Empty comment from Monorail migration] and ![$$x$$](img.png)."
                 ),
             },
         ],
@@ -1026,5 +1023,3 @@ def test_native_messages_and_conversations_passthrough_unmodified_by_cleaning(tm
     assert ds.malformed_skipped == 0
     assert any(sl > 0 for s in samples for sl in s.sys_lens)
     assert any(len(s.turn_spans) >= 2 for s in samples)
-
-

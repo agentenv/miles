@@ -36,7 +36,7 @@ import sys
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any
 
@@ -513,7 +513,7 @@ def _build_manifest(
     }
     return {
         "schema_version": MANIFEST_SCHEMA_VERSION,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "input_root": str(input_path),
         "config": {
             "min_chars": cfg.min_chars,
