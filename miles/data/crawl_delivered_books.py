@@ -892,6 +892,55 @@ def _load_book_body(
     return None, "markdown", None
 
 
+_RE_MINERU_TEX_SPACING_LOOP = re.compile(r"((?:\s*\\(?:quad|qquad|hline)))\1{5,}")
+_RE_MINERU_VLM_TOKEN_LOOP = re.compile(r"((?![^<\n]*</?t[drh]\b)[^\n]{2,40}?)\1{11,}")
+_RE_ASCII_ALPHA = re.compile(r"[A-Za-z]")
+
+
+def _strip_mineru_vlm_loops(text: str, stats: CleaningStats) -> str:
+    """Remove runaway VLM repetition loops from MinerU OCR Markdown while preserving tables/math."""
+    tex_hits = 0
+
+    def _collapse_tex(match: re.Match[str]) -> str:
+        nonlocal tex_hits
+        tex_hits += 1
+        return match.group(1) * 2
+
+    text = _RE_MINERU_TEX_SPACING_LOOP.sub(_collapse_tex, text)
+    if tex_hits:
+        stats.bump("books_mineru_tex_loops_collapsed", tex_hits)
+
+    tok_hits = 0
+    out_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        spans: list[tuple[int, int]] = []
+        for m in _RE_MINERU_VLM_TOKEN_LOOP.finditer(line):
+            unit = m.group(1)
+            if not _RE_ASCII_ALPHA.search(unit):
+                continue
+            unit_lower = unit.lower()
+            if "<td" in unit_lower or "</td>" in unit_lower or "<tr" in unit_lower or "</tr>" in unit_lower:
+                continue
+            spans.append((m.start(), m.end()))
+        if not spans:
+            out_lines.append(line)
+            continue
+        tok_hits += len(spans)
+        loop_len = sum(end - start for start, end in spans)
+        if loop_len >= 0.45 * max(len(line.strip()), 1):
+            continue
+        pieces: list[str] = []
+        pos = 0
+        for start, end in spans:
+            pieces.append(line[pos:start])
+            pos = end
+        pieces.append(line[pos:])
+        out_lines.append("".join(pieces))
+    if tok_hits:
+        stats.bump("books_mineru_vlm_loops_stripped", tok_hits)
+    return "".join(out_lines)
+
+
 def extract_book_records(
     obj: dict[str, Any],
     reader: BatchReaderProtocol,
@@ -916,6 +965,8 @@ def extract_book_records(
     record_id = str(obj.get("key") or obj.get("isbn13") or title)
 
     if policy.enable_cleaning:
+        if body_origin == "mineru_override":
+            body = _strip_mineru_vlm_loops(body, stats)
         body = clean_book_text(body, stats, normalize_layout=body_origin != "mineru_override")
         if not body:
             return [], "empty_after_cleaning", record_id
