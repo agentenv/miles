@@ -590,6 +590,22 @@ class TestDeterministicShardIndependentInit:
         assert torch.equal(table.banks[0].u, u_before) and float(table.banks[0].v.abs().sum()) == 0.0
         assert all(torch.equal(tensor, reader_before[name]) for name, tensor in _reader_state(layer).items())
 
+    def test_128bit_pcg64_distinguishes_seeds_differing_only_above_bit_32(self) -> None:
+        from miles_plugins.models.kimi_k3.prm_v6.init_rng import _generator_from_seed, fill_normal_, prm_init_seed
+
+        seed_a = prm_init_seed(1234, 27, "bank", 0, "slot", 0)
+        assert seed_a >= 0
+        # Flip bit 32 and bit 64 while keeping low 32 bits identical (ATen mt19937 would collide).
+        seed_b = seed_a ^ (1 << 32)
+        seed_c = seed_a ^ (1 << 64)
+        a, b, c = torch.empty(16), torch.empty(16), torch.empty(16)
+        fill_normal_(a, 0.25, _generator_from_seed(seed_a))
+        fill_normal_(b, 0.25, _generator_from_seed(seed_b))
+        fill_normal_(c, 0.25, _generator_from_seed(seed_c))
+        assert not torch.equal(a, b)
+        assert not torch.equal(a, c)
+        assert not torch.equal(b, c)
+
 
 class TestCausalMeanCentererEval:
     def test_step_ema_does_not_drift_in_eval(self) -> None:

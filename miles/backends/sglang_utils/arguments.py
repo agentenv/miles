@@ -123,7 +123,7 @@ def sglang_attention_dp_enabled(*, attn_dp_size: int, enable_dp_attention: bool,
     return attn_dp_size > 1 or (enable_dp_attention and dp_size > 1)
 
 
-def _sglang_enable_dp_attention(args) -> bool:
+def sglang_enable_dp_attention(args) -> bool:
     """Whether the deprecated ``--sglang-enable-dp-attention`` is on.
 
     Newer SGLang ``ServerArgs`` dropped ``enable_dp_attention`` (attention DP is ``attn_dp_size > 1`` there), so
@@ -168,7 +168,7 @@ def validate_args(args):
         args.sglang_enable_prefill_only_deterministic_inference = True
         args.sglang_enable_deterministic_inference = True
 
-    enable_dp_attention = _sglang_enable_dp_attention(args)
+    enable_dp_attention = sglang_enable_dp_attention(args)
     if args.sglang_dp_size > 1:
         assert enable_dp_attention
 

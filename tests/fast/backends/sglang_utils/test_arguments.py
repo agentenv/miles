@@ -175,7 +175,7 @@ class TestEnableDpAttentionRemovedUpstream:
         ],
     )
     def test_helper_reads_the_field_the_installed_sglang_has(self, fields, expected):
-        assert sglang_arguments._sglang_enable_dp_attention(SimpleNamespace(**fields)) is expected
+        assert sglang_arguments.sglang_enable_dp_attention(SimpleNamespace(**fields)) is expected
 
     def test_validate_args_passes_without_the_removed_field(self):
         """The wheel-smoke failure: ``validate_args`` raised AttributeError on the missing field."""
