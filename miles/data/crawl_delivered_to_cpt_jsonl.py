@@ -29,18 +29,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import logging
 import os
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from miles.data.crawl_delivered_books import BookDedupIndex, extract_book_records
+from miles.data.crawl_delivered_books import BookDedupIndex, book_record_priority_key, extract_book_records
 from miles.data.crawl_delivered_cleaners import (
     DEFAULT_BOOK_CHUNK_MAX_CHARS,
     DEFAULT_BOOK_CHUNK_MIN_CHARS,
@@ -109,6 +110,7 @@ class ConversionConfig:
     book_chunk_target_chars: int = DEFAULT_BOOK_CHUNK_TARGET_CHARS
     book_chunk_max_chars: int = DEFAULT_BOOK_CHUNK_MAX_CHARS
     book_chunk_min_chars: int = DEFAULT_BOOK_CHUNK_MIN_CHARS
+    book_override_dir: Path | None = None
     sources_filter: tuple[str, ...] = ()
 
     def cleaning_policy(self) -> CleaningPolicy:
@@ -201,6 +203,33 @@ def _validate_cpt_record(rec: dict[str, Any], cfg: ConversionConfig) -> tuple[bo
     return True, None, None
 
 
+def _is_book_record(obj: Any) -> bool:
+    return isinstance(obj, dict) and ("markdown_path" in obj or ("isbn13" in obj and "raw_path" in obj))
+
+
+def _make_book_sort_key(
+    priority_fn: Any,
+    reader: BatchReader,
+    book_override_dir: Path | None,
+) -> Any:
+    params = inspect.signature(priority_fn).parameters
+    accepts_reader = "reader" in params
+    accepts_override = "book_override_dir" in params
+
+    def _key(item: tuple[str, int, Any]) -> Any:
+        obj = item[2]
+        if not isinstance(obj, dict):
+            return (1,)
+        kwargs: dict[str, Any] = {}
+        if accepts_reader:
+            kwargs["reader"] = reader
+        if accepts_override:
+            kwargs["book_override_dir"] = book_override_dir
+        return (0, priority_fn(obj, **kwargs))
+
+    return _key
+
+
 def convert_record_many(
     obj: Any,
     *,
@@ -208,6 +237,7 @@ def convert_record_many(
     cfg: ConversionConfig,
     stats: CleaningStats | None = None,
     book_dedup: BookDedupIndex | None = None,
+    book_override_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], str | None, str | None]:
     """Convert one parsed JSON record into one or more validated PRM-V6 CPT JSONL dicts."""
     if not isinstance(obj, dict):
@@ -215,6 +245,7 @@ def convert_record_many(
 
     active_stats = stats if stats is not None else CleaningStats()
     policy = cfg.cleaning_policy()
+    effective_override = book_override_dir if book_override_dir is not None else cfg.book_override_dir
 
     # 1. Native CPT schemas (text / messages / conversations) pass through unmodified.
     if "messages" in obj or "conversations" in obj or "text" in obj:
@@ -245,8 +276,18 @@ def convert_record_many(
         return [out], None, None
 
     # 2. Delivered crawl batch schemas.
-    if "markdown_path" in obj or ("isbn13" in obj and "raw_path" in obj):
-        recs, reason, detail = extract_book_records(obj, reader, policy, active_stats, book_dedup=book_dedup)
+    if _is_book_record(obj):
+        if effective_override is not None:
+            recs, reason, detail = extract_book_records(
+                obj,
+                reader,
+                policy,
+                active_stats,
+                book_dedup=book_dedup,
+                book_override_dir=effective_override,
+            )
+        else:
+            recs, reason, detail = extract_book_records(obj, reader, policy, active_stats, book_dedup=book_dedup)
     elif "tracker_source" in obj or ("issue_id" in obj and ("description" in obj or "comments" in obj)):
         rec, reason, detail = extract_chromium_like_record(obj, reader, policy, active_stats)
         recs = [rec] if rec is not None else []
@@ -329,6 +370,54 @@ def _process_verified_batch(
         rejected_hasher.update(raw_bytes)
 
     with BatchReader(spec) as reader:
+
+        def _handle_record(member: str, line_no: int, obj: Any) -> None:
+            rec_id = _record_id_preview(obj)
+            if cfg.dedup_by_key and isinstance(obj, dict):
+                lkey = _logical_dedup_key(obj, spec.source_name)
+                if lkey is not None:
+                    if lkey in seen_keys:
+                        _emit_reject(member, line_no, rec_id, "duplicate_key", lkey)
+                        return
+                    seen_keys.add(lkey)
+
+            cpt_recs, reason, detail = convert_record_many(
+                obj,
+                reader=reader,
+                cfg=cfg,
+                stats=stats.cleaning_stats,
+                book_dedup=book_dedup if cfg.dedup_by_key else None,
+            )
+            if not cpt_recs:
+                _emit_reject(member, line_no, rec_id, reason or "conversion_failed", detail or "")
+                return
+
+            for cpt_rec in cpt_recs:
+                if cfg.dedup_by_content:
+                    doc_hash = compute_doc_hash64(parse_jsonl_record(cpt_rec))
+                    if doc_hash in seen_doc_hashes:
+                        _emit_reject(member, line_no, rec_id, "duplicate_content", f"doc_hash64={doc_hash:016x}")
+                        continue
+                    seen_doc_hashes.add(doc_hash)
+
+                meta = cpt_rec.get("meta")
+                if isinstance(meta, dict):
+                    meta.setdefault("source", spec.source_name)
+                    meta.setdefault("batch", spec.batch_id)
+                elif "meta" not in cpt_rec:
+                    cpt_rec["meta"] = {"source": spec.source_name, "batch": spec.batch_id, "record_id": rec_id}
+
+                chars, est_toks, est_toks_cjk = _estimate_record_tokens(cpt_rec, cfg.chars_per_token)
+                writer.write(cpt_rec, chars=chars, est_tokens=est_toks, est_tokens_cjk=est_toks_cjk)
+                stats.records_written += 1
+                stats.chars_written += chars
+                stats.estimated_tokens += est_toks
+                stats.estimated_tokens_cjk_aware += est_toks_cjk
+
+        buffered_books: list[tuple[str, int, Any]] = []
+        prioritize_books = book_record_priority_key is not None and spec.source_name.lower() == "books"
+        checked_first_obj = prioritize_books
+
         for member in reader.list_record_shards():
             for line_no, raw_line in iter_record_lines(reader, member):
                 stats.records_total += 1
@@ -343,47 +432,21 @@ def _process_verified_batch(
                     _emit_reject(member, line_no, "", "invalid_json", str(e))
                     continue
 
-                rec_id = _record_id_preview(obj)
-                if cfg.dedup_by_key and isinstance(obj, dict):
-                    lkey = _logical_dedup_key(obj, spec.source_name)
-                    if lkey is not None:
-                        if lkey in seen_keys:
-                            _emit_reject(member, line_no, rec_id, "duplicate_key", lkey)
-                            continue
-                        seen_keys.add(lkey)
+                if not checked_first_obj:
+                    checked_first_obj = True
+                    if book_record_priority_key is not None and _is_book_record(obj):
+                        prioritize_books = True
 
-                cpt_recs, reason, detail = convert_record_many(
-                    obj,
-                    reader=reader,
-                    cfg=cfg,
-                    stats=stats.cleaning_stats,
-                    book_dedup=book_dedup if cfg.dedup_by_key else None,
-                )
-                if not cpt_recs:
-                    _emit_reject(member, line_no, rec_id, reason or "conversion_failed", detail or "")
-                    continue
+                if prioritize_books:
+                    buffered_books.append((member, line_no, obj))
+                else:
+                    _handle_record(member, line_no, obj)
 
-                for cpt_rec in cpt_recs:
-                    if cfg.dedup_by_content:
-                        doc_hash = compute_doc_hash64(parse_jsonl_record(cpt_rec))
-                        if doc_hash in seen_doc_hashes:
-                            _emit_reject(member, line_no, rec_id, "duplicate_content", f"doc_hash64={doc_hash:016x}")
-                            continue
-                        seen_doc_hashes.add(doc_hash)
-
-                    meta = cpt_rec.get("meta")
-                    if isinstance(meta, dict):
-                        meta.setdefault("source", spec.source_name)
-                        meta.setdefault("batch", spec.batch_id)
-                    elif "meta" not in cpt_rec:
-                        cpt_rec["meta"] = {"source": spec.source_name, "batch": spec.batch_id, "record_id": rec_id}
-
-                    chars, est_toks, est_toks_cjk = _estimate_record_tokens(cpt_rec, cfg.chars_per_token)
-                    writer.write(cpt_rec, chars=chars, est_tokens=est_toks, est_tokens_cjk=est_toks_cjk)
-                    stats.records_written += 1
-                    stats.chars_written += chars
-                    stats.estimated_tokens += est_toks
-                    stats.estimated_tokens_cjk_aware += est_toks_cjk
+        if buffered_books:
+            if book_record_priority_key is not None:
+                buffered_books.sort(key=_make_book_sort_key(book_record_priority_key, reader, cfg.book_override_dir))
+            for member, line_no, obj in buffered_books:
+                _handle_record(member, line_no, obj)
 
     return stats
 
@@ -532,6 +595,7 @@ def _build_manifest(
             "chunk_books": cfg.chunk_books,
             "book_chunk_target_chars": cfg.book_chunk_target_chars,
             "book_chunk_max_chars": cfg.book_chunk_max_chars,
+            "book_override_dir": str(cfg.book_override_dir) if cfg.book_override_dir is not None else None,
             "allow_partial_batches": cfg.allow_partial_batches,
         },
         "token_estimation_method": {
@@ -593,9 +657,14 @@ def convert_delivered_batches(
     *,
     cfg: ConversionConfig | None = None,
     source_name_override: str | None = None,
+    book_override_dir: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Verify and convert all delivered batches under ``input_path`` into ``output_dir``."""
     cfg = cfg or ConversionConfig()
+    if book_override_dir is not None:
+        cfg = replace(cfg, book_override_dir=Path(book_override_dir).expanduser().resolve())
+    elif cfg.book_override_dir is not None:
+        cfg = replace(cfg, book_override_dir=Path(cfg.book_override_dir).expanduser().resolve())
     in_root = Path(input_path).expanduser().resolve()
     out_root = Path(output_dir).expanduser().resolve()
     specs = discover_batches(in_root, sources_filter=cfg.sources_filter, source_name_override=source_name_override)
@@ -699,6 +768,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--book-chunk-target-chars", type=int, default=DEFAULT_BOOK_CHUNK_TARGET_CHARS)
     parser.add_argument("--book-chunk-max-chars", type=int, default=DEFAULT_BOOK_CHUNK_MAX_CHARS)
+    parser.add_argument(
+        "--book-override-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of cleaned book Markdown overrides passed to extract_book_records.",
+    )
     parser.add_argument("--disable-cleaning", action="store_true", help="Disable P0 corpus cleaning rules.")
     parser.add_argument("--no-chunk-books", action="store_true", help="Keep books as whole documents.")
     parser.add_argument("--no-dedup-by-key", action="store_true", help="Disable primary-key deduplication.")
@@ -734,6 +809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         chunk_books=not args.no_chunk_books,
         book_chunk_target_chars=args.book_chunk_target_chars,
         book_chunk_max_chars=args.book_chunk_max_chars,
+        book_override_dir=args.book_override_dir,
         sources_filter=sources_filter,
     )
     try:
@@ -742,6 +818,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output,
             cfg=cfg,
             source_name_override=args.source_name,
+            book_override_dir=args.book_override_dir,
         )
     except (BatchVerificationError, FileNotFoundError, ValueError) as exc:
         logger.error("Conversion aborted: %s", exc)
