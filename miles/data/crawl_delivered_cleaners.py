@@ -4,10 +4,10 @@
 Red-line safeguards enforced here:
 
 * Red Line 2: Chromium ``commit_revision_bot`` comments strip Gerrit boilerplate headers/footers
-  while preserving the engineer-written root-cause commit description.
+  while preserving the engineer-written root-cause commit description and short commit hash.
 * Red Line 3: Chromium ``security_impact == "Informational"`` issues are never filtered out.
 * Red Line 4: Project Zero attachments are never filtered by ``.bin`` disk extension;
-  ``kind == "text_poc"`` files are gated strictly by content (no NUL, valid UTF-8, low control
+  text PoC attachments are gated strictly by content (no NUL, valid UTF-8, low control
   ratio, size cap) and rendered with their original metadata ``filename``.
 * Red Line 5: GitHub/Project Zero over-escaped identifier underscores (``\\_``) are unescaped
   outside code spans/blocks while HTML/script PoCs are preserved intact.
@@ -22,92 +22,68 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-DEFAULT_MAX_ATTACHMENT_BYTES = 65_536  # 64 KiB per text_poc attachment
+from miles.data.crawl_delivered_diff import (
+    _GENERATED_BASENAMES,
+    _GENERATED_HEADER_MARKERS,
+    _GENERATED_SUFFIXES,
+    _LOCKFILE_NAMES,
+    _MINIFIED_SUFFIXES,
+    _RE_DIFF_HEADER_PATH,
+    _VENDOR_DIR_SEGMENTS,
+    DEFAULT_MAX_DIFF_FILE_BYTES,
+    DEFAULT_MAX_DIFF_LINE_CHARS,
+    DEFAULT_MAX_DIFF_PR_BYTES,
+    _classify_diff_path,
+    _clean_github_diff_stream,
+    _extract_diff_target_path,
+    _fmt_byte_cap,
+    _is_whitespace_only_diff,
+    diff_file_priority_tier,
+    render_fenced_code,
+)
+
+DEFAULT_MAX_ATTACHMENT_BYTES = 65_536  # 64 KiB per text attachment
+DEFAULT_MAX_ATTACHMENT_READ_BYTES = 524_288  # 512 KiB upper bound for truncating text attachments
 DEFAULT_MAX_ISSUE_ATTACHMENTS_BYTES = 131_072  # 128 KiB total attachments per issue
-DEFAULT_MAX_DIFF_FILE_BYTES = 32_768  # 32 KiB per source file in a GitHub PR diff
-DEFAULT_MAX_DIFF_PR_BYTES = 98_304  # 96 KiB total diff per GitHub PR
-DEFAULT_MAX_DIFF_LINE_CHARS = 2_000  # Drop minified/generated diff files with longer lines
 DEFAULT_MAX_ATTACHMENT_LINE_CHARS = 4_000
 DEFAULT_BOOK_CHUNK_TARGET_CHARS = 24_000  # ~6K tokens
 DEFAULT_BOOK_CHUNK_MAX_CHARS = 32_000  # ~8K tokens hard cap
 DEFAULT_BOOK_CHUNK_MIN_CHARS = 400
 _PLACEHOLDER_FIELD = "源站无字段"
+_ATTACHMENT_TRUNC_SUFFIX = "\n...[attachment truncated]"
+_LONG_LINE_KEEP_CHARS = 1_000
+_LONG_LINE_TRUNC_SUFFIX = " ...[long line truncated]"
+_ASAN_HEAD_TAIL_BYTES = 4_096
 
+_EXCLUDED_ATTACHMENT_KINDS = frozenset({"image", "video", "archive"})
 _TEXT_ATTACHMENT_KINDS_LEGACY = frozenset({"text_poc", "text", "patch", "log", "code"})
-_TEXT_ATTACHMENT_EXTS_LEGACY = frozenset(
-    {
-        ".txt",
-        ".md",
-        ".patch",
-        ".diff",
-        ".log",
-        ".py",
-        ".js",
-        ".mjs",
-        ".ts",
-        ".html",
-        ".htm",
-        ".xml",
-        ".svg",
-        ".css",
-        ".c",
-        ".cc",
-        ".cpp",
-        ".cxx",
-        ".h",
-        ".hpp",
-        ".rs",
-        ".go",
-        ".java",
-        ".sh",
-        ".bash",
-        ".gn",
-        ".gni",
-        ".json",
-        ".yaml",
-        ".yml",
-        ".toml",
-        ".sql",
-        ".wat",
-        ".wgsl",
-        ".glsl",
-        ".as",
-    }
+_TEXT_ATTACHMENT_EXTS = frozenset(
+    ".ps1 .java .xsl .xml .as .pbtxt .cmd .bat .pac .eml .pem .gradle .gn .gni "
+    ".sh .bash .py .js .mjs .cjs .ts .html .htm .css .c .cc .cpp .cxx .h .hpp "
+    ".rs .go .rb .php .pl .lua .sql .json .yaml .yml .toml .ini .cfg .conf "
+    ".txt .log .md .diff .patch .svg .wat .wgsl .glsl .s .asm".split()
 )
+_TEXT_ATTACHMENT_EXTS_LEGACY = _TEXT_ATTACHMENT_EXTS
+_ASAN_LOG_EXTS = frozenset({".log", ".txt"})
+
 _EXT_TO_FENCE_LANG: dict[str, str] = {
-    ".c": "c",
-    ".cc": "cpp",
-    ".cpp": "cpp",
-    ".cxx": "cpp",
-    ".h": "cpp",
-    ".hpp": "cpp",
-    ".py": "python",
-    ".js": "javascript",
-    ".mjs": "javascript",
-    ".ts": "typescript",
-    ".html": "html",
-    ".htm": "html",
-    ".xml": "xml",
-    ".css": "css",
-    ".rs": "rust",
-    ".go": "go",
-    ".java": "java",
-    ".sh": "bash",
-    ".bash": "bash",
-    ".diff": "diff",
-    ".patch": "diff",
-    ".json": "json",
-    ".yaml": "yaml",
-    ".yml": "yaml",
-    ".sql": "sql",
-    ".wat": "wat",
-    ".s": "asm",
-    ".asm": "asm",
+    ext: lang
+    for entry in (
+        "c:.c cpp:.cc,.cpp,.cxx,.h,.hpp python:.py javascript:.js,.mjs,.cjs,.pac typescript:.ts "
+        "html:.html,.htm xml:.xml,.xsl,.svg css:.css rust:.rs go:.go java:.java bash:.sh,.bash "
+        "powershell:.ps1 bat:.cmd,.bat ruby:.rb php:.php perl:.pl lua:.lua actionscript:.as "
+        "groovy:.gradle gn:.gn,.gni diff:.diff,.patch json:.json yaml:.yaml,.yml toml:.toml "
+        "ini:.ini sql:.sql markdown:.md wat:.wat asm:.s,.asm"
+    ).split()
+    for lang, exts in [entry.split(":")]
+    for ext in exts.split(",")
 }
 
+_RE_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _RE_CTRL_ANY = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]+")
 _RE_MULTI_BLANK = re.compile(r"\n{3,}")
 _RE_WS_NORM = re.compile(r"\s+")
+_RE_ASAN_MARKER = re.compile(r"(?:Sanitizer|SUMMARY:)")
 
 # Chromium / Project Zero regexes
 _RE_EMPTY_MONORAIL_LINE = re.compile(r"(?i)[ \t]*\[Empty comment from Monorail migration\][ \t]*")
@@ -115,9 +91,15 @@ _RE_MIGRATION_LINE = re.compile(
     r"(?im)^[ \t]*(?:This issue was migrated from [^\n]+|\[Auto-CCs applied\]|"
     r"Migrated from crbug\.com/\S+[^\n]*)[ \t]*$"
 )
+_RE_AUTO_ASSIGN_REGRESSION = re.compile(r"(?i)^Automatically assigning owner based on suspected regression\b")
+_RE_COMMIT_BOT_PREFIX = re.compile(r"^\s*The following revision refers to this bug:")
 _RE_COMMIT_BOT_DETECT = re.compile(
     r"(?:^The following revision refers to this bug:|^commit [0-9a-f]{7,40}\nAuthor:)",
     re.M,
+)
+_RE_FULL_COMMIT_HASH = re.compile(r"(?m)^commit\s+([0-9a-f]{40})\b")
+_RE_GOOGLESOURCE_COMMIT_HASH = re.compile(
+    r"https?://(?:chromium|pdfium|skia|webrtc|dawn|angle|v8)\.googlesource\.com/\S+/\+/([0-9a-f]{40})\b"
 )
 _RE_COMMIT_BOT_HEADER = re.compile(
     r"(?m)^(?:"
@@ -145,7 +127,6 @@ _RE_CHROMIUM_NOISE_BOT = re.compile(
     r"This merge request has been approved|"
     r"Please mark your bugs as fixed as soon as|"
     r"This bug has been closed for more than \d+ weeks|"
-    r"Automatically assigning owner based on suspected regression|"
     r"The Sheriff Bot|"
     r"We are unable to find a valid owner|"
     r"Setting Pri-\d+ to match security severity|"
@@ -164,54 +145,23 @@ _RE_CHROMIUM_NOISE_BOT = re.compile(
 )
 _RE_CLUSTERFUZZ_REPORT = re.compile(r"(?m)^Detailed Report:\s*https?://clusterfuzz\.com/")
 
-# GitHub markdown unescape & bot/diff filters
+# GitHub markdown unescape & bot filters
 _RE_CODE_OR_INLINE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
 _RE_ESCAPED_UNDERSCORE_INNER = re.compile(r"(?<=[A-Za-z0-9_])\\_(?=[A-Za-z0-9_])")
 _RE_ESCAPED_UNDERSCORE_EDGE_L = re.compile(r"(?<=[\s(\[\{/:.,=])\\_(?=[A-Za-z0-9_])")
 _RE_ESCAPED_UNDERSCORE_EDGE_R = re.compile(r"(?<=[A-Za-z0-9_])\\_(?=[\s)\]\},.;:(\n]|$)")
+_RE_ESCAPED_EMPHASIS_PAIR = re.compile(r"(?<![A-Za-z0-9_\\])\\\*(\S(?:[^\n*]*?\S)?)\\\*(?![A-Za-z0-9_])")
 _RE_ESCAPED_PTR_STAR = re.compile(r"(?<=[A-Za-z0-9_])\\\*(?=\s+[A-Za-z_])")
 
 _GITHUB_BOT_LOGINS = frozenset(
-    {
-        "github-actions",
-        "github-actions[bot]",
-        "codecov",
-        "codecov[bot]",
-        "codecov-commenter",
-        "mergify",
-        "mergify[bot]",
-        "k8s-ci-robot",
-        "changeset-bot",
-        "vercel",
-        "vercel[bot]",
-        "netlify",
-        "netlify[bot]",
-        "stale",
-        "stale[bot]",
-        "dependabot",
-        "dependabot[bot]",
-        "renovate",
-        "renovate[bot]",
-        "sonarcloud",
-        "sonarcloud[bot]",
-        "coveralls",
-        "claassistant",
-        "google-cla",
-        "linux-foundation-easycla",
-        "allcontributors",
-        "allcontributors[bot]",
-        "codacy-bot",
-        "deepsource-autofix",
-        "snyk-bot",
-        "size-limit-action",
-        "pre-commit-ci",
-        "pre-commit-ci[bot]",
-        "github-advanced-security",
-        "github-advanced-security[bot]",
-        "bors",
-        "bors[bot]",
-        "codecov-io",
-    }
+    "github-actions github-actions[bot] codecov codecov[bot] codecov-commenter "
+    "mergify mergify[bot] k8s-ci-robot changeset-bot vercel vercel[bot] "
+    "netlify netlify[bot] stale stale[bot] dependabot dependabot[bot] "
+    "renovate renovate[bot] sonarcloud sonarcloud[bot] coveralls claassistant "
+    "google-cla linux-foundation-easycla allcontributors allcontributors[bot] "
+    "codacy-bot deepsource-autofix snyk-bot size-limit-action pre-commit-ci "
+    "pre-commit-ci[bot] github-advanced-security github-advanced-security[bot] "
+    "bors bors[bot] codecov-io".split()
 )
 _RE_GITHUB_BOT_BODY = re.compile(
     r"(?is)^(?:"
@@ -224,75 +174,6 @@ _RE_GITHUB_BOT_BODY = re.compile(
     r"All contributors have signed the CLA"
     r")"
 )
-_LOCKFILE_NAMES = frozenset(
-    {
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-        "cargo.lock",
-        "go.sum",
-        "poetry.lock",
-        "composer.lock",
-        "gemfile.lock",
-        "pipfile.lock",
-        "uv.lock",
-        "flake.lock",
-        "bun.lockb",
-        "bun.lock",
-        "mix.lock",
-        "podfile.lock",
-        "packages.lock.json",
-        "npm-shrinkwrap.json",
-    }
-)
-_MINIFIED_SUFFIXES = (
-    ".min.js",
-    ".min.css",
-    ".min.mjs",
-    ".bundle.js",
-    ".chunk.js",
-    ".js.map",
-    ".css.map",
-    ".map",
-)
-_VENDOR_DIR_SEGMENTS = frozenset(
-    {
-        "vendor",
-        "third_party",
-        "third-party",
-        "node_modules",
-        "bower_components",
-        "dist",
-        "build",
-        "__snapshots__",
-        ".yarn",
-    }
-)
-_GENERATED_SUFFIXES = (
-    ".pb.go",
-    "_pb2.py",
-    "_pb2_grpc.py",
-    ".pb.cc",
-    ".pb.h",
-    ".generated.go",
-    ".generated.ts",
-    ".g.dart",
-    ".snap",
-    ".svg",
-    ".po",
-    ".pot",
-    ".mo",
-    ".wasm",
-)
-_GENERATED_BASENAMES = frozenset({"changelog.md", "changes.md", "history.md"})
-_GENERATED_HEADER_MARKERS = (
-    "@generated",
-    "do not edit",
-    "code generated by",
-    "automatically generated",
-    "auto-generated by",
-)
-_RE_DIFF_HEADER_PATH = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 
 
 class BatchReaderProtocol(Protocol):
@@ -389,28 +270,85 @@ def _truncate_text_legacy(text: str, max_bytes: int) -> str:
     return cut + "\n...[truncated]"
 
 
-def _validate_clean_text_poc(data: bytes, *, max_line_chars: int = DEFAULT_MAX_ATTACHMENT_LINE_CHARS) -> str | None:
-    """Strict content gate for text PoC attachments: no NUL, valid UTF-8, low control chars."""
+def _decode_utf8_prefix(data: bytes, max_bytes: int) -> str | None:
+    """Decode up to ``max_bytes`` of UTF-8, trimming an incomplete trailing multi-byte char."""
+    prefix = data[:max_bytes]
+    for trim in range(4):
+        end = len(prefix) - trim
+        if end <= 0:
+            break
+        try:
+            return prefix[:end].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _decode_utf8_suffix(data: bytes) -> str | None:
+    """Decode a tail slice of UTF-8 bytes, skipping up to 3 leading continuation bytes."""
+    for skip in range(min(4, len(data))):
+        try:
+            return data[skip:].decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return None
+
+
+def _validate_clean_text_poc_detail(
+    data: bytes,
+    *,
+    max_line_chars: int = DEFAULT_MAX_ATTACHMENT_LINE_CHARS,
+) -> tuple[str | None, bool, int]:
+    """Validate and sanitize a text PoC payload.
+
+    Returns ``(cleaned_text_or_none, ansi_was_stripped, long_lines_truncated_count)``.
+    ANSI SGR/CSI escapes are stripped before measuring control-character ratio.
+    For multi-line files (>= 5 lines) where < 25% of lines exceed ``max_line_chars``,
+    only those long lines are truncated rather than dropping the entire file.
+    """
     if not data or b"\x00" in data:
-        return None
+        return None, False, 0
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return None
-    stripped = text.strip()
+        return None, False, 0
+
+    return _sanitize_decoded_text_poc(text, max_line_chars=max_line_chars)
+
+
+def _sanitize_decoded_text_poc(
+    text: str,
+    *,
+    max_line_chars: int = DEFAULT_MAX_ATTACHMENT_LINE_CHARS,
+) -> tuple[str | None, bool, int]:
+    cleaned, n_ansi = _RE_ANSI_ESCAPE.subn("", text)
+    stripped = cleaned.strip()
     if not stripped:
-        return None
+        return None, n_ansi > 0, 0
     ctrl_count = sum(len(m.group(0)) for m in _RE_CTRL_ANY.finditer(stripped))
     if ctrl_count / len(stripped) >= 0.02:
-        return None
-    for line in stripped.splitlines():
-        if len(line) > max_line_chars:
-            return None
-    return stripped
+        return None, n_ansi > 0, 0
+
+    lines = stripped.splitlines()
+    long_indices = [i for i, ln in enumerate(lines) if len(ln) > max_line_chars]
+    if long_indices:
+        if len(lines) >= 5 and (len(long_indices) / len(lines)) < 0.25:
+            for idx in long_indices:
+                lines[idx] = lines[idx][:_LONG_LINE_KEEP_CHARS] + _LONG_LINE_TRUNC_SUFFIX
+            return "\n".join(lines), n_ansi > 0, len(long_indices)
+        return None, n_ansi > 0, 0
+
+    return stripped, n_ansi > 0, 0
+
+
+def _validate_clean_text_poc(data: bytes, *, max_line_chars: int = DEFAULT_MAX_ATTACHMENT_LINE_CHARS) -> str | None:
+    """Strict content gate for text PoC attachments: no NUL, valid UTF-8, low control chars."""
+    text, _, _ = _validate_clean_text_poc_detail(data, max_line_chars=max_line_chars)
+    return text
 
 
 def unescape_markdown_identifiers(text: str, stats: CleaningStats) -> str:
-    """Restore over-escaped ``\\_`` (and pointer ``\\*``) outside code spans/fenced blocks.
+    """Restore over-escaped ``\\_``, paired ``\\*word\\*``, and pointer ``\\*`` outside code blocks.
 
     Red Line 5: never strips HTML tags or ``<script>`` PoC blocks.
     """
@@ -419,6 +357,7 @@ def unescape_markdown_identifiers(text: str, stats: CleaningStats) -> str:
     parts = _RE_CODE_OR_INLINE.split(text)
     out: list[str] = []
     total_u = 0
+    total_e = 0
     total_p = 0
     for idx, part in enumerate(parts):
         if idx % 2 == 1:
@@ -432,10 +371,13 @@ def unescape_markdown_identifiers(text: str, stats: CleaningStats) -> str:
             total_u += n1 + n2 + n3
             if (n1 + n2 + n3) == 0:
                 break
+        seg, ne = _RE_ESCAPED_EMPHASIS_PAIR.subn(r"*\1*", seg)
+        total_e += ne
         seg, np = _RE_ESCAPED_PTR_STAR.subn("*", seg)
         total_p += np
         out.append(seg)
     stats.bump("markdown_escaped_underscores_fixed", total_u)
+    stats.bump("markdown_escaped_emphasis_fixed", total_e)
     stats.bump("markdown_escaped_pointers_fixed", total_p)
     return "".join(out)
 
@@ -450,9 +392,21 @@ def _norm_ws(text: str) -> str:
 
 
 def _clean_commit_revision_comment(body: str) -> str:
-    """Red Line 2: strip Gerrit header/footer boilerplate but keep engineer commit message."""
+    """Red Line 2: strip Gerrit header/footer boilerplate but keep commit hash and description."""
+    m_hash = _RE_FULL_COMMIT_HASH.search(body) or _RE_GOOGLESOURCE_COMMIT_HASH.search(body)
+    short_hash = m_hash.group(1)[:12] if m_hash else None
     cleaned = _RE_COMMIT_BOT_HEADER.sub("", body)
     cleaned = _RE_COMMIT_BOT_FOOTER.sub("", cleaned)
+    cleaned = _RE_CRREV_FILE_LINE.sub(r"[\1] \2", cleaned)
+    cleaned = _RE_MULTI_BLANK.sub("\n\n", cleaned).strip()
+    if short_hash:
+        return f"Commit: {short_hash}\n\n{cleaned}" if cleaned else f"Commit: {short_hash}"
+    return cleaned
+
+
+def _clean_auto_assign_regression_comment(body: str) -> str:
+    """Lightly clean suspected-regression owner assignment while keeping CL URL & commit message."""
+    cleaned = _RE_COMMIT_BOT_FOOTER.sub("", body)
     cleaned = _RE_CRREV_FILE_LINE.sub(r"[\1] \2", cleaned)
     return _RE_MULTI_BLANK.sub("\n\n", cleaned).strip()
 
@@ -465,6 +419,7 @@ def _clean_issue_comment(
     is_pz: bool,
     seen_clusterfuzz: bool,
     stats: CleaningStats,
+    is_bot: bool = False,
 ) -> tuple[str | None, bool]:
     """Clean one Chromium or Project Zero comment; returns ``(cleaned_or_none, seen_cf)``."""
     if is_first and desc_norm and _norm_ws(cbody) == desc_norm:
@@ -487,7 +442,15 @@ def _clean_issue_comment(
         cbody = without_mig
 
     if not is_pz:
-        if _RE_COMMIT_BOT_DETECT.search(cbody):
+        if _RE_AUTO_ASSIGN_REGRESSION.match(cbody):
+            cleaned = _clean_auto_assign_regression_comment(cbody)
+            stats.bump("chromium_regression_assign_cleaned")
+            return (cleaned if cleaned else None), seen_clusterfuzz
+
+        is_commit_bot = bool(_RE_COMMIT_BOT_PREFIX.match(cbody)) or (
+            is_bot and bool(_RE_COMMIT_BOT_DETECT.search(cbody))
+        )
+        if is_commit_bot:
             stripped = _clean_commit_revision_comment(cbody)
             stats.bump("chromium_commit_bot_stripped")
             return (stripped if stripped else None), seen_clusterfuzz
@@ -503,6 +466,169 @@ def _clean_issue_comment(
             return None, seen_clusterfuzz
 
     return cbody, seen_clusterfuzz
+
+
+def _is_text_attachment_candidate(kind: str, filename: str) -> bool:
+    """Return True if metadata marks an attachment as ``text_poc`` or a whitelisted plain-text file."""
+    if kind in _EXCLUDED_ATTACHMENT_KINDS:
+        return False
+    if kind == "text_poc":
+        return True
+    if kind in {"other", ""}:
+        lower = filename.lower()
+        if lower.endswith(".wasm.wat"):
+            return True
+        ext = posixpath.splitext(lower)[1]
+        return ext in _TEXT_ATTACHMENT_EXTS
+    return False
+
+
+def _read_head_tail_bytes(
+    reader: BatchReaderProtocol,
+    rel_path: str,
+    fsize: int,
+    *,
+    chunk_bytes: int = _ASAN_HEAD_TAIL_BYTES,
+) -> tuple[bytes, bytes]:
+    with reader.open_binary(rel_path) as fh:
+        head = fh.read(chunk_bytes)
+        if fsize <= chunk_bytes * 2:
+            return head, fh.read()
+        if fh.seekable():
+            try:
+                fh.seek(max(0, fsize - chunk_bytes))
+                return head, fh.read(chunk_bytes)
+            except (OSError, ValueError):
+                pass
+        tail_buf = bytearray()
+        while True:
+            chunk = fh.read(65_536)
+            if not chunk:
+                break
+            if len(chunk) >= chunk_bytes:
+                tail_buf = bytearray(chunk[-chunk_bytes:])
+            else:
+                tail_buf.extend(chunk)
+                if len(tail_buf) > chunk_bytes:
+                    del tail_buf[: len(tail_buf) - chunk_bytes]
+        return head, bytes(tail_buf)
+
+
+def _record_sanitize_stats(stats: CleaningStats, *, ansi_stripped: bool, long_trunc: int) -> None:
+    if ansi_stripped:
+        stats.bump("attachments_ansi_stripped")
+    if long_trunc:
+        stats.bump("attachments_long_lines_truncated", long_trunc)
+
+
+def _finalize_truncated_poc(text: str, *, stats: CleaningStats) -> str | None:
+    cleaned, ansi_stripped, long_trunc = _sanitize_decoded_text_poc(text)
+    if cleaned is None:
+        return None
+    _record_sanitize_stats(stats, ansi_stripped=ansi_stripped, long_trunc=long_trunc)
+    stats.bump("attachments_truncated")
+    return cleaned + _ATTACHMENT_TRUNC_SUFFIX
+
+
+def _extract_oversized_asan_log(head: bytes, tail: bytes, *, stats: CleaningStats) -> str | None:
+    if b"\x00" in head or b"\x00" in tail:
+        return None
+    head_text = _decode_utf8_prefix(head, len(head))
+    tail_text = _decode_utf8_suffix(tail)
+    if head_text is None or tail_text is None:
+        return None
+    if not (_RE_ASAN_MARKER.search(head_text) or _RE_ASAN_MARKER.search(tail_text)):
+        return None
+    return _finalize_truncated_poc(head_text.rstrip() + "\n...[middle omitted]...\n" + tail_text.lstrip(), stats=stats)
+
+
+def _extract_truncated_attachment_bytes(raw: bytes, *, max_attachment_bytes: int, stats: CleaningStats) -> str | None:
+    if not raw or b"\x00" in raw:
+        return None
+    payload_budget = max(1, max_attachment_bytes - len(_ATTACHMENT_TRUNC_SUFFIX.encode("utf-8")))
+    decoded = _decode_utf8_prefix(raw, payload_budget)
+    if decoded is None:
+        return None
+    last_nl = decoded.rfind("\n")
+    if last_nl > 0:
+        decoded = decoded[:last_nl]
+    return _finalize_truncated_poc(decoded, stats=stats)
+
+
+def _clean_within_limit_bytes(raw: bytes, *, stats: CleaningStats) -> str | None:
+    att_text, ansi_stripped, long_trunc = _validate_clean_text_poc_detail(raw)
+    if att_text is None:
+        stats.bump("attachments_binary_or_invalid_skipped")
+        return None
+    _record_sanitize_stats(stats, ansi_stripped=ansi_stripped, long_trunc=long_trunc)
+    return att_text
+
+
+def _load_clean_attachment_text(
+    *,
+    inline: Any,
+    rel: Any,
+    filename: str,
+    reader: BatchReaderProtocol,
+    policy: CleaningPolicy,
+    is_pz: bool,
+    stats: CleaningStats,
+) -> str | None:
+    max_bytes = max(1, policy.max_attachment_bytes)
+    read_cap = max(DEFAULT_MAX_ATTACHMENT_READ_BYTES, max_bytes)
+    ext = posixpath.splitext(filename.lower())[1]
+
+    if isinstance(inline, str) and inline.strip():
+        raw_inline = inline.encode("utf-8")
+        stats.chars_before += len(inline)
+        if len(raw_inline) <= max_bytes:
+            return _clean_within_limit_bytes(raw_inline, stats=stats)
+        if len(raw_inline) <= read_cap:
+            att_text = _extract_truncated_attachment_bytes(raw_inline, max_attachment_bytes=max_bytes, stats=stats)
+        elif ext in _ASAN_LOG_EXTS:
+            att_text = _extract_oversized_asan_log(
+                raw_inline[:_ASAN_HEAD_TAIL_BYTES],
+                raw_inline[-_ASAN_HEAD_TAIL_BYTES:],
+                stats=stats,
+            )
+        else:
+            att_text = None
+        if att_text is None:
+            stats.bump("attachments_oversized_skipped")
+        return att_text
+
+    if not (isinstance(rel, str) and rel.strip() and reader.exists(rel)):
+        return None
+
+    fsize = reader.file_size(rel)
+    stats.chars_before += fsize
+    if fsize <= 0:
+        stats.bump("attachments_oversized_skipped")
+        return None
+
+    if fsize <= max_bytes:
+        raw, _ = reader.read_bytes(rel, max_bytes=max_bytes)
+        att_text = _clean_within_limit_bytes(raw, stats=stats)
+        if att_text is None:
+            return None
+    elif fsize <= read_cap:
+        raw, _ = reader.read_bytes(rel, max_bytes=read_cap)
+        att_text = _extract_truncated_attachment_bytes(raw, max_attachment_bytes=max_bytes, stats=stats)
+        if att_text is None:
+            stats.bump("attachments_oversized_skipped")
+            return None
+    else:
+        att_text = None
+        if ext in _ASAN_LOG_EXTS:
+            head, tail = _read_head_tail_bytes(reader, rel, fsize)
+            att_text = _extract_oversized_asan_log(head, tail, stats=stats)
+        if att_text is None:
+            stats.bump("attachments_oversized_skipped")
+            return None
+
+    if is_pz and rel.lower().endswith(".bin"):
+        stats.bump("pz_bin_text_poc_recovered")
+    return att_text
 
 
 def _render_issue_attachments(
@@ -542,10 +668,10 @@ def _render_issue_attachments(
                     raw, truncated = reader.read_bytes(rel, max_bytes=policy.max_attachment_bytes)
                     att_text = _safe_decode_legacy(raw, was_truncated=truncated)
             if att_text:
-                out.append(f"### Attachment: {filename} ({kind or 'text'})\n\n```\n{att_text}\n```")
+                out.append(f"### Attachment: {filename} ({kind or 'text'})\n\n{render_fenced_code(att_text)}")
             continue
 
-        if kind != "text_poc":
+        if not _is_text_attachment_candidate(kind, filename):
             stats.bump("attachments_non_text_poc_skipped")
             continue
 
@@ -553,31 +679,16 @@ def _render_issue_attachments(
             stats.bump("attachments_budget_skipped")
             continue
 
-        att_text = None
-        if isinstance(inline, str) and inline.strip():
-            raw_inline = inline.encode("utf-8")
-            stats.chars_before += len(inline)
-            if len(raw_inline) > policy.max_attachment_bytes:
-                stats.bump("attachments_oversized_skipped")
-                continue
-            att_text = _validate_clean_text_poc(raw_inline)
-            if att_text is None:
-                stats.bump("attachments_binary_or_invalid_skipped")
-                continue
-        elif isinstance(rel, str) and rel.strip() and reader.exists(rel):
-            fsize = reader.file_size(rel)
-            stats.chars_before += fsize
-            if fsize <= 0 or fsize > policy.max_attachment_bytes:
-                stats.bump("attachments_oversized_skipped")
-                continue
-            raw, _ = reader.read_bytes(rel, max_bytes=policy.max_attachment_bytes)
-            att_text = _validate_clean_text_poc(raw)
-            if att_text is None:
-                stats.bump("attachments_binary_or_invalid_skipped")
-                continue
-            if is_pz and rel.lower().endswith(".bin"):
-                stats.bump("pz_bin_text_poc_recovered")
-        else:
+        att_text = _load_clean_attachment_text(
+            inline=inline,
+            rel=rel,
+            filename=filename,
+            reader=reader,
+            policy=policy,
+            is_pz=is_pz,
+            stats=stats,
+        )
+        if att_text is None:
             continue
 
         att_bytes = len(att_text.encode("utf-8"))
@@ -587,9 +698,12 @@ def _render_issue_attachments(
 
         budget_used += att_bytes
         stats.bump("attachments_included")
+        if kind != "text_poc":
+            stats.bump("attachments_other_text_recovered")
         ext = posixpath.splitext(filename.lower())[1]
         lang = _EXT_TO_FENCE_LANG.get(ext, "")
-        out.append(f"### Attachment: {filename} (text_poc)\n\n```{lang}\n{att_text}\n```")
+        kind_label = "text_poc" if kind == "text_poc" else (kind or "text")
+        out.append(f"### Attachment: {filename} ({kind_label})\n\n{render_fenced_code(att_text, lang)}")
 
     return out
 
@@ -668,6 +782,7 @@ def extract_chromium_like_record(
                     is_pz=is_pz,
                     seen_clusterfuzz=seen_cf,
                     stats=stats,
+                    is_bot=bool(c.get("is_bot")),
                 )
                 if not cbody:
                     continue
@@ -731,177 +846,8 @@ def extract_chromium_like_record(
 
 
 # --------------------------------------------------------------------------- #
-# GitHub cleaning & streaming diff filter (Red Line 5)
+# GitHub cleaning (Red Line 5; diff stream logic lives in crawl_delivered_diff)
 # --------------------------------------------------------------------------- #
-
-
-def _classify_diff_path(path: str) -> str | None:
-    """Return a skip reason if ``path`` is a lockfile, minified, or vendor/generated file."""
-    norm = path.strip().replace("\\", "/").lstrip("/")
-    lower = norm.lower()
-    base = posixpath.basename(lower)
-
-    if base in _LOCKFILE_NAMES:
-        return "github_diff_lockfile_skipped"
-    if any(lower.endswith(sfx) for sfx in _MINIFIED_SUFFIXES):
-        return "github_diff_minified_skipped"
-    parts = [p for p in lower.split("/") if p]
-    if any(seg in _VENDOR_DIR_SEGMENTS for seg in parts[:-1]):
-        return "github_diff_vendor_or_generated_skipped"
-    if base in _GENERATED_BASENAMES or any(lower.endswith(sfx) for sfx in _GENERATED_SUFFIXES):
-        return "github_diff_vendor_or_generated_skipped"
-    return None
-
-
-def _is_whitespace_only_diff(lines: Sequence[str]) -> bool:
-    added: list[str] = []
-    removed: list[str] = []
-    for ln in lines:
-        if ln.startswith(("+++", "---")):
-            continue
-        if ln.startswith("+"):
-            s = _RE_WS_NORM.sub("", ln[1:])
-            if s:
-                added.append(s)
-        elif ln.startswith("-"):
-            s = _RE_WS_NORM.sub("", ln[1:])
-            if s:
-                removed.append(s)
-    return bool(added or removed) and added == removed
-
-
-def _extract_diff_target_path(header_line: str) -> str:
-    m = _RE_DIFF_HEADER_PATH.match(header_line)
-    return m.group(2).strip('"') if m else header_line
-
-
-def _fmt_byte_cap(n_bytes: int) -> str:
-    return f"{n_bytes // 1024}KB" if n_bytes >= 1024 else f"{n_bytes}B"
-
-
-def _clean_github_diff_stream(
-    reader: BatchReaderProtocol,
-    diff_path: str,
-    policy: CleaningPolicy,
-    stats: CleaningStats,
-) -> str | None:
-    """Stream-filter a GitHub ``.diff`` by file with per-file (32KB) and per-PR (96KB) caps."""
-    kept_blocks: list[tuple[str, int]] = []
-    cur_lines: list[str] = []
-    cur_bytes = 0
-    cur_drop_reason: str | None = None
-    cur_truncated = False
-    cur_seen_lines = 0
-    cur_has_header = False
-
-    max_file_bytes = max(1, policy.max_diff_file_bytes)
-    max_pr_bytes = max(1, policy.max_diff_pr_bytes)
-    max_line_chars = max(1, policy.max_diff_line_chars)
-
-    def _finalize_current() -> None:
-        if not cur_has_header:
-            return
-        if cur_drop_reason is not None:
-            stats.bump(cur_drop_reason)
-            return
-        if not cur_lines:
-            return
-        if not cur_truncated and _is_whitespace_only_diff(cur_lines):
-            stats.bump("github_diff_whitespace_only_skipped")
-            return
-        block = "\n".join(cur_lines)
-        if cur_truncated:
-            block = f"{block}\n# ...[file diff truncated at {_fmt_byte_cap(max_file_bytes)}]"
-            stats.bump("github_diff_files_truncated")
-        kept_blocks.append((block, len(block.encode("utf-8"))))
-
-    with reader.open_binary(diff_path) as fh:
-        for raw_line in fh:
-            stats.bump("github_diff_bytes_before", len(raw_line))
-            stats.chars_before += len(raw_line)
-            if b"\x00" in raw_line:
-                if cur_has_header and cur_drop_reason is None:
-                    cur_drop_reason = "github_diff_binary_skipped"
-                continue
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-
-            if line.startswith("diff --git "):
-                _finalize_current()
-                cur_lines, cur_bytes, cur_truncated, cur_seen_lines, cur_has_header = [], 0, False, 0, True
-                cur_drop_reason = _classify_diff_path(_extract_diff_target_path(line))
-                if cur_drop_reason is None:
-                    cur_lines.append(line)
-                    cur_bytes = len(line.encode("utf-8")) + 1
-                continue
-
-            if not cur_has_header:
-                cur_has_header = True
-                cur_drop_reason = None
-
-            if cur_drop_reason is not None:
-                continue
-
-            cur_seen_lines += 1
-            if line.startswith(("Binary files ", "GIT binary patch")):
-                cur_drop_reason = "github_diff_binary_skipped"
-                cur_lines.clear()
-                continue
-            if len(line) > max_line_chars:
-                cur_drop_reason = "github_diff_long_line_skipped"
-                cur_lines.clear()
-                continue
-            if cur_seen_lines <= 12 and any(m in line.lower() for m in _GENERATED_HEADER_MARKERS):
-                cur_drop_reason = "github_diff_vendor_or_generated_skipped"
-                cur_lines.clear()
-                continue
-
-            if cur_truncated:
-                continue
-            line_bytes = len(line.encode("utf-8")) + 1
-            if cur_bytes + line_bytes > max_file_bytes:
-                cur_truncated = True
-                continue
-            cur_lines.append(line)
-            cur_bytes += line_bytes
-
-    _finalize_current()
-    if not kept_blocks:
-        return None
-
-    selected: list[str] = []
-    used_bytes = 0
-    omitted_files = 0
-    for block, bsize in kept_blocks:
-        sep = 1 if selected else 0
-        if selected and used_bytes + sep + bsize > max_pr_bytes:
-            omitted_files += 1
-            continue
-        if not selected and bsize > max_pr_bytes:
-            trunc_lines: list[str] = []
-            acc = 0
-            for ln in block.splitlines():
-                nb = len(ln.encode("utf-8")) + 1
-                if trunc_lines and acc + nb > max_pr_bytes:
-                    break
-                trunc_lines.append(ln)
-                acc += nb
-            selected.append("\n".join(trunc_lines) + f"\n# ...[PR diff truncated at {_fmt_byte_cap(max_pr_bytes)}]")
-            used_bytes = len(selected[-1].encode("utf-8"))
-            stats.bump("github_diff_prs_truncated")
-            continue
-        selected.append(block)
-        used_bytes += sep + bsize
-
-    stats.bump("github_diff_files_kept", len(selected))
-    result = "\n".join(selected)
-    if omitted_files > 0:
-        result = (
-            f"{result}\n# ...[PR diff truncated: omitted {omitted_files} more file(s), "
-            f"budget={_fmt_byte_cap(max_pr_bytes)}]"
-        )
-        stats.bump("github_diff_prs_truncated")
-    stats.bump("github_diff_bytes_after", len(result.encode("utf-8")))
-    return result
 
 
 def _is_github_bot_comment(comment: dict[str, Any], body: str) -> bool:
@@ -974,7 +920,7 @@ def _render_github_reviews(
             author = rc.get("author_login") or "reviewer"
             block = f"### Inline Review on `{path}` by {author}\n\n"
             if hunk:
-                block += f"```diff\n{hunk}\n```\n\n"
+                block += f"{render_fenced_code(hunk, 'diff')}\n\n"
             out.append(block + rcbody)
     return out
 
@@ -1050,7 +996,7 @@ def extract_github_record(
                 raw, truncated = reader.read_bytes(diff_path, max_bytes=policy.max_attachment_bytes)
                 diff_text = _safe_decode_legacy(raw, was_truncated=truncated)
             if diff_text:
-                sections.append(f"## Diff\n\n```diff\n{diff_text}\n```")
+                sections.append(f"## Diff\n\n{render_fenced_code(diff_text, 'diff')}")
                 content_blocks += 1
 
     if content_blocks == 0 and not title:
@@ -1082,12 +1028,27 @@ __all__ = [
     "DEFAULT_BOOK_CHUNK_MIN_CHARS",
     "DEFAULT_BOOK_CHUNK_TARGET_CHARS",
     "DEFAULT_MAX_ATTACHMENT_BYTES",
+    "DEFAULT_MAX_ATTACHMENT_READ_BYTES",
     "DEFAULT_MAX_DIFF_FILE_BYTES",
     "DEFAULT_MAX_DIFF_LINE_CHARS",
     "DEFAULT_MAX_DIFF_PR_BYTES",
     "DEFAULT_MAX_ISSUE_ATTACHMENTS_BYTES",
+    "_GENERATED_BASENAMES",
+    "_GENERATED_HEADER_MARKERS",
+    "_GENERATED_SUFFIXES",
+    "_LOCKFILE_NAMES",
+    "_MINIFIED_SUFFIXES",
+    "_RE_DIFF_HEADER_PATH",
+    "_VENDOR_DIR_SEGMENTS",
+    "_classify_diff_path",
+    "_clean_github_diff_stream",
+    "_extract_diff_target_path",
+    "_fmt_byte_cap",
+    "_is_whitespace_only_diff",
+    "diff_file_priority_tier",
     "extract_chromium_like_record",
     "extract_github_record",
     "format_meta_lines",
+    "render_fenced_code",
     "unescape_markdown_identifiers",
 ]
