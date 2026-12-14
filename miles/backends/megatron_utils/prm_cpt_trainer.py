@@ -41,6 +41,7 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
+from miles.backends.megatron_utils.prm_launch_guards import check_trainer_production_launch
 from miles.backends.megatron_utils.prm_whitebox_opd import (
     DEFAULT_MAX_SAMPLES_PER_BANK,
     DEFAULT_MOUNTED_LAYERS,
@@ -2527,6 +2528,10 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         raise SystemExit("CPT steps need --jsonl-data or --uint32-data-dir")
     if args.opd_steps > 0 and not args.cpt_only and not args.opd_replay_jsonl:
         raise SystemExit("OPD steps need --opd-replay-jsonl (or pass --cpt-only / --opd-steps 0)")
+    # Unsafe production defaults (checkpoint interval, local export dir, sealed paths, sparse grads, GBS / dense
+    # DP, native-accel pairing, MILES_K31_KDA_BLOCK_FP8) stop every rank here, before a weight is loaded.
+    # --random-init-for-smoke and --stage2-benchmark-steps > 0 are exempt.
+    check_trainer_production_launch(args)
     _apply_prm_env_guards(args)
 
     from megatron.core.enums import ModelType
