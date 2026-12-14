@@ -1,9 +1,27 @@
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+# A fitted router must see many more content turns than it has banks, or Sinkhorn balancing has too few points per
+# centroid and duplicates or degenerates them: fit_from_pooled_turns refuses fewer than this many turns per bank.
+MIN_TURNS_PER_BANK = 16
+
+
+class InsufficientRouterTurnsError(ValueError):
+    """Fewer pooled content turns than ``min_turns_per_bank * total_banks``: no router is fitted."""
+
+
+class PooledTurns(NamedTuple):
+    """The pooled content turns of one sequence: ``vectors`` ``[num_turns, hidden]`` float32, and per turn the
+    number of PRM-active tokens ``route_turns`` marks for it (``active_tokens`` ``[num_turns]`` int64)."""
+
+    vectors: torch.Tensor
+    active_tokens: torch.Tensor
 
 
 @dataclass(frozen=True)
@@ -103,6 +121,21 @@ def _turn_content_bounds(
     raise ValueError(f"Turn {tuple(span)} is not contained in a single packed document")
 
 
+def content_turn_windows(
+    turn_boundaries: Sequence[tuple[int, ...]], system_prefix_len: int = 0
+) -> list[tuple[int, int]]:
+    """``(content_start, content_end)`` of every turn of one unpacked sequence that has content to pool, in turn
+    order: the turns ``fit`` / ``route_turns`` pool (a turn inside the ``[System + Tools]`` prefix has none). Its
+    pooled vector reads only hidden states before ``content_end`` (the causal anchor), so a causal model's
+    forward may stop at the largest ``content_end``."""
+    windows = []
+    for span in turn_boundaries:
+        content_start, content_end, _ = _turn_content_bounds(span, system_prefix_len, None)
+        if content_end > content_start:
+            windows.append((content_start, content_end))
+    return windows
+
+
 class Hyb13Router(nn.Module):
     """Deterministic Stage-1 Hyb1+3 semantic router.
 
@@ -147,7 +180,8 @@ class Hyb13Router(nn.Module):
     ) -> torch.Tensor:
         """Pool the last ``turn_window`` content tokens of [content_start, content_end), IDF-weighted if fitted."""
         pool_start = max(content_start, content_end - self.turn_window)
-        span_hs = hs_f32[pool_start:content_end]
+        # only the pooled window is cast (a no-op on float32 input): a bf16 sequence never becomes float32 whole
+        span_hs = hs_f32[pool_start:content_end].to(dtype=torch.float32)
         if token_ids is None or self.idf_weights.numel() == 0:
             return span_hs.mean(dim=0)
         span_tokens = token_ids[pool_start:content_end].to(hs_f32.device)
@@ -186,45 +220,127 @@ class Hyb13Router(nn.Module):
         (see :func:`resolve_doc_spans`); pooling then never crosses a document boundary.
         """
         torch.manual_seed(seed)
-        device = self.centroids.device
 
         # 1. Fit token IDF weights if token IDs are supplied
         if token_ids_list is not None and vocab_size is not None:
-            doc_freq = torch.zeros(vocab_size, dtype=torch.float32, device=device)
-            total_docs = len(token_ids_list)
-            for token_ids in token_ids_list:
-                unique_tokens = torch.unique(token_ids.to(device))
-                valid_tokens = unique_tokens[(unique_tokens >= 0) & (unique_tokens < vocab_size)]
-                doc_freq[valid_tokens] += 1.0
-            idf = torch.log((float(total_docs) + 1.0) / (doc_freq + 1.0)) + 1.0
-            self.idf_weights = idf
+            self.fit_idf(token_ids_list, vocab_size)
 
         # 2. Pool turn representations across valid content windows
         pooled_turns: list[torch.Tensor] = []
         for seq_idx, (hidden_states, turn_boundaries) in enumerate(
             zip(hidden_states_list, turn_boundaries_list, strict=True)
         ):
-            sys_len = 0 if system_prefix_lens is None else system_prefix_lens[seq_idx]
-            token_ids = None if token_ids_list is None else token_ids_list[seq_idx]
-            hs_f32 = hidden_states.to(dtype=torch.float32, device=device)
-            doc_spans = resolve_doc_spans(
-                seq_len=hs_f32.shape[0],
-                system_prefix_len=sys_len,
+            pooled = self.pool_sequence_turns(
+                hidden_states,
+                turn_boundaries,
+                token_ids=None if token_ids_list is None else token_ids_list[seq_idx],
+                system_prefix_len=0 if system_prefix_lens is None else system_prefix_lens[seq_idx],
                 doc_boundaries=None if doc_boundaries_list is None else doc_boundaries_list[seq_idx],
                 cu_seqlens=None if cu_seqlens_list is None else cu_seqlens_list[seq_idx],
             )
+            pooled_turns.append(pooled.vectors)
 
-            for span in turn_boundaries:
-                content_start, content_end, _ = _turn_content_bounds(span, sys_len, doc_spans)
-                if content_end <= content_start:
-                    continue
-                pooled_turns.append(self._pool_turn(hs_f32, token_ids, content_start, content_end))
+        # 3. + 4. SoftWhite and Sinkhorn-Knopp clustering; the legacy entry keeps accepting any turn count
+        self.fit_from_pooled_turns(
+            torch.cat(pooled_turns, dim=0) if pooled_turns else torch.zeros(0, self.hidden_size),
+            num_iters=num_iters,
+            sinkhorn_iters=sinkhorn_iters,
+            tau=tau,
+            seed=seed,
+            min_turns_per_bank=0,
+        )
 
-        if not pooled_turns:
-            raise ValueError("No valid content turns found to fit Hyb1+3 router.")
+    @torch.no_grad()
+    def fit_idf(self, token_ids_docs: Iterable[torch.Tensor], vocab_size: int) -> int:
+        """Fit the token IDF weights from a stream of documents (one token id tensor each; any iterable, so a
+        corpus never has to be held in memory). ``idf = log((docs + 1) / (doc_freq + 1)) + 1``. Returns the number
+        of documents seen."""
+        device = self.centroids.device
+        doc_freq = torch.zeros(vocab_size, dtype=torch.float32, device=device)
+        total_docs = 0
+        for token_ids in token_ids_docs:
+            total_docs += 1
+            unique_tokens = torch.unique(token_ids.to(device))
+            valid_tokens = unique_tokens[(unique_tokens >= 0) & (unique_tokens < vocab_size)]
+            doc_freq[valid_tokens] += 1.0
+        self.idf_weights = torch.log((float(total_docs) + 1.0) / (doc_freq + 1.0)) + 1.0
+        return total_docs
 
-        h_matrix = torch.stack(pooled_turns, dim=0)  # [N, H]
+    @torch.no_grad()
+    def pool_sequence_turns(
+        self,
+        hidden_states: torch.Tensor,
+        turn_boundaries: Sequence[tuple[int, ...]],
+        token_ids: torch.Tensor | None = None,
+        system_prefix_len: int | Sequence[int] | torch.Tensor = 0,
+        doc_boundaries: Sequence[tuple[int, int]] | None = None,
+        cu_seqlens: Sequence[int] | torch.Tensor | None = None,
+    ) -> PooledTurns:
+        """Pool every content turn of one sequence exactly as ``fit`` and ``route_turns`` do (same arguments as
+        ``route_turns``; IDF-weighted once :meth:`fit_idf` ran). Only one ``[hidden]`` float32 vector per turn is
+        kept, so the caller can free the ``[seq_len, hidden]`` hidden states right away and a streaming fit holds
+        memory proportional to the number of turns, not to the corpus length. ``hidden_states`` may stop after the
+        last pooled position (the largest ``content_end`` of :func:`content_turn_windows`) when the turns carry no
+        packed documents."""
+        device = self.centroids.device
+        hs = hidden_states if hidden_states.device == device else hidden_states.to(device)
+        doc_spans = resolve_doc_spans(
+            seq_len=hs.shape[0],
+            system_prefix_len=system_prefix_len,
+            doc_boundaries=doc_boundaries,
+            cu_seqlens=cu_seqlens,
+        )
+        vectors: list[torch.Tensor] = []
+        active_tokens: list[int] = []
+        for span in turn_boundaries:
+            content_start, content_end, turn_end = _turn_content_bounds(span, system_prefix_len, doc_spans)
+            if content_end <= content_start:
+                continue
+            vectors.append(self._pool_turn(hs, token_ids, content_start, content_end))
+            active_tokens.append(max(0, turn_end - _active_start(span, content_start, content_end)))
+        if not vectors:
+            return PooledTurns(
+                vectors=torch.zeros(0, self.hidden_size, dtype=torch.float32, device=device),
+                active_tokens=torch.zeros(0, dtype=torch.int64),
+            )
+        return PooledTurns(
+            vectors=torch.stack(vectors, dim=0), active_tokens=torch.tensor(active_tokens, dtype=torch.int64)
+        )
+
+    @torch.no_grad()
+    def fit_from_pooled_turns(
+        self,
+        pooled_turns: torch.Tensor,
+        *,
+        num_iters: int = 20,
+        sinkhorn_iters: int = 10,
+        tau: float = 0.1,
+        seed: int = 42,
+        min_turns_per_bank: int = MIN_TURNS_PER_BANK,
+    ) -> None:
+        """Fit the SoftWhite projection, the Sinkhorn-Knopp balanced centroids and the log-priors on already pooled
+        turn vectors ``[N, hidden]`` (from :meth:`pool_sequence_turns`). The IDF weights are not touched: fit them
+        with :meth:`fit_idf` before pooling.
+
+        Raises :class:`InsufficientRouterTurnsError` when ``N < min_turns_per_bank * total_banks`` (default
+        ``16 * total_banks``): too few points per bank duplicate or degenerate centroids. Lowering
+        ``min_turns_per_bank`` is for unit tests and the legacy :meth:`fit` only."""
+        torch.manual_seed(seed)
+        device = self.centroids.device
+        h_matrix = pooled_turns.to(device=device, dtype=torch.float32)  # [N, H]
         num_samples = h_matrix.shape[0]
+        if num_samples == 0:
+            raise ValueError("No valid content turns found to fit Hyb1+3 router.")
+        required = min_turns_per_bank * self.total_banks
+        if num_samples < required:
+            raise InsufficientRouterTurnsError(
+                f"{num_samples} content turns cannot fit {self.total_banks} banks: at least "
+                f"{min_turns_per_bank} x {self.total_banks} = {required} are required"
+            )
+        if h_matrix.shape[1] != self.hidden_size:
+            raise ValueError(
+                f"pooled turns are {h_matrix.shape[1]}-wide, the router's hidden size is {self.hidden_size}"
+            )
 
         # 3. SoftWhite: Center and whiten covariance
         mean_vec = h_matrix.mean(dim=0)
@@ -239,6 +355,18 @@ class Hyb13Router(nn.Module):
         whitened = torch.mm(centered, whitening_matrix.t())  # [N, H]
 
         # 4. Sinkhorn-Knopp balanced k-means clustering
+        centroids, log_priors = self._sinkhorn_balanced_centroids(whitened, num_iters, sinkhorn_iters, tau)
+
+        self.softwhite_mean.copy_(mean_vec)
+        self.softwhite_proj.copy_(whitening_matrix)
+        self.centroids.copy_(centroids)
+        self.log_priors.copy_(log_priors)
+
+    def _sinkhorn_balanced_centroids(
+        self, whitened: torch.Tensor, num_iters: int, sinkhorn_iters: int, tau: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Balanced spherical k-means over whitened turns ``[N, H]``: ``(centroids [M, H], log_priors [M])``."""
+        num_samples = whitened.shape[0]
         # Deterministically initialize centroids from whitened representations
         step = max(1, num_samples // self.total_banks)
         init_indices = [(i * step) % num_samples for i in range(self.total_banks)]
@@ -268,11 +396,44 @@ class Hyb13Router(nn.Module):
         # Calibrate log-priors
         empirical_counts = p_matrix.sum(dim=0).clamp(min=1e-6)
         log_priors = torch.log(empirical_counts / empirical_counts.sum())
+        return centroids, log_priors
 
-        self.softwhite_mean.copy_(mean_vec)
-        self.softwhite_proj.copy_(whitening_matrix)
-        self.centroids.copy_(centroids)
-        self.log_priors.copy_(log_priors)
+    def _disallowed_mask(self, allowed: list[int] | None) -> torch.Tensor | None:
+        """``[total_banks]`` True for every bank outside the wave's ``allowed`` set; None routes over all banks."""
+        if allowed is None:
+            return None
+        disallowed_mask = torch.ones(self.total_banks, dtype=torch.bool, device=self.centroids.device)
+        disallowed_mask[torch.tensor(allowed, dtype=torch.long, device=self.centroids.device)] = False
+        return disallowed_mask
+
+    def _route_pooled(self, pooled: torch.Tensor, disallowed_mask: torch.Tensor | None) -> torch.Tensor:
+        """The ``top_m`` banks of one pooled turn ``[hidden]``, sorted ascending: SoftWhite, then cosine scores plus
+        the calibrated log-priors. ``route_turns`` and ``route_pooled_turns`` share it, so both route bit-identically.
+        """
+        # SoftWhite centering and projection
+        centered = pooled - self.softwhite_mean
+        whitened = torch.matmul(self.softwhite_proj, centered)
+
+        # Cosine similarity + calibrated log-priors
+        scores = torch.matmul(self.centroids, whitened) + self.log_priors
+        if disallowed_mask is not None:
+            scores = scores.masked_fill(disallowed_mask, float("-inf"))
+
+        _, top_indices = torch.topk(scores, k=min(self.top_m, self.total_banks))
+        sorted_bank_ids, _ = torch.sort(top_indices)
+        return sorted_bank_ids
+
+    @torch.no_grad()
+    def route_pooled_turns(
+        self, pooled_turns: torch.Tensor, allowed_bank_ids: Sequence[int] | torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``[N, top_m]`` banks of pooled turns ``[N, hidden]`` (from :meth:`pool_sequence_turns`), each row
+        element-wise equal to the ``turn_bank_ids`` row ``route_turns`` returns for the same turn."""
+        disallowed_mask = self._disallowed_mask(self._allowed_bank_ids(allowed_bank_ids))
+        bank_ids = torch.zeros((pooled_turns.shape[0], self.top_m), dtype=torch.long, device=pooled_turns.device)
+        for row, pooled in enumerate(pooled_turns):
+            bank_ids[row] = self._route_pooled(pooled.to(dtype=torch.float32), disallowed_mask)
+        return bank_ids
 
     def route_turns(
         self,
@@ -325,8 +486,7 @@ class Hyb13Router(nn.Module):
             dummy_turn_bank_ids = torch.arange(self.top_m, dtype=torch.long, device=device)
             inactive_token_bank_ids = torch.zeros(self.top_m, dtype=torch.long, device=device)
         else:
-            disallowed_mask = torch.ones(self.total_banks, dtype=torch.bool, device=self.centroids.device)
-            disallowed_mask[torch.tensor(allowed, dtype=torch.long, device=self.centroids.device)] = False
+            disallowed_mask = self._disallowed_mask(allowed)
             # placeholders stay inside the wave too, so a masked-off position never addresses a foreign bank
             dummy_turn_bank_ids = torch.tensor(allowed[: self.top_m], dtype=torch.long, device=device)
             inactive_token_bank_ids = dummy_turn_bank_ids
@@ -347,18 +507,7 @@ class Hyb13Router(nn.Module):
 
             # Pool only the last turn_window valid content tokens
             pooled = self._pool_turn(hs_f32, token_ids, content_start, content_end)
-
-            # SoftWhite centering and projection
-            centered = pooled - self.softwhite_mean
-            whitened = torch.matmul(self.softwhite_proj, centered)
-
-            # Cosine similarity + calibrated log-priors
-            scores = torch.matmul(self.centroids, whitened) + self.log_priors
-            if disallowed_mask is not None:
-                scores = scores.masked_fill(disallowed_mask, float("-inf"))
-
-            top_scores, top_indices = torch.topk(scores, k=min(self.top_m, self.total_banks))
-            sorted_bank_ids, _ = torch.sort(top_indices)
+            sorted_bank_ids = self._route_pooled(pooled, disallowed_mask)
             turn_bank_ids[turn_idx] = sorted_bank_ids
 
             # Mark the turn's tokens after its anchor (all of its content for a legacy 2-tuple) as active

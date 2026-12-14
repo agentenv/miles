@@ -199,7 +199,7 @@ class PRMMicrobatchContext:
         seq_lens = {int(row.input_ids.shape[0]) for row in samples}
         if len(seq_lens) != 1:
             raise ValueError(f"the packed samples of one microbatch must share a sequence length, got {seq_lens}")
-        rows = [_packed_sample_documents(row) for row in samples]
+        rows = [packed_sample_documents(row) for row in samples]
         fields = dict(
             # [S, B]: one column per sample
             prm_active_mask=torch.stack([row.prm_active_mask.bool() for row in samples], dim=1),
@@ -389,7 +389,7 @@ def causal_anchor_end(loss_mask: torch.Tensor, content_start: int, turn_end: int
     return min(turn_end, content_start + window)
 
 
-def _packed_sample_documents(
+def packed_sample_documents(
     sample: "PackedCPTSample",
 ) -> tuple[list[int], list[list[tuple[int, int, int]]], list[int]]:
     """``(document offsets tiling [0, seq_len], turn spans per document, [System + Tools] length per document)``
