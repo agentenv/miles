@@ -18,6 +18,8 @@ from .mxfp4_experts import (
 )
 from .ops import situ_and_mul
 from .permute import load_slot_layout
+from .prm_v6.init_rng import DEFAULT_PRM_INIT_SEED
+from .prm_v6.runtime_context import DEFAULT_PRM_ROUTER_LAYER_IDX, parse_int_list, resolve_prm_mount_layers
 from .split_moe import partial_experts_spec
 from .stage_recompute import apply_stage_recompute
 
@@ -112,12 +114,45 @@ def frozen_experts_are_mxfp4(args) -> bool:
     return mxfp4
 
 
+def check_frozen_expert_config(config, *, mxfp4_experts: bool, enable_prm_v6: bool) -> None:
+    """Reject the Megatron layouts the MXFP4 expert modules and PRM-V6 cannot run under."""
+    if mxfp4_experts or enable_prm_v6:
+        assert not getattr(  # config-access-exempt: absent on older Megatron
+            config, "use_transformer_engine_op_fuser", False
+        ), (
+            "MXFP4 experts / --enable-prm-v6: the TE op fuser path of TEGroupedMLP assembles its own GroupedLinear "
+            "and bypasses MXFP4*GroupedLinear; turn use_transformer_engine_op_fuser off"
+        )
+    if enable_prm_v6:
+        pp_size = getattr(config, "pipeline_model_parallel_size", 1)  # config-access-exempt: test configs omit it
+        assert pp_size == 1, (
+            f"--enable-prm-v6 needs pipeline_model_parallel_size == 1, got {pp_size}: the layers before the cutoff "
+            "run under no_grad, and a PP stage made only of them sends activations without a graph"
+        )
+        recompute_granularity = getattr(  # config-access-exempt: test configs omit it
+            config, "recompute_granularity", None
+        )
+        assert recompute_granularity != "full", (
+            "--enable-prm-v6 cannot run with --recompute-granularity full: block recompute re-runs whole layers in "
+            "backward, outside prm_microbatch_context (the mounted layers find no PRM context or lookahead "
+            "residual) and records every mounted layer's centering EMA statistics a second time; use selective "
+            "recompute or none"
+        )
+
+
 def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text_config=None):
     _check_cp_layout(args)
     if text_config is None:
         text_config = load_hf_config(args.hf_checkpoint).text_config
     configure_kimi_k3(config, kimi_k3_kda_layers(text_config, config.num_layers))
     mxfp4 = frozen_experts_are_mxfp4(args)
+    check_frozen_expert_config(
+        config,
+        mxfp4_experts=mxfp4,
+        enable_prm_v6=getattr(
+            args, "enable_prm_v6", False
+        ),  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+    )
     num_local_trainable = None
     if args.partial_experts_selection is not None:
         assert mxfp4, "--partial-experts-selection loads the frozen experts from a compressed-tensors MXFP4 checkpoint"
@@ -139,8 +174,35 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
         args, "enable_prm_v6", False
     ):  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
         config.enable_prm_v6 = True
-        config.prm_mount_layers = getattr(
-            args, "prm_mount_layers", None
+        # 93-layer default 27,31,...,87; a 16- or 4-layer model names its own
+        config.prm_mount_layers = resolve_prm_mount_layers(
+            getattr(
+                args, "prm_mount_layers", None
+            ),  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+            config.num_layers,
+        )
+        router_layer_idx = getattr(
+            args, "prm_router_layer_idx", None
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_router_layer_idx = DEFAULT_PRM_ROUTER_LAYER_IDX if router_layer_idx is None else router_layer_idx
+        assert (
+            0 <= config.prm_router_layer_idx < config.prm_mount_layers[0]
+        ), f"--prm-router-layer-idx {config.prm_router_layer_idx} must precede mount layer {config.prm_mount_layers[0]}"
+        # layers before the first mounted one hold no trainable parameter and run under no_grad
+        cutoff_layer_idx = getattr(
+            args, "prm_cutoff_layer_idx", None
+        )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        config.prm_cutoff_layer_idx = config.prm_mount_layers[0] if cutoff_layer_idx is None else cutoff_layer_idx
+        assert (
+            0 <= config.prm_cutoff_layer_idx <= config.prm_mount_layers[0]
+        ), f"--prm-cutoff-layer-idx {config.prm_cutoff_layer_idx} is past mount layer {config.prm_mount_layers[0]}"
+        config.prm_active_banks = parse_int_list(
+            getattr(
+                args, "prm_active_banks", None
+            )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        )
+        config.prm_sharding_layout = getattr(
+            args, "prm_sharding_layout", None
         )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
         config.prm_total_banks = getattr(
             args, "prm_total_banks", 256
@@ -160,6 +222,11 @@ def get_kimi_k3_spec(args, config, vp_stage, mla_attention=KimiK3Attention, text
         config.freeze_mem_dense_opd = getattr(
             args, "freeze_mem_dense_opd", False
         )  # config-access-exempt: PRM-V6 CLI args are registered only when PRM plugin parser is active
+        # the base seed of the deterministic, shard-independent PRM-V6 parameter init: the run's --seed
+        backend_args = getattr(args, "backend", None)  # config-access-exempt: spec-only test args omit it
+        config.prm_init_seed = getattr(  # config-access-exempt: spec-only test args omit the seed
+            backend_args, "seed", DEFAULT_PRM_INIT_SEED
+        )
 
     block_spec = build_kimi_k3_spec(
         config,
@@ -188,6 +255,36 @@ def add_prm_v6_args(parser) -> None:
         default="fill",
         choices=["fill", "wave1_polish", "wave2_4_cpt", "wave1_opd", "wave2_4_opd"],
         help="PRM-V6 trainable parameter stage.",
+    )
+    group.add_argument(
+        "--prm-mount-layers",
+        type=str,
+        default=None,
+        help="Comma-separated 0-based PRM-V6 mount layers (default: 27,31,...,87 of the 93-layer model).",
+    )
+    group.add_argument(
+        "--prm-router-layer-idx",
+        type=int,
+        default=None,
+        help="0-based layer whose output feeds the Stage-1 Hyb1+3 router (default: 2).",
+    )
+    group.add_argument(
+        "--prm-cutoff-layer-idx",
+        type=int,
+        default=None,
+        help="Layers before this 0-based layer run under no_grad (default: the first PRM-V6 mount layer).",
+    )
+    group.add_argument(
+        "--prm-active-banks",
+        type=str,
+        default=None,
+        help="Comma-separated bank ids of the wave being trained (default: every bank).",
+    )
+    group.add_argument(
+        "--prm-sharding-layout",
+        type=str,
+        default=None,
+        help="Sparse-table sharding layout of this run, passed through to the PRM-V6 memory table.",
     )
     group.add_argument(
         "--prm-total-banks",

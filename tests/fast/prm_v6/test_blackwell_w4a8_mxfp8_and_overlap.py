@@ -236,8 +236,10 @@ def test_frozen_block_fp8_submodule_dtypes_and_protection():
     assert model.q_proj.weight_fp8.dtype == torch.float8_e4m3fn
     assert not model.q_proj.weight_fp8.requires_grad
 
-    assert isinstance(model.out_proj, FrozenBlockFP8Linear)
-    assert model.out_proj.weight_fp8.dtype == torch.float8_e4m3fn
+    # out_proj is protected (KDA CP/SP chunked reduce-scatter reads out_proj.weight directly)
+    assert isinstance(model.out_proj, nn.Linear)
+    assert not isinstance(model.out_proj, FrozenBlockFP8Linear)
+    assert model.out_proj.weight.dtype == torch.bfloat16
 
     assert isinstance(model.mla_proj, FrozenBlockFP8Linear)
     assert model.mla_proj.weight_fp8.dtype == torch.float8_e4m3fn

@@ -6,7 +6,7 @@ from typing import Any
 import torch
 
 from miles.backends.megatron_utils.lora.native import resolve_adapter_targets, validate_native_lora_args
-from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
+from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled, sglang_enable_dp_attention
 from miles.backends.training_utils.checkpoint.adapter.adapter_exports import has_plain_peft_form
 from miles.backends.training_utils.checkpoint.adapter.parametrization import read_parametrization
 from miles.backends.training_utils.checkpoint.adapter.readers import (
@@ -398,7 +398,7 @@ def validate_multi_lora_args(args: Any) -> None:
     )
     assert not sglang_attention_dp_enabled(
         attn_dp_size=args.sglang_attn_dp_size,
-        enable_dp_attention=args.sglang_enable_dp_attention,
+        enable_dp_attention=sglang_enable_dp_attention(args),
         dp_size=args.sglang_dp_size,
     ), (
         "Multi-LoRA cannot run on SGLang attention DP: SGLang serves only pinned adapters there, and a pinned "

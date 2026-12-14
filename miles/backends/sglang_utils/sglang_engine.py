@@ -166,7 +166,8 @@ def _compute_server_args(
     elif lora_rollout_enabled(args):
         attention_dp = sglang_attention_dp_enabled(
             attn_dp_size=base_args["attn_dp_size"],
-            enable_dp_attention=base_args["enable_dp_attention"],
+            # absent from the ServerArgs of an SGLang that replaced the flag by attn_dp_size
+            enable_dp_attention=base_args.get("enable_dp_attention", False),
             dp_size=base_args["dp_size"],
         )
         kwargs["enable_lora"] = True

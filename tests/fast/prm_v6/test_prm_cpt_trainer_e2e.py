@@ -32,11 +32,12 @@ def _make_sample(
     active_banks: list[int],
     doc_hash: int,
 ) -> dict[str, Any]:
-    """Create synthetic CPT and OPD training sample."""
+    """Create synthetic CPT and OPD training sample (next-token labels over the 64-token test vocabulary)."""
     b_tensor = torch.tensor(active_banks, dtype=torch.int64).unsqueeze(0).repeat(seq_len, 1)
     mask = torch.ones(seq_len, dtype=torch.bool)
     return {
         "hidden_states": torch.randn(seq_len, dim),
+        "labels": torch.randint(0, 64, (seq_len,)),
         "active_bank_ids": b_tensor,
         "prm_stage1_bank_ids": b_tensor,
         "prm_active_mask": mask,

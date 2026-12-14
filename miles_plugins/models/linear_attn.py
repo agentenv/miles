@@ -269,6 +269,23 @@ class Projections(NamedTuple):
     decay: torch.Tensor
 
 
+KDA_BLOCK_FP8_ENV = "MILES_K31_KDA_BLOCK_FP8"
+
+
+@functools.cache
+def _warn_construction_time_block_fp8_ignored() -> None:
+    """The module is built before the checkpoint is loaded: converting here would quantize randomly
+    initialized weights and drop the ``*.weight`` parameters that ``sharded_state_dict`` and the checkpoint
+    loader address by name. The switch is therefore ignored; conversion happens after loading."""
+    logger.warning(
+        "%s=1 is ignored: linear-attention projections are no longer converted to Block-FP8 at construction "
+        "time (that ran before the checkpoint load, quantized random weights and broke sharded_state_dict). "
+        "Call miles_plugins.kernels.frozen_block_fp8.quantize_frozen_backbone_to_block_fp8(model) after the "
+        "checkpoint is loaded and the trainable set is frozen.",
+        KDA_BLOCK_FP8_ENV,
+    )
+
+
 class LinearAttention(MegatronModule, ABC):
     """This rank's heads: projections -> conv -> recurrence -> gated norm. ``out_proj`` holds this
     rank's columns; :class:`LinearAttentionLayer` applies it and the TP reduction. ``dt_bias`` is one
@@ -321,10 +338,8 @@ class LinearAttention(MegatronModule, ABC):
             config.output_layer_init_method(self.out_proj.weight)
         self._mark_sharded("out_proj.weight", self.out_proj.weight, dim=1)
 
-        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(
-            config, "enable_block_fp8", False
-        ):  # config-access-exempt: Megatron TransformerConfig carries optional enable_block_fp8 flag
-            self.convert_frozen_projections_to_block_fp8()
+        if os.environ.get(KDA_BLOCK_FP8_ENV, "0") == "1":
+            _warn_construction_time_block_fp8_ignored()
 
     def convert_frozen_projections_to_block_fp8(self, block_size: int = 128) -> None:
         """Convert frozen linear projections to FrozenBlockFP8Linear while protecting conv and recurrence."""
@@ -477,10 +492,6 @@ class KimiDeltaAttention(LinearAttention):
     def __init__(self, config, heads, conv_kernel_size, norm_eps, tp_group, gate_lower_bound: float):
         super().__init__(config, heads, conv_kernel_size, norm_eps, tp_group, norm_activation="sigmoid")
         self.gate_lower_bound = gate_lower_bound
-        if os.environ.get("MILES_K31_KDA_BLOCK_FP8", "0") == "1" or getattr(
-            config, "enable_block_fp8", False
-        ):  # config-access-exempt: Megatron TransformerConfig carries optional enable_block_fp8 flag
-            self.convert_frozen_projections_to_block_fp8()
 
     def _build_projections(self):
         hidden, local = self.config.hidden_size, self.local

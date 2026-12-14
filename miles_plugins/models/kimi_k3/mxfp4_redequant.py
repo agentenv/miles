@@ -271,8 +271,18 @@ class RedequantFrozenExperts:
         # (``dequant_mode()``) keys the prefetch's freshness check, read from the same switches at the same moment
         return dequantize_expert_rows(rows, MXFP4_GROUP_SIZE)
 
+    def _forward_fetches_bf16_weights(self) -> bool:
+        """Whether this module's forward reads its experts through ``_get_weight_tensors``. A subclass whose
+        forward multiplies the packed bytes directly (PRM-V6 W4A8) returns False: nothing would ever take a
+        prefetch, and its BF16 copies (2.95 GiB per layer at EP16) would stay resident."""
+        return True
+
     def prefetch_weights(self) -> None:
-        """Dequantize now, for the next ``_get_weight_tensors`` (``moe_a2a_overlap``: during the dispatch a2a)."""
+        """Dequantize now, for the next ``_get_weight_tensors`` (``moe_a2a_overlap``: during the dispatch a2a).
+        A no-op, dropping any earlier prefetch, when the forward does not fetch BF16 weights."""
+        if not self._forward_fetches_bf16_weights():
+            self._prefetched = None
+            return
         rows = self._packed_rows()
         lut = dequant_mode()
         self._prefetched = (self._dequantize(rows, lut), rows, [r._version for r in rows], lut)

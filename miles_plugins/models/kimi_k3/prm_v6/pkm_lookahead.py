@@ -4,6 +4,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from miles_plugins.models.kimi_k3.prm_v6.init_rng import (
+    DEFAULT_PRM_INIT_SEED,
+    SHARED_TABLE_LAYER,
+    fill_normal_,
+    fill_xavier_uniform_,
+    prm_init_generator,
+)
+
 
 def unit_rms(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Normalize input tensor along the last dimension by its root-mean-square."""
@@ -17,6 +25,10 @@ class PKMLookaheadReader(nn.Module):
     gradients flow back into earlier layers) and performs 8-head Product-Key Memory (PKM)
     search over a 2D product key grid, activating top-2 product keys per head within
     each of the 4 active banks (total K = 64 slots per token per layer).
+
+    The parameters are drawn from the generator of ``(init_seed, layer_idx, "reader")``, never from the default
+    RNG: every TP / DP / EP rank builds the same Reader for a mounted layer, whatever else it built before it (a
+    sparse table stripe of another size, say).
     """
 
     def __init__(
@@ -26,6 +38,8 @@ class PKMLookaheadReader(nn.Module):
         pkm_grid_size: int = 194,
         subkey_dim: int = 32,
         eps: float = 1e-6,
+        init_seed: int = DEFAULT_PRM_INIT_SEED,
+        layer_idx: int | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -34,9 +48,13 @@ class PKMLookaheadReader(nn.Module):
         self.slots_per_bank = pkm_grid_size * pkm_grid_size
         self.subkey_dim = subkey_dim
         self.eps = eps
+        self._init_key = (init_seed, SHARED_TABLE_LAYER if layer_idx is None else layer_idx, "reader")
 
         query_dim = pkm_heads * 2 * subkey_dim
-        self.q_proj = nn.Linear(hidden_size, query_dim, bias=False)
+        # skip_init: nn.Linear's own kaiming init would draw from the default RNG
+        self.q_proj = torch.nn.utils.skip_init(
+            nn.Linear, hidden_size, query_dim, bias=False, device=torch.empty(0).device
+        )
         self.q_ln = nn.RMSNorm(query_dim, eps=eps)
 
         # 2D Product keys [pkm_heads, pkm_grid_size, subkey_dim]
@@ -49,9 +67,11 @@ class PKMLookaheadReader(nn.Module):
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
-        nn.init.xavier_uniform_(self.q_proj.weight)
-        nn.init.normal_(self.k1, mean=0.0, std=1.0 / math.sqrt(self.subkey_dim))
-        nn.init.normal_(self.k2, mean=0.0, std=1.0 / math.sqrt(self.subkey_dim))
+        generator = prm_init_generator(*self._init_key)
+        fill_xavier_uniform_(self.q_proj.weight, generator)
+        fill_normal_(self.k1, std=1.0 / math.sqrt(self.subkey_dim), generator=generator)
+        fill_normal_(self.k2, std=1.0 / math.sqrt(self.subkey_dim), generator=generator)
+        self.q_ln.reset_parameters()
         self.gamma.data.fill_(1.0)
 
     def forward(
