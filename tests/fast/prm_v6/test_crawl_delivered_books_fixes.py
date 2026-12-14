@@ -323,3 +323,38 @@ def test_book_record_priority_key_prefers_epub_final_and_longer_editions() -> No
     ]
     ordered = [r["isbn13"] for r in sorted(records, key=book_record_priority_key)]
     assert ordered == ["5", "4", "0", "3", "6", "2", "1"]
+
+
+def test_mineru_override_strips_vlm_repetition_loops_without_touching_tables(tmp_path: Path) -> None:
+    isbn = "9780443215155"
+    obj = {"key": f"isbn:{isbn}", "isbn13": isbn, "title": "Process Algebra", "markdown_path": "text/a.md"}
+    reader = _DictReader({"text/a.md": b"Corrupted pdftotext."})
+    override_dir = tmp_path / "mineru"
+    override_dir.mkdir()
+    mineru_md = (
+        "Definition 2.1. Let $\\Sigma$ be a signature.\n\n"
+        + (" SEC" * 40)
+        + "\n\n"
+        + "a"
+        + (" \\qquad" * 15)
+        + " b\n\n"
+        + "<table><tr>"
+        + ("<td>1</td>" * 14)
+        + "</tr></table>\n"
+        + "| --- " * 14
+        + "|\n"
+    )
+    (override_dir / f"{isbn}.md").write_text(mineru_md, encoding="utf-8")
+    stats = CleaningStats()
+    recs, reason, _ = extract_book_records(
+        obj, reader, CleaningPolicy(chunk_books=False), stats, book_override_dir=override_dir
+    )
+    assert reason is None and len(recs) == 1
+    out = recs[0]["text"]
+    assert r"$\Sigma$" in out
+    assert " SEC SEC SEC SEC" not in out
+    assert out.count(r"\qquad") == 2
+    assert out.count("<td>1</td>") == 14
+    assert "| --- | --- |" in out
+    assert stats.rule_hits["books_mineru_vlm_loops_stripped"] == 1
+    assert stats.rule_hits["books_mineru_tex_loops_collapsed"] == 1
