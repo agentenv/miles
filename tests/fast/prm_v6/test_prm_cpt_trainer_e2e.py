@@ -8,6 +8,9 @@ Validates:
 4. Checkpoint interruption and seamless state resumption from NVMe checkpointer.
 5. Wave 2 chained transition: pre_attn and Wave 1 bank bit-for-bit zero change across Wave 2.
 6. Hard breaker fuse: tampering with 1 bit in sealed pre_attn triggers immediate RuntimeError.
+7. OPD gate: a replay that runs dry or a p95 D_KL above the threshold leaves the wave ``opd_failed`` (not
+   sealed, not exported again, never ``completed``), ``main`` returns a non-zero exit code, and a relaunch with
+   ``--resume`` finishes the wave once the cause is fixed.
 """
 
 from __future__ import annotations
@@ -22,8 +25,25 @@ import pytest
 import torch
 import torch.nn as nn
 
-from miles.backends.megatron_utils.prm_cpt_trainer import PRMCPTConfig, PRMCPTTrainer, compute_pre_attn_sha256
+from miles.backends.megatron_utils import prm_cpt_trainer
+from miles.backends.megatron_utils.prm_cpt_trainer import (
+    EXIT_OPD_GATE_FAILED,
+    PRMCPTConfig,
+    PRMCPTTrainer,
+    compute_pre_attn_sha256,
+    compute_sealed_dense_sha256,
+)
 from miles_plugins.models.kimi_k3.prm_v6 import IsomorphicKimiK31BlockAttnResModel, compute_param_sha256
+from miles_plugins.optim.nvme_dual_slot_ckpt import LATEST_FILE, TRAINER_STATE_FILE
+
+
+def _latest_phase(ckpt_dir: str) -> str:
+    """The phase of the newest checkpoint of rank 0."""
+    rank_dir = os.path.join(ckpt_dir, "rank_0000")
+    with open(os.path.join(rank_dir, LATEST_FILE), encoding="utf-8") as handle:
+        slot = json.load(handle)["latest_slot"]
+    with open(os.path.join(rank_dir, slot, TRAINER_STATE_FILE), encoding="utf-8") as handle:
+        return json.load(handle)["phase"]
 
 
 def _make_sample(
@@ -129,8 +149,17 @@ def test_wave1_full_lifecycle_and_exact_teacher(tmp_path) -> None:
     with open(sealed_path, encoding="utf-8") as f:
         sealed_data = json.load(f)
     assert sealed_data["wave_id"] == 1
-    actual_pre_attn_hashes = compute_pre_attn_sha256(model, (2, 3))
-    assert sealed_data["sha256"] == actual_pre_attn_hashes
+    # the seal covers the whole dense state Waves 2-4 inherit: pre_attn + Reader + EMA
+    sealed_dense = compute_sealed_dense_sha256(model, (2, 3))
+    assert sealed_data["sha256"] == sealed_data["sealed_dense_sha256"] == sealed_dense
+    assert sealed_data["pre_attn_sha256"] == compute_pre_attn_sha256(model, (2, 3))
+    assert set(sealed_data["pre_attn_sha256"]) < set(sealed_dense)
+    assert any(name.endswith(".ema_mean") for name in sealed_dense) and any(".reader." in name for name in sealed_dense)
+    assert trainer.exit_code == 0
+    # the archive exported after the seal records both seals
+    assert manifest["phase"] == "opd_done"
+    assert manifest["sealed_dense_sha256"] == sealed_dense
+    assert manifest["pre_attn_sha256"] == sealed_data["pre_attn_sha256"]
 
 
 def test_checkpoint_interrupt_and_resume(tmp_path) -> None:
@@ -290,3 +319,136 @@ def test_wave2_transition_frozen_banks_and_tamper_breaker(tmp_path) -> None:
     t3 = PRMCPTTrainer(model=model, config=cfg_w2, lm_head=lm_head)
     with pytest.raises(RuntimeError, match="Mounted layer pre_attn SHA-256 drift or tampering detected"):
         t3.preflight_wave_start()
+
+
+def _wave1_model_and_head(dim: int) -> tuple[IsomorphicKimiK31BlockAttnResModel, nn.Linear]:
+    torch.manual_seed(300)  # the relaunch builds the same backbone and head
+    model = IsomorphicKimiK31BlockAttnResModel(
+        hidden_size=dim, num_layers=4, cutoff_layer=2, prm_mount_layers=(2, 3), total_banks=8
+    )
+    return model, nn.Linear(dim, 64, bias=False)
+
+
+def test_opd_replay_running_dry_fails_the_gate_and_resumes_after_more_samples(tmp_path) -> None:
+    """A replay that runs dry before ``opd_steps`` is not a finished distillation: the wave stays ``opd_failed``
+    with a checkpoint, nothing is sealed or exported again, and a relaunch with more samples completes it."""
+    dim = 32
+    ckpt_dir = str(tmp_path / "ckpt")
+    export_dir = str(tmp_path / "export")
+    sealed_path = str(tmp_path / "sealed_pre_attn_sha256.json")
+    config = PRMCPTConfig(
+        wave_id=1,
+        total_waves=2,
+        banks_per_wave=4,
+        wave_banks=[0, 1, 2, 3],
+        hidden_size=dim,
+        fill_steps=2,
+        polish_steps=2,
+        opd_steps=4,
+        checkpoint_dir=ckpt_dir,
+        export_dir=export_dir,
+        sealed_sha256_path=sealed_path,
+        checkpoint_interval=100,
+    )
+    model, lm_head = _wave1_model_and_head(dim)
+    trainer = PRMCPTTrainer(model=model, config=config, lm_head=lm_head)
+    torch.manual_seed(301)
+    cpt = [_make_sample(4, dim, [0, 1], 8000 + i) for i in range(8)]
+    short_replay = [_make_sample(4, dim, [0, 1], 8100 + i) for i in range(2)]  # 2 samples for 4 OPD steps
+
+    trainer.train_wave(cpt_data=cpt, opd_data=short_replay)
+
+    assert trainer.phase == "opd_failed" and trainer.phase_step == 2 and trainer.global_step == 6
+    assert trainer.exit_code == EXIT_OPD_GATE_FAILED != 0
+    assert trainer.opd_failure_reason == "replay_exhausted"
+    report = trainer.opd_kl_report
+    assert report["opd_passed"] is False and report["opd_failure_reason"] == "replay_exhausted"
+    assert (report["opd_steps_run"], report["opd_steps_requested"]) == (2, 4)
+    assert report["replay_stats"] == {"opd_truncated_skipped": 0, "opd_left_truncated": 0}
+    with open(os.path.join(export_dir, "opd_kl_report.json"), encoding="utf-8") as handle:
+        assert json.load(handle)["opd_passed"] is False
+    # not sealed, not exported again, and the newest checkpoint is not "completed"
+    assert not os.path.exists(sealed_path) and trainer.sealed_sha256 == {}
+    with open(os.path.join(export_dir, "prm_manifest.json"), encoding="utf-8") as handle:
+        assert json.load(handle)["phase"] == "cpt_done"
+    assert _latest_phase(ckpt_dir) == "opd_failed"
+
+    # relaunch after more rollouts were sampled: OPD continues at step 2 and the wave completes
+    fresh_model, fresh_head = _wave1_model_and_head(dim)
+    resumed = PRMCPTTrainer(model=fresh_model, config=config, lm_head=fresh_head)
+    more_replay = [_make_sample(4, dim, [0, 1], 8200 + i) for i in range(6)]
+    assert resumed.resume_from_checkpoint(opd_data=more_replay) == (6, "opd")
+    assert resumed.phase_step == 2 and resumed.opd_kl.steps == 2  # the KL statistics of the first 2 steps continue
+    resumed.train_wave()
+
+    assert resumed.phase == "completed" and resumed.exit_code == 0 and resumed.global_step == 8
+    assert resumed.opd_kl_report["opd_passed"] is True and resumed.opd_kl_report["opd_steps_run"] == 4
+    assert os.path.isfile(sealed_path)
+    with open(os.path.join(export_dir, "prm_manifest.json"), encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    assert manifest["phase"] == "opd_done" and manifest["opd_steps"] == 4
+    assert manifest["sealed_dense_sha256"] == compute_sealed_dense_sha256(fresh_model, (2, 3))
+    assert _latest_phase(ckpt_dir) == "completed"
+
+
+def test_main_returns_the_opd_gate_exit_code_and_a_resumed_launch_completes(tmp_path) -> None:
+    """``main`` reports an OPD above the KL threshold with a non-zero exit code in every wave's contract; the
+    checkpoint it leaves is ``opd_failed``, and the relaunch that passes the gate ends ``completed``."""
+    common = [
+        "--synthetic-smoke", "--banks-per-wave", "4", "--total-waves", "2", "--hidden-size", "32",
+        "--checkpoint-dir", str(tmp_path / "ckpt"), "--export-dir", str(tmp_path / "export"),
+        "--checkpoint-interval", "100",
+    ]  # fmt: skip
+    sealed = tmp_path / "export" / "sealed_pre_attn_sha256.json"
+
+    failed = prm_cpt_trainer.main(
+        [*common, "--fill-steps", "3", "--polish-steps", "1", "--opd-steps", "2", "--opd-kl-threshold", "1e-12"]
+    )
+    assert failed == EXIT_OPD_GATE_FAILED == 5
+    report = json.loads((tmp_path / "export" / "opd_kl_report.json").read_text())
+    assert report["opd_passed"] is False and report["opd_failure_reason"] == "kl_above_threshold"
+    assert not sealed.exists() and _latest_phase(str(tmp_path / "ckpt")) == "opd_failed"
+    assert json.loads((tmp_path / "export" / "prm_manifest.json").read_text())["phase"] == "cpt_done"
+
+    # relaunching unchanged cannot pass: no OPD step is left to run, so no token is distilled
+    again = prm_cpt_trainer.main(
+        [*common, "--fill-steps", "0", "--polish-steps", "0", "--opd-steps", "2", "--opd-kl-threshold", "1e-12",
+         "--resume"]
+    )  # fmt: skip
+    assert again == EXIT_OPD_GATE_FAILED and _latest_phase(str(tmp_path / "ckpt")) == "opd_failed"
+
+    passed = prm_cpt_trainer.main(
+        [*common, "--fill-steps", "0", "--polish-steps", "0", "--opd-steps", "4", "--opd-kl-threshold", "1e9",
+         "--resume"]
+    )  # fmt: skip
+    assert passed == 0 and sealed.is_file() and _latest_phase(str(tmp_path / "ckpt")) == "completed"
+    report = json.loads((tmp_path / "export" / "opd_kl_report.json").read_text())
+    assert report["opd_passed"] is True and report["opd_steps_run"] == 4
+    assert report["opd_steps"] == 2  # the gate judged the two steps the relaunch added
+    assert json.loads((tmp_path / "export" / "prm_manifest.json").read_text())["phase"] == "opd_done"
+
+
+def test_opd_hidden_sample_fails_closed_when_moe_routed_experts_present_without_hook(tmp_path) -> None:
+    """Passing non-empty ``moe_routed_experts`` to a dense model without ``set_moe_r3_replay`` fails closed."""
+    dim = 32
+    model = IsomorphicKimiK31BlockAttnResModel(
+        hidden_size=dim, num_layers=4, cutoff_layer=2, prm_mount_layers=(2, 3), total_banks=8
+    )
+    config = PRMCPTConfig(
+        wave_id=1,
+        total_waves=2,
+        banks_per_wave=4,
+        wave_banks=[0, 1, 2, 3],
+        hidden_size=dim,
+        fill_steps=1,
+        polish_steps=0,
+        opd_steps=1,
+        checkpoint_dir=str(tmp_path / "ckpt"),
+        export_dir=str(tmp_path / "export"),
+        checkpoint_interval=10,
+    )
+    trainer = PRMCPTTrainer(model=model, config=config, lm_head=nn.Linear(dim, 64, bias=False))
+    sample = _make_sample(4, dim, [0, 1], 9001)
+    sample["moe_routed_experts"] = torch.zeros((4, 2, 2), dtype=torch.int64)
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay"):
+        trainer.run_opd_phase(opd_iterator=[sample])

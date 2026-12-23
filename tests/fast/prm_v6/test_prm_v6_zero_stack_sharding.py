@@ -19,7 +19,11 @@ from miles_plugins.models.kimi_k3.prm_v6.sharding import (
     IntraNodeBankSharder,
     TwoLevelShardingLayout,
     build_rank_memory_table,
+    edp_host_slot_range,
+    estimate_host_optimizer_bytes,
+    get_edp_host_ownership,
 )
+from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
 
 ATOL = 1e-5
 WAVE_BANKS = 64
@@ -665,3 +669,210 @@ class TestRealHiddenSizeMemory:
         # Dense gradients add full-bank tensors for the hit banks only, never for all 64.
         assert allocated[("dense", 64)] <= 1.1 * allocated[("dense", 8)]
         assert allocated[("dense", 64)] <= 16 * hit_bytes + 2 * 2 * hit_banks * bank_bytes
+
+
+TB = 10**12
+GIB = 2**30
+# 24 nodes, EP=32: 4 nodes per EP group hold the wave's 64 banks, 16 mounted layers, hidden 7168
+PROD_HOST_BILL = dict(banks_per_node=16, slots_per_bank=PROD_GRID**2, hidden_size=7168, num_mount_layers=16)
+HOST_RAM_PREFLIGHT_BYTES = 1536 * GIB
+
+
+class TestEdpHostOwnership:
+    @pytest.mark.parametrize("edp_world_size", [1, 2, 3, 6, 7])
+    @pytest.mark.parametrize("num_slots", [0, 5, 4704, 4705])
+    def test_slot_ranges_tile_the_shard_evenly(self, num_slots: int, edp_world_size: int) -> None:
+        ranges = [edp_host_slot_range(num_slots, rank, edp_world_size) for rank in range(edp_world_size)]
+        assert ranges[0][0] == 0 and ranges[-1][1] == num_slots
+        assert all(ranges[r][1] == ranges[r + 1][0] for r in range(edp_world_size - 1))  # disjoint, in rank order
+        sizes = [end - start for start, end in ranges]
+        assert max(sizes) - min(sizes) <= 1
+
+    def test_invalid_replicas_are_rejected(self) -> None:
+        for rank, world in ((6, 6), (-1, 2), (0, 0)):
+            with pytest.raises(ValueError, match="Invalid EDP replica"):
+                edp_host_slot_range(10, rank, world)
+
+    def test_bank_level_ownership_takes_any_replica_count(self) -> None:
+        node_banks = list(range(100, 116))
+        halves = [get_edp_host_ownership(0, rank, node_banks, num_edp_replicas=2) for rank in range(2)]
+        assert halves == [node_banks[:8], node_banks[8:]]
+        sixths = [get_edp_host_ownership(3, rank, node_banks, num_edp_replicas=6) for rank in range(6)]
+        assert [len(owned) for owned in sixths] == [2, 3, 3, 2, 3, 3]  # 16 banks do not divide by 6
+        assert [bank for owned in sixths for bank in owned] == node_banks
+
+    def test_24_node_host_memory_bill(self) -> None:
+        unsharded = estimate_host_optimizer_bytes(**PROD_HOST_BILL, edp_world_size=1)
+        halves = estimate_host_optimizer_bytes(**PROD_HOST_BILL, edp_world_size=2)
+        sixths = estimate_host_optimizer_bytes(**PROD_HOST_BILL, edp_world_size=6)
+        # every replica holding everything is the 1.66 TB that does not fit the 1536 GiB preflight line
+        assert 1.65 * TB < unsharded < 1.67 * TB and unsharded > HOST_RAM_PREFLIGHT_BYTES
+        assert halves <= 0.83 * TB
+        assert 0.27 * TB < sixths < 0.29 * TB and sixths < HOST_RAM_PREFLIGHT_BYTES / 5
+        # the FP32 tensors alone, to the byte: 3 tensors x 4 bytes x hidden per slot row
+        fp32_only = estimate_host_optimizer_bytes(**PROD_HOST_BILL, include_step_counters=False)
+        assert fp32_only == 16 * 16 * 2 * PROD_GRID**2 * 7168 * 4 * 3
+        # the replicas' shares add up to the whole, and the default bills the largest one
+        shares = [estimate_host_optimizer_bytes(**PROD_HOST_BILL, edp_world_size=6, edp_rank=r) for r in range(6)]
+        assert sum(shares) == unsharded and max(shares) == sixths
+
+    @pytest.mark.parametrize("edp_world_size", [1, 2, 6])
+    def test_bill_equals_what_the_optimizers_of_a_node_allocate(self, edp_world_size: int) -> None:
+        """One node of a small layout: the optimizer of every stripe rank, built as the trainer builds it over
+        the rank's table shard, holds exactly the billed bytes."""
+        banks_per_node, slots_per_bank, hidden, stripe_width = 2, 37, 8, 4
+        for edp_rank in range(edp_world_size):
+            allocated = 0
+            for stripe_rank in range(stripe_width):
+                table = PeerSwiGLUMemoryTable(
+                    total_banks=banks_per_node,
+                    slots_per_bank=slots_per_bank,
+                    hidden_size=hidden,
+                    sharding_layout=RankShardLayout(tuple(range(banks_per_node)), stripe_width, stripe_rank),
+                )
+                optimizer = HostSparseAdamW(
+                    list(table.iter_sparse_bank_params()),
+                    num_threads=1,
+                    edp_rank=edp_rank,
+                    edp_world_size=edp_world_size,
+                )
+                allocated += optimizer.host_state_bytes()
+                for param in table.iter_sparse_bank_params():
+                    assert optimizer.owned_slot_range(param) == edp_host_slot_range(
+                        param.size(0), edp_rank, edp_world_size
+                    )
+            assert allocated == estimate_host_optimizer_bytes(
+                banks_per_node=banks_per_node,
+                slots_per_bank=slots_per_bank,
+                hidden_size=hidden,
+                num_mount_layers=1,
+                edp_world_size=edp_world_size,
+                edp_rank=edp_rank,
+                stripe_width=stripe_width,
+            )
+
+
+class TestSlotUtilizationTelemetry:
+    HIDDEN, BANKS, GRID, K = 16, 8, 6, 8
+
+    def _layer(self, **kwargs) -> PRMV6Layer:
+        return PRMV6Layer(
+            hidden_size=self.HIDDEN,
+            total_banks=self.BANKS,
+            pkm_heads=2,
+            pkm_grid_size=self.GRID,
+            subkey_dim=4,
+            **kwargs,
+        )
+
+    def _uniform_hits(self, repeats: int, banks: tuple[int, ...] = (0, 1)) -> tuple[torch.Tensor, torch.Tensor]:
+        """Every slot of ``banks`` addressed ``repeats`` times, as ``[tokens, K]`` ids."""
+        slots = self.GRID**2
+        bank_ids = torch.tensor(banks).repeat_interleave(slots).repeat(repeats)
+        slot_ids = torch.arange(slots).repeat(len(banks) * repeats)
+        order = torch.randperm(bank_ids.numel(), generator=torch.Generator().manual_seed(0))
+        return bank_ids[order].view(-1, self.K), slot_ids[order].view(-1, self.K)
+
+    def test_uniform_addressing_raises_no_warning(self) -> None:
+        layer = self._layer()
+        bank_ids, slot_ids = self._uniform_hits(repeats=8)
+        layer._record_slot_hits(bank_ids, slot_ids, torch.ones(bank_ids.shape[0], dtype=torch.bool))
+        stats = layer.get_slot_utilization_stats()
+        assert stats["live_banks"] == 2 and stats["tracked_slots"] == 2 * self.GRID**2  # unrouted banks not billed
+        assert stats["active_slot_ratio"] == 1.0 and stats["dead_slot_ratio"] == 0.0
+        assert stats["total_hits"] == bank_ids.numel()
+        assert stats["top1pct_hit_share"] == pytest.approx(1 / (2 * self.GRID**2))  # the hottest 1%: one slot of 72
+        assert stats["sufficient_evidence"] and not stats["collapse_warning"]
+
+    def test_collapsed_addressing_raises_the_dead_slot_warning(self) -> None:
+        layer = self._layer()
+        tokens = 2 * self.GRID**2  # 8 hits per slot on average, all of them on two slots per bank
+        bank_ids = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1]).repeat(tokens, 1)
+        slot_ids = torch.tensor([3, 3, 3, 9, 3, 3, 3, 9]).repeat(tokens, 1)
+        layer._record_slot_hits(bank_ids, slot_ids, torch.ones(tokens, dtype=torch.bool))
+        stats = layer.get_slot_utilization_stats()
+        assert stats["active_slots"] == 4 and stats["tracked_slots"] == 2 * self.GRID**2
+        assert stats["dead_slot_ratio"] == pytest.approx(1 - 4 / 72)
+        assert stats["dead_slot_ratio"] > stats["dead_slot_warn_threshold"]
+        assert stats["top1pct_hit_share"] == pytest.approx(3 / 8)  # one slot takes 3 of every 8 hits
+        assert stats["sufficient_evidence"] and stats["collapse_warning"]
+
+    def test_concentration_alone_raises_the_warning(self) -> None:
+        layer = self._layer(dead_slot_warn_threshold=0.9, concentration_warn_threshold=0.3)
+        bank_ids, slot_ids = self._uniform_hits(repeats=4)  # every slot alive
+        hot = bank_ids.shape[0] * 4
+        bank_ids = torch.cat([bank_ids, torch.zeros((hot, self.K), dtype=torch.long)])
+        slot_ids = torch.cat([slot_ids, torch.full((hot, self.K), 5)])  # one slot takes 4/5 of the hits
+        layer._record_slot_hits(bank_ids, slot_ids, torch.ones(bank_ids.shape[0], dtype=torch.bool))
+        stats = layer.get_slot_utilization_stats()
+        assert stats["dead_slot_ratio"] == 0.0 and stats["top1pct_hit_share"] > 0.75
+        assert stats["collapse_warning"]
+
+    def test_a_thin_window_is_not_enough_evidence_to_warn(self) -> None:
+        layer = self._layer()
+        bank_ids = torch.zeros((2, self.K), dtype=torch.long)
+        slot_ids = torch.arange(2 * self.K).view(2, self.K)
+        layer._record_slot_hits(bank_ids, slot_ids, torch.ones(2, dtype=torch.bool))
+        stats = layer.get_slot_utilization_stats()
+        # 16 hits on 36 slots: most are unhit by chance, which says nothing about collapse yet
+        assert stats["dead_slot_ratio"] > stats["dead_slot_warn_threshold"]
+        assert not stats["sufficient_evidence"] and not stats["collapse_warning"]
+
+    def test_reset_starts_a_new_window_and_keeps_run_totals(self) -> None:
+        layer = self._layer()
+        empty = layer.get_slot_utilization_stats()
+        assert empty["total_hits"] == 0 and empty["dead_slot_ratio"] == 0.0 and not empty["collapse_warning"]
+        bank_ids, slot_ids = self._uniform_hits(repeats=4)
+        mask = torch.ones(bank_ids.shape[0], dtype=torch.bool)
+        layer._record_slot_hits(bank_ids, slot_ids, mask)
+        first = layer.get_slot_utilization_stats(reset=True)
+        assert first["window_forward_calls"] == 1 and first["total_hits"] == bank_ids.numel()
+        cleared = layer.get_slot_utilization_stats()
+        assert cleared["total_hits"] == 0 and cleared["window_forward_calls"] == 0
+        assert cleared["cumulative_hits"] == bank_ids.numel() and cleared["cumulative_active_slot_ratio"] == 1.0
+        layer._record_slot_hits(bank_ids[:9], slot_ids[:9], mask[:9])
+        assert layer.get_slot_utilization_stats()["cumulative_hits"] == bank_ids.numel() + 9 * self.K
+
+    def test_forward_counts_active_tokens_in_training_only_and_adds_no_state(self) -> None:
+        torch.manual_seed(0)
+        layer = self._layer()
+        state_keys = set(layer.state_dict())
+        tokens = 6
+        inputs = dict(
+            mlp_input=torch.randn(tokens, self.HIDDEN, requires_grad=True),
+            h_prev2=torch.randn(tokens, self.HIDDEN),
+            y_mlp=torch.randn(tokens, self.HIDDEN),
+            active_bank_ids=torch.tensor([[0, 1, 2, 3]] * tokens),
+            prm_active_mask=torch.tensor([True, True, True, True, False, False]),
+            layer_idx=27,
+        )
+        out = layer(**inputs)
+        stats = layer.get_slot_utilization_stats()
+        # 4 active tokens x 4 banks x (2 heads x top-2) addresses; the 2 inactive tokens are not counted
+        assert stats["total_hits"] == 4 * 4 * 4 and stats["live_banks"] == 4 and stats["window_forward_calls"] == 1
+        out.sum().backward()  # the counters are outside autograd
+        assert set(layer.state_dict()) == state_keys
+
+        layer.eval()
+        layer(**inputs)
+        assert layer.get_slot_utilization_stats()["window_forward_calls"] == 1
+        untracked = self._layer(track_slot_utilization=False)
+        untracked(**inputs)
+        assert untracked.get_slot_utilization_stats()["total_hits"] == 0
+
+    def test_a_sharded_rank_counts_the_slots_it_holds(self) -> None:
+        slots = self.GRID**2
+        table = PeerSwiGLUMemoryTable(
+            total_banks=self.BANKS,
+            slots_per_bank=slots,
+            hidden_size=self.HIDDEN,
+            sharding_layout=RankShardLayout(local_bank_ids=(1, 5), local_world_size=4, local_rank=2),
+        )
+        layer = self._layer(memory_table=table)
+        bank_ids, slot_ids = self._uniform_hits(repeats=8, banks=(0, 1, 5))  # bank 0 lives on another node
+        layer._record_slot_hits(bank_ids, slot_ids, torch.ones(bank_ids.shape[0], dtype=torch.bool))
+        stats = layer.get_slot_utilization_stats()
+        held_per_bank = len(range(2, slots, 4))
+        assert stats["live_banks"] == 2 and stats["tracked_slots"] == 2 * held_per_bank
+        assert stats["total_hits"] == 8 * 2 * held_per_bank and stats["active_slot_ratio"] == 1.0
+        assert not stats["collapse_warning"]

@@ -13,9 +13,18 @@ Lifecycle of one wave:
    ``prm_manifest.json``. A checkpoint with phase ``export_done`` follows; ``--cpt-only`` stops here.
 4. White-box OPD: sparse moments are zeroed, the Reader and the EMA freeze, the student replays the recorded
    Stage-1 banks while the pointer-swapped teacher runs without PRM. Per-bank p95 D_KL goes to
-   ``opd_kl_report.json``; Wave 1 seals the pre_attn SHA-256 only after OPD.
-5. Checkpoints: every rank writes its own dual-slot NVMe shard (sparse optimizer, dense state, data cursor,
+   ``opd_kl_report.json``. An OPD that misses the KL threshold, distills no token or runs out of replay leaves
+   the wave in phase ``opd_failed`` (checkpointed, not sealed, not exported again) and ``main`` returns
+   ``EXIT_OPD_GATE_FAILED``; a relaunch with ``--resume`` continues that OPD.
+5. Seal (Wave 1 only, after a passed OPD and the optional long-context gate): the SHA-256 of the whole sealed
+   dense state (pre_attn + Reader + EMA, ``compute_sealed_dense_sha256``) and the state itself are written.
+   Waves 2-4 load that state, keep it frozen and verify it at every checkpoint.
+6. Checkpoints: every rank writes its own dual-slot NVMe shard (sparse optimizer, dense state, data cursor,
    topology); ``--resume`` loads the newest step all ranks hold.
+
+Host optimizer: with more than one expert-DP replica the sparse optimizer holds EDP ZeRO-1 state (each replica
+the FP32 master and moments of its own slot rows), and its write-back is awaited on entering the first mounted
+layer, so the host update overlaps the frozen early layers of the next forward.
 """
 
 from __future__ import annotations
@@ -41,11 +50,19 @@ import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 
-from miles.backends.megatron_utils.prm_launch_guards import check_trainer_production_launch
+from miles.backends.megatron_utils.prm_launch_guards import (
+    DEFAULT_LR_PRE_ATTN,
+    DEFAULT_OPD_KL_MODE,
+    EXIT_LONG_CONTEXT_GATE_FAILED,
+    EXIT_OPD_GATE_FAILED,
+    OPD_KL_MODES,
+    check_trainer_production_launch,
+)
 from miles.backends.megatron_utils.prm_whitebox_opd import (
     DEFAULT_MAX_SAMPLES_PER_BANK,
     DEFAULT_MOUNTED_LAYERS,
     ChunkedVocabParallelKL,
+    DualLevelOPDReplayContext,
     OPDReplayJSONLDataset,
     OPDReplaySample,
     PerBankKLAccumulator,
@@ -63,6 +80,7 @@ from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import (
     apply_prm_stage_freeze,
     compute_model_frozen_params_sha256,
     compute_pre_attn_sha256,
+    compute_sealed_dense_sha256,
     iter_transformer_layers,
     resolve_prm_mounted_layers,
 )
@@ -73,7 +91,15 @@ from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import (
     PRMV6Layer,
 )
 from miles_plugins.models.kimi_k3.prm_v6.pkm_lookahead import PKMLookaheadReader
-from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import MANIFEST_FILENAME, export_prm_manifest_and_archive
+from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import (
+    DEFAULT_MIN_SQNR_DB,
+    MANIFEST_FILENAME,
+    _manifest_sqnr_db,
+    _sqnr_db_from_power,
+    _SqnrLedger,
+    dequantize_int4_sym_g32,
+    export_prm_manifest_and_archive,
+)
 from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
     PRMMicrobatchContext,
     causal_anchor_end,
@@ -81,6 +107,7 @@ from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
     prm_bypass_disabled,
     prm_microbatch_context,
 )
+from miles_plugins.models.kimi_k3.prm_v6.sharding import edp_host_slot_range
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
 from miles_plugins.optim.nvme_dual_slot_ckpt import (
     DataloaderCursor,
@@ -93,6 +120,8 @@ from miles_plugins.optim.nvme_dual_slot_ckpt import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "EXIT_LONG_CONTEXT_GATE_FAILED",
+    "EXIT_OPD_GATE_FAILED",
     "CPTMicrobatch",
     "OPDReplayJSONLDataset",
     "PRMCPTConfig",
@@ -100,6 +129,7 @@ __all__ = [
     "PRMTokenModelAdapter",
     "build_arg_parser",
     "compute_pre_attn_sha256",
+    "compute_sealed_dense_sha256",
     "main",
     "masked_lm_cross_entropy",
     "microbatch_from_packed_sample",
@@ -111,6 +141,15 @@ EXPORT_PARTS_DIR = ".rank_parts"
 EXPORT_PHASE_CPT_DONE, EXPORT_PHASE_OPD_DONE = "cpt_done", "opd_done"
 STAGE2_METRICS_SCHEMA = "miles.prm_v6.stage2_metrics/v1"
 STAGE2_OOM_MARKER_SCHEMA = "miles.prm_v6.stage2_oom_marker/v1"
+LONG_CONTEXT_GATE_SCHEMA = "miles.prm_v6.long_context_gate/v1"
+# Context lengths a long-context regression report must cover before Wave 1 may seal.
+LONG_CONTEXT_GATE_CONTEXTS = ("64k", "256k")
+# Phases a wave is left in when a gate refused it; both are checkpointed and resumable, neither is ``completed``.
+PHASE_OPD_FAILED, PHASE_SEAL_BLOCKED = "opd_failed", "seal_blocked"
+OPD_PHASES = ("opd", PHASE_OPD_FAILED, PHASE_SEAL_BLOCKED, "opd_done", "completed")
+OPD_FAILURE_REPLAY_EXHAUSTED = "replay_exhausted"
+OPD_FAILURE_NO_TOKENS = "no_tokens_distilled"
+OPD_FAILURE_KL_THRESHOLD = "kl_above_threshold"
 GIB = float(1 << 30)
 
 
@@ -427,6 +466,7 @@ class PRMTokenModelAdapter:
         forward_fn: Callable[[nn.Module, CPTMicrobatch], torch.Tensor] = stack_forward_logits,
         vocab_parallel: bool = False,
         sequence_pad_multiple: int = 1,
+        chunk_reroute_tokens: int = 0,
     ) -> None:
         self.module = module
         self.stage1_router = stage1_router
@@ -434,7 +474,14 @@ class PRMTokenModelAdapter:
         self.forward_fn = forward_fn
         self.vocab_parallel = vocab_parallel
         self.sequence_pad_multiple = sequence_pad_multiple
+        # > 0: long plain-text turns of packed JSONL samples are re-routed chunk by chunk (chat turns are not)
+        self.chunk_reroute_tokens = chunk_reroute_tokens
         self.last_context: PRMMicrobatchContext | None = None
+        # What must have happened before a mounted layer reads the sparse table (the trainer sets it to the
+        # sparse optimizer's wait_for_weights). The layers call it on entering the first mounted layer; a stack
+        # whose layers do not is detected on its first forward and gets the call before every later forward.
+        self.before_first_mount_cb: Callable[[], None] | None = None
+        self._layers_call_first_mount_hook: bool | None = None
 
     @property
     def mount_layers(self) -> tuple[int, ...]:
@@ -448,7 +495,10 @@ class PRMTokenModelAdapter:
             raise RuntimeError("CPT needs a Stage-1 router: the microbatch carries no recorded bank ids")
         if microbatch.packed_sample is not None and routed:
             ctx = PRMMicrobatchContext.from_packed_sample(
-                self.prm_config, microbatch.packed_sample, stage1_router=self.stage1_router, **overrides
+                self.prm_config,
+                microbatch.packed_sample,
+                stage1_router=self.stage1_router,
+                **{"chunk_reroute_tokens": self.chunk_reroute_tokens, **overrides},
             )
             ctx.active_banks = list(wave_banks)
             return ctx
@@ -479,8 +529,18 @@ class PRMTokenModelAdapter:
             with prm_bypass_disabled():
                 return self.forward_fn(self.module, microbatch)
         ctx = self.context(microbatch, wave_banks, **context_overrides)
+        wait_cb = self.before_first_mount_cb
+        if wait_cb is not None and self._layers_call_first_mount_hook is False:
+            wait_cb()  # these layers do not call the hook: the table must be ready before the forward starts
+        elif wait_cb is not None:
+            ctx.before_first_mount_cb = wait_cb
         with prm_microbatch_context(ctx):
             logits = self.forward_fn(self.module, microbatch)
+        if wait_cb is not None and self._layers_call_first_mount_hook is not False:
+            # the very first forward has no update in flight, so nothing was read early if the hook is absent
+            self._layers_call_first_mount_hook = ctx.first_mount_wait_done
+            if not ctx.first_mount_wait_done:
+                wait_cb()
         if ctx.missing_layers():
             raise RuntimeError(
                 f"PRM-V6 bypass did not run on mounted layers {sorted(ctx.missing_layers())}: the model would "
@@ -515,10 +575,10 @@ class PRMCPTConfig:
     grad_accum_steps: int = 1
     opd_grad_accum_steps: int = 1
 
-    # Optimization. ``lr_reader`` / ``lr_pre_attn`` default to ``lr_dense``.
+    # Optimization. ``lr_reader`` defaults to ``lr_dense``.
     lr_dense: float = 1e-4
     lr_reader: float | None = None
-    lr_pre_attn: float | None = None
+    lr_pre_attn: float | None = DEFAULT_LR_PRE_ATTN  # None: DEFAULT_LR_PRE_ATTN too, never lr_dense
     lr_sparse: float = 1e-3
     lr_warmup_steps: int = 0
     lr_min_ratio: float = 0.1
@@ -526,12 +586,27 @@ class PRMCPTConfig:
     grad_clip_norm: float = 1.0
     sparse_async: bool = False
     freeze_mem_dense_opd: bool = True
-    opd_kl_mode: str = "forward_kl"
+    opd_kl_mode: str = DEFAULT_OPD_KL_MODE
     opd_temperature: float = 1.0
     chunk_size: int = 512
-    # None: OPD always seals Wave 1's pre_attn; a threshold seals only when the per-bank p95 D_KL passes it
+    # Largest per-bank p95 D_KL an OPD may end with, in every wave. None: no KL bound (unit tests); an OPD
+    # that distilled no token or ran out of replay fails either way.
     kl_acceptance_threshold: float | None = None
     check_step0_identity: bool = False
+    # > 0: plain-text turns of packed JSONL samples are re-routed every this many tokens
+    prm_chunk_reroute_tokens: int = 0
+    # Wave 1 Polish: the last ``polish_long_seq_ratio`` of its steps read the ``polish_long`` stream (sequences
+    # of ``polish_long_seq_len`` tokens), ``polish_long_grad_accum_steps`` microbatches per step
+    polish_long_seq_len: int = 0
+    polish_long_seq_ratio: float = 0.0
+    polish_long_grad_accum_steps: int = 1
+    # Wave 1: a long-context regression report that must pass before the seal (None: no such gate)
+    long_context_gate_report: str | None = None
+    # int4_sym_g32 export gate
+    min_sqnr_db: float = DEFAULT_MIN_SQNR_DB
+    skip_sqnr_check: bool = False
+    # every this many steps the Stage-2 slot utilization of each mounted layer is logged (0: never)
+    slot_stats_interval: int = 100
 
     # Storage and Checkpoints
     checkpoint_dir: str = "/tmp/prm_ckpt"
@@ -539,6 +614,8 @@ class PRMCPTConfig:
     sealed_sha256_path: str | None = None
     # Wave 1 saves the sealed pre_attn + Reader + EMA here; Waves 2-4 load it before their pre_attn check
     sealed_dense_state_path: str | None = None
+    # Optional existing int4_sym_g32 archive to warm-start active wave banks (used by Stage 5 subset tempering)
+    init_archive_dir: str | None = None
     opd_kl_max_samples_per_bank: int = DEFAULT_MAX_SAMPLES_PER_BANK
     opd_kl_report_path: str | None = None
     checkpoint_interval: int = 5
@@ -569,7 +646,15 @@ class PRMCPTConfig:
         if self.lr_reader is None:
             self.lr_reader = self.lr_dense
         if self.lr_pre_attn is None:
-            self.lr_pre_attn = self.lr_dense
+            self.lr_pre_attn = DEFAULT_LR_PRE_ATTN
+        if self.opd_kl_mode not in OPD_KL_MODES:
+            raise ValueError(f"opd_kl_mode must be one of {OPD_KL_MODES}, got {self.opd_kl_mode!r}")
+        if not 0.0 <= self.polish_long_seq_ratio <= 1.0:
+            raise ValueError(f"polish_long_seq_ratio must be in [0, 1], got {self.polish_long_seq_ratio}")
+        if self.polish_long_seq_len < 0 or self.prm_chunk_reroute_tokens < 0 or self.slot_stats_interval < 0:
+            raise ValueError(
+                "polish_long_seq_len, prm_chunk_reroute_tokens and slot_stats_interval must be >= 0"
+            )
         if self.lr_decay_style not in ("cosine", "constant"):
             raise ValueError(f"lr_decay_style must be cosine or constant, got {self.lr_decay_style!r}")
         if self.sealed_sha256_path is None:
@@ -664,6 +749,11 @@ def _write_json_atomically(path: str, payload: dict[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _pre_attn_part(sealed_dense: dict[str, str]) -> dict[str, str]:
+    """The pre_attn digests of a sealed dense-state map: everything outside the PRM modules (Reader, EMA)."""
+    return {name: digest for name, digest in sealed_dense.items() if ".prm_module." not in name}
+
+
 class Stage2OutOfMemoryError(RuntimeError):
     """This rank ran out of memory in a Stage 2 benchmark step; the process must exit without a collective."""
 
@@ -671,6 +761,55 @@ class Stage2OutOfMemoryError(RuntimeError):
 def stage2_oom_marker_path(metrics_out: str, rank: int) -> str:
     """Where a rank that ran out of memory during the Stage 2 benchmark leaves its marker."""
     return f"{metrics_out}.oom.rank_{rank:04d}.json"
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def long_context_gate_problems(path: str) -> list[str]:
+    """Why the long-context regression report at ``path`` does not let Wave 1 seal; ``[]`` when it passes.
+
+    The report (``LONG_CONTEXT_GATE_SCHEMA``) is written by the long-context retrieval evaluation of the
+    post-OPD model::
+
+        {"passed": true, "max_drop": 0.02,
+         "contexts": {"64k": {"passed": true, "baseline_score": 0.91, "score": 0.90}, "256k": {...}}}
+
+    It passes when it says ``passed: true``, every context of ``LONG_CONTEXT_GATE_CONTEXTS`` is present and
+    passed, and no context that gives ``baseline_score`` and ``score`` dropped by more than its ``max_drop``
+    (the report's, else 0).
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return [f"long-context gate report not found: {path}"]
+    except (OSError, ValueError) as error:
+        return [f"long-context gate report {path} is unreadable: {error}"]
+    if not isinstance(data, dict):
+        return [f"long-context gate report {path} is not a JSON object"]
+    problems = []
+    if data.get("passed") is not True:
+        problems.append(f"long-context gate report {path} does not say passed: true")
+    contexts = data.get("contexts")
+    if not isinstance(contexts, dict):
+        return [*problems, f"long-context gate report {path} has no 'contexts' object"]
+    for name in LONG_CONTEXT_GATE_CONTEXTS:
+        entry = contexts.get(name)
+        if not isinstance(entry, dict):
+            problems.append(f"long-context gate report {path} has no result for context {name}")
+            continue
+        if entry.get("passed") is not True:
+            problems.append(f"long context {name} did not pass")
+        baseline, score = entry.get("baseline_score"), entry.get("score")
+        max_drop = entry.get("max_drop", data.get("max_drop", 0.0))
+        if _is_number(baseline) and _is_number(score) and _is_number(max_drop) and baseline - score > max_drop:
+            problems.append(
+                f"long context {name} dropped {baseline - score:.5f} (baseline {baseline}, now {score}), more "
+                f"than the allowed {max_drop}"
+            )
+    return problems
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -768,6 +907,10 @@ class PRMCPTTrainer:
         self.last_metrics: dict[str, Any] = {}
         self.opd_kl = self._new_kl_accumulator()
         self.opd_kl_report: dict[str, Any] | None = None
+        self.opd_failure_reason: str | None = None
+        self.seal_block_reasons: list[str] = []
+        # (pre_attn, sealed dense) per-parameter digests a manifest records: the first rank's, on every rank
+        self._manifest_seals: tuple[dict[str, str] | None, dict[str, str] | None] = (None, None)
 
         self.dense_optimizer: torch.optim.Optimizer | None = None
         self.sparse_optimizer: HostSparseAdamW | None = None
@@ -779,14 +922,26 @@ class PRMCPTTrainer:
         self._resumed_phase: str | None = None
         self._lr_constant = False
         self._step0_checked = False
+        self._prm_updated_any = False
         self._opd_steps_completed = 0
         self._checkpoint_dir_claimed = False
+        if adapter is not None:
+            # the layers call this on entering the first mounted layer: the host update overlaps the early layers
+            adapter.before_first_mount_cb = self._wait_for_sparse_weights
 
     # ---- data ---------------------------------------------------------------------------------------------------
 
-    def attach_data(self, cpt_data: Any | None = None, polish_data: Any | None = None, opd_data: Any | None = None):
-        """Register the phase streams; a checkpointed cursor waiting for a stream is restored into it."""
-        for key, stream in (("cpt", cpt_data), ("polish", polish_data), ("opd", opd_data)):
+    def attach_data(
+        self,
+        cpt_data: Any | None = None,
+        polish_data: Any | None = None,
+        opd_data: Any | None = None,
+        polish_long_data: Any | None = None,
+    ):
+        """Register the phase streams; a checkpointed cursor waiting for a stream is restored into it.
+        ``polish_long_data`` feeds the long-sequence steps at the end of Wave 1 Polish (see ``_step_stream``)."""
+        streams = (("cpt", cpt_data), ("polish", polish_data), ("opd", opd_data), ("polish_long", polish_long_data))
+        for key, stream in streams:
             if stream is None or self._streams.get(key) is stream:
                 continue
             self._streams[key] = stream
@@ -885,7 +1040,38 @@ class PRMCPTTrainer:
             else None
         )
         if current is None or [id(p) for p in current] != [id(p) for p in sparse]:
-            self.sparse_optimizer = HostSparseAdamW(sparse, lr=self.config.lr_sparse) if sparse else None
+            edp_rank, edp_world_size = self._edp_replica()
+            self.sparse_optimizer = (
+                HostSparseAdamW(sparse, lr=self.config.lr_sparse, edp_rank=edp_rank, edp_world_size=edp_world_size)
+                if sparse
+                else None
+            )
+
+    def _edp_replica(self) -> tuple[int, int]:
+        """``(rank, size)`` of this process in its expert-DP group; ``(0, 1)`` without a multi-rank group. With
+        more than one replica the sparse optimizer holds EDP ZeRO-1 host state: its own slot rows only."""
+        edp_world_size = _group_size(self.edp_group)
+        if edp_world_size <= 1:
+            return 0, 1
+        return dist.get_group_rank(self.edp_group, self.rank), edp_world_size
+
+    def _edp_step_group(self) -> Any | None:
+        """The group a sparse step averages over and exchanges its ZeRO-1 rows on; None for a single replica."""
+        return self.edp_group if _group_size(self.edp_group) > 1 else None
+
+    def _wait_for_sparse_weights(self) -> None:
+        """The previous step's sparse write-back must have landed before a mounted layer reads the table.
+        Idempotent; with EDP ZeRO-1 the pending call is a collective every replica reaches at the same point."""
+        if self.sparse_optimizer is not None:
+            self.sparse_optimizer.wait_for_weights()
+
+    def _bound_sparse_gradients(self) -> None:
+        """After every microbatch backward: merge the COO rows autograd appended, so a step of many microbatches
+        (85 at GBS 2040 / DP 24) holds at most the distinct rows hit, not every hit of every microbatch."""
+        if self.sparse_optimizer is not None:
+            self.sparse_optimizer.accumulate_or_coalesce_sparse_grads(
+                coalesce_every_n=1, use_bounded_fp32_buffer=False
+            )
 
     def _dense_params(self) -> list[nn.Parameter]:
         if self.dense_optimizer is None:
@@ -927,18 +1113,37 @@ class PRMCPTTrainer:
                 group["lr"] = self.config.lr_sparse * factor
         return factor
 
-    # ---- pre_attn seal ------------------------------------------------------------------------------------------
+    # ---- sealed dense state: pre_attn + Reader + EMA ------------------------------------------------------------
 
-    def _verify_pre_attn_unaltered(self) -> None:
-        """Enforce strict 100% bit-exact match against sealed pre_attn hashes."""
-        current_hashes = compute_pre_attn_sha256(self.model, self.mounted_layers)
+    def _verify_pre_attn_unaltered(self, require_full_coverage: bool = False) -> None:
+        """Enforce a strict 100% bit-exact match against the sealed digests: the mounted layers' pre_attn, the
+        dense Reader and the centerer EMA. ``require_full_coverage`` also refuses a seal that does not name
+        every tensor of the sealed dense state (a pre_attn-only seal written before the Reader and EMA were
+        sealed)."""
+        current_hashes = compute_sealed_dense_sha256(self.model, self.mounted_layers)
         for name, expected in self.sealed_sha256.items():
             actual = current_hashes.get(name)
             if actual is None or actual != expected:
+                what = "sealed Reader / EMA" if ".prm_module." in name else "pre_attn"
                 raise RuntimeError(
-                    f"Mounted layer pre_attn SHA-256 drift or tampering detected for '{name}': "
+                    f"Mounted layer {what} SHA-256 drift or tampering detected for '{name}': "
                     f"expected {expected}, got {actual}. Hard breaker triggered!"
                 )
+        uncovered = sorted(set(current_hashes) - set(self.sealed_sha256))
+        if require_full_coverage and uncovered:
+            raise RuntimeError(
+                f"The sealed digests in {self.config.sealed_sha256_path} do not cover {len(uncovered)} tensors of "
+                f"the sealed dense state (e.g. {uncovered[:3]}): the seal predates the pre_attn + Reader + EMA "
+                "seal. Seal Wave 1 again before running Waves 2-4."
+            )
+
+    @staticmethod
+    def _seals_for_manifest(seal_file: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+        """``(pre_attn, sealed dense)`` digests of a seal file, the first rank's: every rank records the same
+        seal in its export, whichever TP shard it holds."""
+        sealed_dense = seal_file.get("sealed_dense_sha256") or seal_file.get("sha256", seal_file)
+        pre_attn = seal_file.get("pre_attn_sha256") or _pre_attn_part(sealed_dense)
+        return pre_attn, sealed_dense
 
     def preflight_wave_start(self) -> None:
         """Execute preflight validations before starting the wave lifecycle."""
@@ -947,8 +1152,8 @@ class PRMCPTTrainer:
             if self.adapter is None:  # the real backbone is far too large to hash at every start
                 self.initial_frozen_hashes = compute_model_frozen_params_sha256(self.model)
             return
-        logger.info("Initializing Wave %d training lifecycle: verifying sealed pre_attn.", self.config.wave_id)
-        if self.phase == "init":  # a resumed run already holds this wave's own Reader and EMA
+        logger.info("Initializing Wave %d training lifecycle: verifying the sealed dense state.", self.config.wave_id)
+        if self.phase == "init":  # a resumed run already holds the sealed state it loaded at its first start
             self._load_sealed_dense_state()
         if not os.path.isfile(self.config.sealed_sha256_path):
             raise FileNotFoundError(f"Sealed pre_attn digest file not found: {self.config.sealed_sha256_path}")
@@ -956,27 +1161,75 @@ class PRMCPTTrainer:
             data = json.load(f)
         # TP shards differ per rank: a multi-rank seal lists every rank's digests
         per_rank = data.get("per_rank_sha256") or {}
-        self.sealed_sha256 = per_rank.get(str(self.rank)) or data.get("sha256", data)
-        self._verify_pre_attn_unaltered()
+        self._manifest_seals = self._seals_for_manifest(data)
+        self.sealed_sha256 = per_rank.get(str(self.rank)) or self._manifest_seals[1]
+        self._verify_pre_attn_unaltered(require_full_coverage=True)
+        if self.phase == "init" and self.config.init_archive_dir:
+            self._warm_start_banks_from_archive(self.config.init_archive_dir)
+
+    def _warm_start_banks_from_archive(self, archive_dir: str) -> int:
+        """Warm-start this rank's active wave banks from an existing int4_sym_g32 archive (Stage 5 subset tempering)."""
+        manifest_path = os.path.join(archive_dir, MANIFEST_FILENAME)
+        if not os.path.isfile(manifest_path):
+            raise FileNotFoundError(f"--prm-init-archive-dir manifest not found: {manifest_path}")
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        group_size = int(manifest.get("group_size", 32))
+        hidden_size = int(manifest["hidden_size"])
+        shard_map = {(int(s["layer_idx"]), int(s["bank_id"])): s for s in manifest.get("shards", [])}
+        loaded = 0
+        with torch.no_grad():
+            for layer_idx, table in self._mounted_tables():
+                for bank_id in self.config.wave_banks:
+                    if bank_id not in table.owned_banks:
+                        continue
+                    shard = shard_map.get((layer_idx, bank_id))
+                    if shard is None:
+                        raise FileNotFoundError(
+                            f"--prm-init-archive-dir {archive_dir} missing shard for layer {layer_idx} bank {bank_id}"
+                        )
+                    shard_path = os.path.join(archive_dir, shard["file"])
+                    raw = np.fromfile(shard_path, dtype=np.uint8)
+                    num_slots = int(shard["num_slots"])
+                    packed = torch.from_numpy(raw.reshape(num_slots, -1).copy())
+                    weight = dequantize_int4_sym_g32(packed, hidden_size=hidden_size, group_size=group_size)
+                    bank = table.banks[bank_id]
+                    if table.stripe_world > 1:
+                        weight = weight[table.stripe_rank :: table.stripe_world]
+                    bank.u.copy_(weight[:, :hidden_size].to(device=bank.u.device, dtype=bank.u.dtype))
+                    bank.v.copy_(weight[:, hidden_size:].to(device=bank.v.device, dtype=bank.v.dtype))
+                    loaded += 1
+        logger.info("Warm-started %d local bank shards from %s.", loaded, archive_dir)
+        return loaded
 
     def _seal_pre_attn(self) -> None:
-        """Wave 1, after OPD: write every rank's pre_attn digests to the sealed file."""
-        self.sealed_sha256 = compute_pre_attn_sha256(self.model, self.mounted_layers)
-        payload: dict[str, Any] = {"wave_id": 1, "sha256": self.sealed_sha256}
+        """Wave 1, after OPD: write every rank's digests of the sealed dense state (pre_attn + Reader + EMA) to
+        the sealed file, then the state itself."""
+        self.sealed_sha256 = compute_sealed_dense_sha256(self.model, self.mounted_layers)
+        first_rank_seal = self.sealed_sha256
+        extra: dict[str, Any] = {}
         if self._is_dist:
             gathered: list[dict[str, str] | None] = [None] * self.world_size
             dist.all_gather_object(gathered, self.sealed_sha256)
-            payload = {
-                "wave_id": 1,
-                "sha256": gathered[0],
+            first_rank_seal = gathered[0]
+            extra = {
                 "per_rank_sha256": {str(rank): digests for rank, digests in enumerate(gathered)},
                 "topology": {"world_size": self.world_size, "tp_size": _group_size(self.tp_group)},
             }
+        self._manifest_seals = (_pre_attn_part(first_rank_seal), first_rank_seal)
+        # ``sha256`` and ``sealed_dense_sha256`` are the same map (older readers take ``sha256``);
+        # ``pre_attn_sha256`` is its pre_attn part, the seal older manifests carried.
+        payload = {
+            "wave_id": 1,
+            "sha256": first_rank_seal,
+            "sealed_dense_sha256": first_rank_seal,
+            "pre_attn_sha256": self._manifest_seals[0],
+            **extra,
+        }
         if self.rank == 0:
             os.makedirs(os.path.dirname(os.path.abspath(self.config.sealed_sha256_path)), exist_ok=True)
-            with open(self.config.sealed_sha256_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            logger.info("Final sealed pre_attn hashes written to %s", self.config.sealed_sha256_path)
+            _write_json_atomically(self.config.sealed_sha256_path, payload)
+            logger.info("Final sealed dense-state digests written to %s", self.config.sealed_sha256_path)
         self._save_sealed_dense_state()
         if self._is_dist:
             dist.barrier()
@@ -999,23 +1252,45 @@ class PRMCPTTrainer:
         state = self.model.state_dict()
         return {name: state[name].detach().cpu() for name in sorted(names)}
 
-    def _save_sealed_dense_state(self) -> None:
+    def _save_sealed_dense_state(self, candidate: bool = False) -> None:
+        """Write the sealed dense state. ``candidate`` writes ``<path>.candidate`` instead: the post-OPD state a
+        blocked seal leaves for the long-context evaluation, never read by a later wave."""
         path = self._sealed_dense_state_file()
         is_first_replica = _group_size(self.dp_group) == 1 or dist.get_group_rank(self.dp_group, self.rank) == 0
         if path is None or not is_first_replica:
             return
+        digests = (
+            compute_sealed_dense_sha256(self.model, self.mounted_layers) if candidate else self.sealed_sha256
+        )
+        path = f"{path}.candidate" if candidate else path
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        payload = {"wave_id": 1, "pre_attn_sha256": self.sealed_sha256, "state": self._sealed_dense_state()}
+        payload = {
+            "wave_id": 1,
+            "sealed_dense_sha256": digests,
+            "pre_attn_sha256": _pre_attn_part(digests),
+            "state": self._sealed_dense_state(),
+        }
         torch.save(payload, f"{path}.tmp")
         os.replace(f"{path}.tmp", path)
         logger.info("Sealed dense state (pre_attn + Reader + EMA) written to %s", path)
 
     def _load_sealed_dense_state(self) -> None:
         """Waves 2-4 start in a new process on the base checkpoint: load Wave 1's sealed dense state, so the
-        pre_attn check that follows compares what this wave will really train on."""
+        digest check that follows compares what this wave will really train on. A configured file that is not
+        there stops the wave: it would otherwise train new banks against an unsealed Reader and EMA."""
         path = self._sealed_dense_state_file()
-        if path is None or not os.path.isfile(path):
+        if path is None:
+            logger.warning(
+                "Wave %d: no --sealed-dense-state-path; the model must already hold Wave 1's sealed dense state "
+                "(the digest check that follows refuses anything else).",
+                self.config.wave_id,
+            )
             return
+        if not os.path.isfile(path):
+            raise FileNotFoundError(
+                f"Wave {self.config.wave_id}: sealed dense state not found: {path}. Waves 2-4 train on Wave 1's "
+                "sealed pre_attn + Reader + EMA and never start without it."
+            )
         payload = torch.load(path, map_location="cpu")
         expected = set(self._sealed_dense_state())
         if set(payload["state"]) != expected:
@@ -1026,6 +1301,18 @@ class PRMCPTTrainer:
             )
         self.model.load_state_dict(payload["state"], strict=False)
         logger.info("Loaded Wave 1's sealed dense state from %s (%d tensors).", path, len(expected))
+
+    # ---- long-context gate (Wave 1, before the seal) -----------------------------------------------------------
+
+    def _long_context_gate_problems(self) -> list[str]:
+        """Why the configured long-context report blocks the seal, the same answer on every rank."""
+        path = self.config.long_context_gate_report
+        if not path:
+            return []
+        problems = long_context_gate_problems(path)
+        if self._world_any(bool(problems)) and not problems:
+            problems = [f"another rank could not validate the long-context gate report {path}"]
+        return problems
 
     # ---- CausalMeanCenterer EMA ---------------------------------------------------------------------------------
 
@@ -1057,14 +1344,12 @@ class PRMCPTTrainer:
             mount_layers=self.mounted_layers,
             active_banks=self.config.wave_banks,
             freeze_mem_dense_opd=stage in OPD_STAGES and self.config.freeze_mem_dense_opd,
-        )
-        for centerer in self._centerers:
-            centerer.freeze_ema = stage in OPD_STAGES
+        )  # also sets every centerer's freeze_ema: the EMA moves in Wave 1 Fill / Polish only
 
     def _stage_of(self, phase: str) -> str:
         if phase == "wave1_polish":
             return "wave1_polish"
-        if phase in ("opd", "opd_done", "completed"):
+        if phase in OPD_PHASES:
             return "wave1_opd" if self.config.wave_id == 1 else "wave2_4_opd"
         return "fill" if self.config.wave_id == 1 else "wave2_4_cpt"
 
@@ -1100,7 +1385,14 @@ class PRMCPTTrainer:
             raise RuntimeError(f"checkpoint holds parameters this model lacks: {result.unexpected_keys[:8]}")
 
     def _estimated_shard_bytes(self) -> int:
-        sparse = sum(p.numel() * 4 * 3 + p.shape[0] * 4 for p in self._active_sparse_params())
+        edp_rank, edp_world_size = self._edp_replica()
+
+        def host_state_bytes(param: nn.Parameter) -> int:
+            """FP32 master + two moments and an int32 step count, for the slot rows this replica owns."""
+            start, end = edp_host_slot_range(param.shape[0], edp_rank, edp_world_size)
+            return (end - start) * (param.numel() // param.shape[0] * 4 * 3 + 4)
+
+        sparse = sum(host_state_bytes(p) for p in self._active_sparse_params())
         dense = sum(t.numel() * t.element_size() for t in self._checkpoint_model_state().values())
         return sparse + 3 * dense + (1 << 20)
 
@@ -1129,7 +1421,7 @@ class PRMCPTTrainer:
         return states
 
     def _dataloader_cursor(self, data_states: dict[str, Any]) -> DataloaderCursor:
-        state = data_states.get("opd" if self.phase in ("opd", "opd_done", "completed") else "cpt") or {}
+        state = data_states.get("opd" if self.phase in OPD_PHASES else "cpt") or {}
         return DataloaderCursor(
             file_idx=int(state.get("file_idx", 0)),
             byte_offset=int(state.get("byte_offset", 0)),
@@ -1154,6 +1446,8 @@ class PRMCPTTrainer:
             "data_exhausted": self.data_exhausted,
             "seen_doc_hashes": sorted(self.seen_doc_hashes),
             "sealed_sha256": self.sealed_sha256,
+            "opd_failure_reason": self.opd_failure_reason,
+            "opd_steps_completed": self._opd_steps_completed,
         }
         state_dict = {
             "model": self._checkpoint_model_state(),
@@ -1162,7 +1456,7 @@ class PRMCPTTrainer:
             "trainer_state": trainer_state,
             "data_state": data_states,
             "teacher_pre_attn": self.whitebox_teacher.teacher_snapshots if self.config.wave_id == 1 else None,
-            "opd_kl": self.opd_kl.state() if self.phase == "opd" else None,
+            "opd_kl": self.opd_kl.state() if self.phase in ("opd", PHASE_OPD_FAILED) else None,
         }
         slot_dir = self.checkpointer.save_checkpoint(
             self.global_step,
@@ -1190,19 +1484,25 @@ class PRMCPTTrainer:
         polish_data: Any | None = None,
         opd_data: Any | None = None,
         allow_fresh: bool = False,
+        polish_long_data: Any | None = None,
     ) -> tuple[int, str]:
         """Restore every rank from the newest snapshot all ranks hold intact, including the data cursors. The
         ranks agree on ``(step, phase, save_seq)``, not on the step alone: the last Fill / Polish step and the
         ``export_done`` snapshot share a step, and ranks restoring different ones would run different collectives.
 
         ``allow_fresh`` starts from scratch when no rank holds any checkpoint (a first launch with ``--resume``).
+
+        A snapshot of a failed OPD (``opd_failed``) resumes as that OPD, mid-phase: weights, optimizers and the
+        replay cursor continue. Its KL statistics continue too when the replay had run dry (the steps still to
+        run complete the same measurement); after a KL-threshold failure they start over, so the gate judges
+        the steps the relaunch adds (raise ``--opd-steps`` for it to have any).
         """
         snapshot = find_common_consistent_snapshot_across_ranks(self.checkpointer)
         if snapshot is None:
             if allow_fresh and not self._world_any(bool(self.checkpointer.intact_snapshots())):
                 logger.warning("--resume: no checkpoint under %s, starting fresh.", self.config.checkpoint_dir)
                 self._begin_fresh_run()
-                self.attach_data(cpt_data, polish_data, opd_data)
+                self.attach_data(cpt_data, polish_data, opd_data, polish_long_data)
                 return self.global_step, self.phase
             raise RuntimeError(
                 f"--resume: the ranks share no intact checkpoint snapshot under {self.config.checkpoint_dir}"
@@ -1216,12 +1516,19 @@ class PRMCPTTrainer:
                 f"checkpoint belongs to wave {trainer_state['wave_id']}, this run trains wave {self.config.wave_id}"
             )
         self.global_step = trainer_state.get("global_step", loaded.step)
+        self._prm_updated_any = self.global_step > 0
+        self._step0_checked = self.global_step > 0
         self.phase_step = trainer_state.get("phase_step", 0)
         self.phase = trainer_state.get("phase", "fill")
         self.tokens_consumed = trainer_state.get("tokens_consumed", 0)
         self.data_exhausted = trainer_state.get("data_exhausted", False)
         self.seen_doc_hashes = set(trainer_state.get("seen_doc_hashes", []))
         self.sealed_sha256 = trainer_state.get("sealed_sha256", {})
+        self._opd_steps_completed = trainer_state.get("opd_steps_completed", 0)
+        keep_opd_kl = True
+        if self.phase == PHASE_OPD_FAILED:
+            keep_opd_kl = trainer_state.get("opd_failure_reason") == OPD_FAILURE_REPLAY_EXHAUSTED
+            self.phase, self.data_exhausted = "opd", False
 
         self._restore_model_state(state_dict["model"])
         for name, tensor in (state_dict.get("teacher_pre_attn") or {}).items():
@@ -1237,11 +1544,10 @@ class PRMCPTTrainer:
             self.dense_optimizer.load_state_dict(state_dict["dense_opt"])
         if self.sparse_optimizer and state_dict.get("sparse_opt"):
             self.sparse_optimizer.load_state_dict(state_dict["sparse_opt"])
-            with torch.no_grad():  # the device table is the host FP32 master cast to the table dtype
-                for param in self._sparse_params():
-                    master = self.sparse_optimizer.state[param]["master_weight"]
-                    param.copy_(master.view_as(param).to(device=param.device, dtype=param.dtype))
-        if state_dict.get("opd_kl") is not None:
+            # the device table is the host FP32 master cast to the table dtype; under EDP ZeRO-1 every replica
+            # holds the master of its own rows only, and the replicas all_gather them
+            self.sparse_optimizer.restore_device_weights_from_master(self._edp_step_group())
+        if state_dict.get("opd_kl") is not None and keep_opd_kl:
             self.opd_kl = self._new_kl_accumulator()
             self.opd_kl.load_state(state_dict["opd_kl"])
         self._resumed_phase = self.phase if mid_phase else None
@@ -1249,7 +1555,7 @@ class PRMCPTTrainer:
         self._pending_data_state = dict(state_dict.get("data_state") or {})
         self._streams.clear()
         self._iterators.clear()
-        self.attach_data(cpt_data, polish_data, opd_data)
+        self.attach_data(cpt_data, polish_data, opd_data, polish_long_data)
 
         logger.info(
             "Resumed rank %d from slot %s at step %d (phase=%s, phase_step=%d).",
@@ -1265,7 +1571,9 @@ class PRMCPTTrainer:
 
     def _begin_step(self) -> float:
         if self.sparse_optimizer is not None:
-            self.sparse_optimizer.wait_for_weights()  # the previous step's write-back must land before this forward
+            # The previous step's write-back is not awaited here: the first mounted layer waits for it
+            # (``_wait_for_sparse_weights``), so the host update runs beside the data fetch and the early layers.
+            # Its gradient rows were copied to host-owned buffers when the step was staged.
             self.sparse_optimizer.zero_grad()
         if self.dense_optimizer is not None:
             self.dense_optimizer.zero_grad()
@@ -1371,15 +1679,20 @@ class PRMCPTTrainer:
         return synced
 
     def _finish_step(self, loss: float, tokens: float, active_tokens: float, lr_factor: float, started: float):
+        if self.sparse_optimizer is not None:
+            self.sparse_optimizer.materialize_accumulated_grads()  # a pending FP32 microbatch sum becomes p.grad
         active_slots = float(sum(_active_slot_count(p.grad) for p in self._sparse_params()))
         grad_norm = self._allreduce_dense_gradients()
         if self.dense_optimizer is not None:
             self.dense_optimizer.step()
         if self.sparse_optimizer is not None:
-            # averages the active rows over the replicas of this sparse shard, then updates on the host
+            # averages the active rows over the replicas of this sparse shard, then every replica updates the
+            # rows it owns on the host; a step that never reached a mounted layer still lands the previous update
             step_fn = self.sparse_optimizer.step_async if self.config.sparse_async else self.sparse_optimizer.step
-            step_fn(dp_group=self.edp_group if _group_size(self.edp_group) > 1 else None)
+            step_fn(dp_group=self._edp_step_group())
 
+        if active_tokens > 0:
+            self._prm_updated_any = True
         stats = self._comm_tensor([loss, tokens, active_tokens, active_slots], torch.float64)
         dp_size = _group_size(self.dp_group)
         if dp_size > 1:
@@ -1400,6 +1713,9 @@ class PRMCPTTrainer:
             "prm_active_tokens": int(stats[2]),
             "step_seconds": elapsed,
         }
+        interval = self.config.slot_stats_interval
+        if interval > 0 and (self.global_step + 1) % interval == 0:
+            self.last_metrics["slot_utilization"] = self._collect_slot_utilization()
         self.loss_history.append(self.last_metrics["loss"])
         if self.rank == 0 and (self.global_step + 1) % max(1, self.config.log_interval) == 0:
             line = json.dumps(self.last_metrics)
@@ -1408,6 +1724,45 @@ class PRMCPTTrainer:
                 with open(self.config.metrics_jsonl, "a", encoding="utf-8") as handle:
                     handle.write(line + "\n")
         return self.last_metrics["loss"]
+
+    def _collect_slot_utilization(self) -> dict[str, dict[str, Any]]:
+        """Stage-2 PKM slot utilization of every mounted layer since the last collection, summed over all ranks
+        (each rank counts the hits its own table shard holds), with a structured warning per collapsed layer."""
+        prm_layers = [
+            (layer_idx, layer.prm_module)
+            for layer_idx, _, layer in resolve_prm_mounted_layers(self.model, self.mounted_layers)
+            if isinstance(layer.prm_module, PRMV6Layer)
+        ]
+        local = [prm.get_slot_utilization_stats(reset=True) for _, prm in prm_layers]
+        counts = self._comm_tensor(
+            [stats[key] for stats in local for key in ("tracked_slots", "active_slots", "total_hits")], torch.float64
+        ).reshape(len(local), 3)
+        # worst rank: its hottest-1% share and whether it warned
+        worst = self._comm_tensor(
+            [value for stats in local for value in (stats["top1pct_hit_share"], float(stats["collapse_warning"]))],
+            torch.float64,
+        ).reshape(len(local), 2)
+        if self._is_dist and len(local) > 0:
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+            dist.all_reduce(worst, op=dist.ReduceOp.MAX)
+        report: dict[str, dict[str, Any]] = {}
+        for (layer_idx, _), (tracked, active, hits), (top_share, warned) in zip(
+            prm_layers, counts.tolist(), worst.tolist(), strict=True
+        ):
+            entry = {
+                "tracked_slots": int(tracked),
+                "active_slots": int(active),
+                "total_hits": int(hits),
+                "active_slot_ratio": active / tracked if tracked else 0.0,
+                "dead_slot_ratio": 1.0 - active / tracked if tracked else 0.0,
+                "max_rank_top1pct_hit_share": top_share,
+                "collapse_warning": bool(warned),
+            }
+            report[str(layer_idx)] = entry
+            if entry["collapse_warning"] and self.rank == 0:
+                alert = {"step": self.global_step + 1, "phase": self.phase, "layer": layer_idx, **entry}
+                logger.warning("PRM_SLOT_COLLAPSE %s", json.dumps(alert))
+        return report
 
     # ---- CPT ----------------------------------------------------------------------------------------------------
 
@@ -1419,6 +1774,7 @@ class PRMCPTTrainer:
         """Isomorphic test model: hidden states in, ``lm_head`` logits out."""
         if self.lm_head is None:
             raise RuntimeError("hidden-state batches need lm_head to produce logits")
+        self._wait_for_sparse_weights()  # this model takes no PRM context: its mounted layers cannot wait
         hidden = self.model(
             hidden_states=batch["hidden_states"].to(self.device),
             active_bank_ids=batch[bank_key].to(self.device),
@@ -1447,7 +1803,9 @@ class PRMCPTTrainer:
         if self.adapter is None:
             raise RuntimeError("token microbatches need a PRMTokenModelAdapter")
         microbatch = self._to_microbatch(item)
-        first_step_of_wave1 = self.config.wave_id == 1 and self.global_step == 0 and not self._step0_checked
+        first_step_of_wave1 = (
+            self.config.wave_id == 1 and not self._prm_updated_any and not self._step0_checked
+        )
         if self.config.check_step0_identity and first_step_of_wave1:
             self._assert_step0_zero_perturbation(microbatch)
         logits = self.adapter.forward_logits(microbatch, self.config.wave_banks)
@@ -1477,6 +1835,7 @@ class PRMCPTTrainer:
         for item in items:
             loss, count, active = self._cpt_microbatch_loss(item)
             (loss / len(items)).backward()
+            self._bound_sparse_gradients()
             loss_sum += float(loss.detach())
             tokens += count
             active_tokens += active
@@ -1489,7 +1848,7 @@ class PRMCPTTrainer:
             "Starting %s: wave=%d, steps=%d (from %d).", phase, self.config.wave_id, total_steps, self.phase_step
         )
         while self.phase_step < total_steps:
-            batches = self._fetch_step_batches(stream_key, self.config.grad_accum_steps)
+            batches = self._fetch_step_batches(*self._step_stream(phase, stream_key))
             if batches is None:
                 logger.warning(
                     "%s: the corpus ran dry on some rank after %d of %d steps; all ranks leave the phase here.",
@@ -1503,6 +1862,17 @@ class PRMCPTTrainer:
             self.global_step += 1
             if self.global_step % self.config.checkpoint_interval == 0:
                 self.save_checkpoint()
+
+    def _step_stream(self, phase: str, stream_key: str) -> tuple[str, int]:
+        """``(stream key, microbatches)`` of the next step. The last ``polish_long_seq_ratio`` of the Wave 1
+        Polish steps read the long-sequence stream when one is attached: pre_attn then also trains on
+        long-range attention before it is sealed."""
+        config = self.config
+        if phase == "wave1_polish" and "polish_long" in self._streams and config.polish_long_seq_ratio > 0:
+            long_steps = int(round(config.polish_steps * config.polish_long_seq_ratio))
+            if self.phase_step >= config.polish_steps - long_steps:
+                return "polish_long", config.polish_long_grad_accum_steps
+        return stream_key, config.grad_accum_steps
 
     def run_fill_phase(self, data_iterator: Any | None = None) -> None:
         """Run the Fill stage for active wave banks with backbone frozen."""
@@ -1562,7 +1932,11 @@ class PRMCPTTrainer:
             pkm_grid_size=self.config.pkm_grid_size,
             pkm_heads=self.config.pkm_heads,
             total_banks=self._sparse_tables[0].total_banks if self._sparse_tables else 0,
-            pre_attn_sha256=self.sealed_sha256 or None,  # Wave 1 exports before its seal exists
+            # Wave 1's first export precedes its seal: it records none
+            pre_attn_sha256=self._manifest_seals[0] or None,
+            sealed_dense_sha256=self._manifest_seals[1] or None,
+            min_sqnr_db=self.config.min_sqnr_db,
+            verify_sqnr=not self.config.skip_sqnr_check,
         )
 
     def run_export_phase(
@@ -1612,8 +1986,36 @@ class PRMCPTTrainer:
                     manifest = json.load(f)
         if after_cpt:
             self.phase = "export_done"
+            if self.config.wave_id == 1:
+                self._save_cpt_done_dense_state()
         logger.info("int4_sym_g32 manifest (%s) and shards saved to %s", export_phase, manifest_path)
         return manifest_path, manifest
+
+    def _save_cpt_done_dense_state(self) -> str | None:
+        """Write Wave 1's post-Polish dense state (pre_attn + Reader + EMA) to ``export_dir/cpt_done_dense.pt`` so
+        the SGLang OPD rollout sampler can load trained dense weights before Wave 1 OPD produces the final seal."""
+        is_first_replica = _group_size(self.dp_group) == 1 or dist.get_group_rank(self.dp_group, self.rank) == 0
+        if not is_first_replica:
+            return None
+        tp_size = _group_size(self.tp_group)
+        base_path = os.path.join(self.config.export_dir, "cpt_done_dense.pt")
+        path = (
+            base_path
+            if tp_size == 1 or dist.get_group_rank(self.tp_group, self.rank) == 0
+            else f"{base_path}.tp{dist.get_group_rank(self.tp_group, self.rank):02d}"
+        )
+        digests = compute_sealed_dense_sha256(self.model, self.mounted_layers)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        payload = {
+            "wave_id": self.config.wave_id,
+            "phase": EXPORT_PHASE_CPT_DONE,
+            "sealed_dense_sha256": digests,
+            "pre_attn_sha256": _pre_attn_part(digests),
+            "state": self._sealed_dense_state(),
+        }
+        torch.save(payload, f"{path}.tmp")
+        os.replace(f"{path}.tmp", path)
+        return path
 
     def _assemble_export(self, parts: list[dict[str, Any]], stamp: dict[str, Any] | None = None) -> dict[str, Any]:
         """Rank 0: merge the ranks' parts into one flat archive. ``export_dir`` must be visible to all ranks.
@@ -1631,6 +2033,8 @@ class PRMCPTTrainer:
             )
         slots_per_bank = parts[0]["slots_per_bank"]
         shards = []
+        sqnr_ledger = _SqnrLedger()
+        has_power_stats = False
         for (layer_idx, bank_id), stripes in sorted(by_key.items()):
             stripes.sort(key=lambda entry: entry[0]["stripe_rank"])
             world = stripes[0][0]["stripe_world"]
@@ -1655,18 +2059,33 @@ class PRMCPTTrainer:
                 for stripe_rank, source in enumerate(sources):
                     merged[stripe_rank::world] = np.fromfile(source, dtype=np.uint8).reshape(-1, stride)
                 merged.tofile(target)
-            shards.append(
-                {
-                    "layer_idx": layer_idx,
-                    "bank_id": bank_id,
-                    "file": filename,
-                    "byte_offset": 0,
-                    "num_slots": slots_per_bank,
-                    "byte_size": os.path.getsize(target),
-                    "sha256": _file_sha256(target),
-                }
-            )
+            shard_meta: dict[str, Any] = {
+                "layer_idx": layer_idx,
+                "bank_id": bank_id,
+                "file": filename,
+                "byte_offset": 0,
+                "num_slots": slots_per_bank,
+                "byte_size": os.path.getsize(target),
+                "sha256": _file_sha256(target),
+            }
+            if all("signal_power" in s and "noise_power" in s for _, s in stripes):
+                has_power_stats = True
+                nz = sum(int(s.get("nonzero_slots", 0)) for _, s in stripes)
+                sig = sum(float(s["signal_power"]) for _, s in stripes)
+                noise = sum(float(s["noise_power"]) for _, s in stripes)
+                sqnr_ledger.add(layer_idx, nz, sig, noise)
+                shard_meta["nonzero_slots"] = nz
+                shard_meta["signal_power"] = sig
+                shard_meta["noise_power"] = noise
+                shard_meta["sqnr_db"] = _manifest_sqnr_db(_sqnr_db_from_power(sig, noise)) if nz else None
+            shards.append(shard_meta)
         manifest = {**parts[0]["manifest"], "num_slots_per_bank": slots_per_bank, "shards": shards, **(stamp or {})}
+        if has_power_stats:
+            ref_summary = parts[0]["manifest"].get("sqnr_summary") or {}
+            manifest["sqnr_summary"] = sqnr_ledger.summary(
+                min_sqnr_db=float(ref_summary.get("min_sqnr_db_threshold", self.config.min_sqnr_db)),
+                verified=bool(ref_summary.get("verified", not self.config.skip_sqnr_check)),
+            )
         _write_json_atomically(os.path.join(export_dir, MANIFEST_FILENAME), manifest)
         shutil.rmtree(os.path.join(export_dir, EXPORT_PARTS_DIR), ignore_errors=True)
         return manifest
@@ -1679,16 +2098,27 @@ class PRMCPTTrainer:
         on the pointer-swapped original pre_attn."""
         microbatch = self._to_microbatch(item)
         real = microbatch.num_real_tokens
-        with torch.no_grad(), self.whitebox_teacher.teacher_context():
-            teacher_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks, prm=False)[:real]
-        student_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks)[:real]
-        # the logits are the "hidden states" of an identity head: the KL chunks them and backpropagates into them
-        loss, metrics = self.kl_loss_fn(
-            student_hidden=student_logits,
-            teacher_hidden=teacher_logits,
-            lm_head=lambda logits: logits,
-            return_token_kl=True,
+        replay_ctx = DualLevelOPDReplayContext(
+            model=self.model,
+            prm_stage1_bank_ids=microbatch.active_bank_ids,
+            prm_active_mask=microbatch.prm_active_mask,
+            moe_routed_experts=microbatch.routed_experts,
         )
+        replay_ctx.enter_teacher_autonomous()
+        with (
+            torch.no_grad(),
+            self.whitebox_teacher.teacher_context(require_moe_r3_replay=replay_ctx.require_moe_r3_replay),
+        ):
+            teacher_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks, prm=False)[:real]
+        with replay_ctx.student_replay_context():
+            student_logits = self.adapter.forward_logits(microbatch, self.config.wave_banks)[:real]
+            # the logits are the "hidden states" of an identity head: the KL chunks them and backpropagates into them
+            loss, metrics = self.kl_loss_fn(
+                student_hidden=student_logits,
+                teacher_hidden=teacher_logits,
+                lm_head=lambda logits: logits,
+                return_token_kl=True,
+            )
         return (
             loss,
             metrics,
@@ -1708,10 +2138,27 @@ class PRMCPTTrainer:
             prm_active_mask=batch["prm_active_mask"].to(self.device),
             use_cutoff=True,
         )
-        with torch.no_grad(), self.whitebox_teacher.teacher_context():
+        routed_experts = sample.get("moe_routed_experts")
+        if routed_experts is None:
+            routed_experts = sample.get("routed_experts")
+        if isinstance(routed_experts, torch.Tensor):
+            routed_experts = routed_experts.to(self.device)
+        replay_ctx = DualLevelOPDReplayContext(
+            model=self.model,
+            prm_stage1_bank_ids=bank_ids,
+            prm_active_mask=hidden["prm_active_mask"],
+            moe_routed_experts=routed_experts,
+        )
+        self._wait_for_sparse_weights()  # this model takes no PRM context: its mounted layers cannot wait
+        replay_ctx.enter_teacher_autonomous()
+        with (
+            torch.no_grad(),
+            self.whitebox_teacher.teacher_context(require_moe_r3_replay=replay_ctx.require_moe_r3_replay),
+        ):
             h_teacher = self.model(**hidden)
-        h_student = self.model(**hidden)
-        loss, metrics = self.kl_loss_fn(student_hidden=h_student, teacher_hidden=h_teacher, return_token_kl=True)
+        with replay_ctx.student_replay_context():
+            h_student = self.model(**hidden)
+            loss, metrics = self.kl_loss_fn(student_hidden=h_student, teacher_hidden=h_teacher, return_token_kl=True)
         return loss, metrics, bank_ids, hidden["prm_active_mask"], str(sample.get("mode", ""))
 
     def _train_step_opd(self, sample: Any) -> float:
@@ -1726,6 +2173,7 @@ class PRMCPTTrainer:
             loss, metrics, bank_ids, mask, mode = (
                 self._opd_hidden_sample(item) if is_hidden else self._opd_token_sample(item)
             )
+            self._bound_sparse_gradients()  # the KL backpropagated inside kl_loss_fn
             self.opd_kl.update(
                 metrics["token_div"], metrics["token_reverse_kl"], metrics["token_forward_kl"], bank_ids, mask, mode
             )
@@ -1775,24 +2223,71 @@ class PRMCPTTrainer:
 
         self._sync_sparse()
         report = self._write_opd_kl_report()
-        threshold = self.config.kl_acceptance_threshold
-        distilled = report["global"]["all_tokens"] > 0
+        self._opd_steps_completed = self.phase_step
+        self.opd_failure_reason = report["opd_failure_reason"]
+        summary = {
+            "wave_id": self.config.wave_id,
+            "opd_passed": report["opd_passed"],
+            "opd_failure_reason": report["opd_failure_reason"],
+            "opd_steps_run": report["opd_steps_run"],
+            "opd_steps_requested": report["opd_steps_requested"],
+            "p95_kl": report["p95_kl"],
+            "threshold": self.config.kl_acceptance_threshold,
+            **report["replay_stats"],
+        }
+        if self.rank == 0:
+            logger.info("PRM_OPD_SUMMARY %s", json.dumps(summary))
+            if self.config.metrics_jsonl:
+                with open(self.config.metrics_jsonl, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"event": "opd_summary", **summary}) + "\n")
+        if not report["opd_passed"]:
+            # phase_step stays where OPD stopped: a relaunch with --resume continues it once the replay has
+            # more samples (or --opd-steps was raised). Nothing is sealed and the archive is not exported again.
+            self.phase = PHASE_OPD_FAILED
+            if self.rank == 0:
+                logger.error("PRM_OPD_GATE_FAILED %s", json.dumps(summary))
+            return
+        self.phase_step = 0
+        self._finish_passed_opd()
+        if self.phase == "opd_done":
+            logger.info("OPD Phase completed at step %d (p95 D_KL %.5f).", self.global_step, report["p95_kl"])
+
+    def _finish_passed_opd(self) -> None:
+        """After a passed OPD: Wave 1 seals its dense state unless the long-context gate blocks it (phase
+        ``seal_blocked``, resumable); the later waves check that theirs never moved."""
         if self.config.wave_id == 1:
-            if distilled and (threshold is None or report["p95_kl"] <= threshold):
-                self._seal_pre_attn()
-            else:
-                logger.error(
-                    "Wave 1 OPD did not pass (tokens=%d, p95 D_KL %.5f, threshold %s): pre_attn is NOT sealed.",
-                    report["global"]["all_tokens"],
-                    report["p95_kl"],
-                    threshold,
-                )
+            self.seal_block_reasons = self._long_context_gate_problems()
+            if self.seal_block_reasons:
+                self.phase = PHASE_SEAL_BLOCKED
+                self._save_sealed_dense_state(candidate=True)
+                if self.rank == 0:
+                    blocked = {"wave_id": 1, "report": self.config.long_context_gate_report}
+                    logger.error(
+                        "PRM_LONG_CONTEXT_GATE_FAILED %s",
+                        json.dumps({**blocked, "problems": self.seal_block_reasons}),
+                    )
+                return
+            self._seal_pre_attn()
         else:
             self._verify_pre_attn_unaltered()
-        self._opd_steps_completed = self.phase_step
-        self.phase_step = 0
         self.phase = "opd_done"
-        logger.info("OPD Phase completed at step %d (p95 D_KL %.5f).", self.global_step, report["p95_kl"])
+
+    def _opd_replay_stats(self) -> dict[str, int]:
+        """The replay streams' counters summed over all ranks; ``opd_truncated_skipped`` (responses that did not
+        fit ``max_seq_len`` and were dropped) and ``opd_left_truncated`` are always present."""
+        stream = self._streams.get("opd")
+        if isinstance(stream, TPBroadcastStream):
+            stream = stream.stream  # None on the TP ranks that do not read
+        local = stream.stats() if isinstance(stream, OPDReplayJSONLDataset) else {}
+        gathered: list[dict[str, int] | None] = [local]
+        if self._is_dist:
+            gathered = [None] * self.world_size
+            dist.all_gather_object(gathered, local)
+        total = {"opd_truncated_skipped": 0, "opd_left_truncated": 0}
+        for stats in gathered:
+            for key, value in (stats or {}).items():
+                total[key] = total.get(key, 0) + int(value)
+        return total
 
     def _write_opd_kl_report(self) -> dict[str, Any]:
         """Merge the token divergences of all data-parallel ranks and write the per-bank p95 D_KL report."""
@@ -1815,6 +2310,24 @@ class PRMCPTTrainer:
                 else {"threshold": self.config.kl_acceptance_threshold}
             ),
         )
+        # The gate, the same in every wave: all requested steps ran (a replay that ran dry did not finish the
+        # distillation), tokens were distilled, and the per-bank p95 D_KL is within the threshold.
+        threshold = self.config.kl_acceptance_threshold
+        if self.phase_step < self.config.opd_steps:
+            failure = OPD_FAILURE_REPLAY_EXHAUSTED
+        elif report["global"]["all_tokens"] <= 0:
+            failure = OPD_FAILURE_NO_TOKENS
+        elif threshold is not None and not report["p95_kl"] <= threshold:
+            failure = OPD_FAILURE_KL_THRESHOLD
+        else:
+            failure = None
+        report.update(
+            opd_passed=failure is None,
+            opd_failure_reason=failure,
+            opd_steps_run=int(self.phase_step),
+            opd_steps_requested=int(self.config.opd_steps),
+            replay_stats=self._opd_replay_stats(),
+        )
         if self.rank == 0:
             write_opd_kl_report(self.config.opd_kl_report_path, report)
             logger.info("Per-bank p95 D_KL report written to %s", self.config.opd_kl_report_path)
@@ -1828,12 +2341,17 @@ class PRMCPTTrainer:
         cpt_data: Any | None = None,
         polish_data: Any | None = None,
         opd_data: Any | None = None,
+        polish_long_data: Any | None = None,
     ) -> None:
         """Run the configured wave from its current phase: Fill -> Polish -> export -> OPD -> export again.
 
         OPD keeps training the banks, so the archive written before it is stale once OPD ran: the ``opd_done``
-        export replaces it before the ``completed`` checkpoint, which therefore implies that archive exists."""
-        self.attach_data(cpt_data, polish_data, opd_data)
+        export replaces it before the ``completed`` checkpoint, which therefore implies that archive exists.
+
+        A wave whose OPD gate failed, or whose Wave 1 seal the long-context gate blocked, ends in phase
+        ``opd_failed`` / ``seal_blocked`` with a checkpoint to resume from: it is not sealed, not exported
+        again and never ``completed`` (``exit_code`` is non-zero)."""
+        self.attach_data(cpt_data, polish_data, opd_data, polish_long_data)
         if self.phase == "init":
             self._begin_fresh_run()
         self.preflight_wave_start()
@@ -1852,8 +2370,18 @@ class PRMCPTTrainer:
                 "Wave %d CPT finished (cpt-only): phase=%s, pre_attn not sealed.", self.config.wave_id, self.phase
             )
             return
-        if self.phase in ("export_done", "opd"):
+        if self.phase in ("export_done", "opd", PHASE_OPD_FAILED):
             self.run_opd_phase()
+        elif self.phase == PHASE_SEAL_BLOCKED:  # resumed after the gate blocked the seal: OPD itself had passed
+            self._finish_passed_opd()
+        if self.phase in (PHASE_OPD_FAILED, PHASE_SEAL_BLOCKED):
+            self.save_checkpoint()
+            logger.error(
+                "Wave %d is NOT completed: phase=%s; fix the cause and relaunch with --resume.",
+                self.config.wave_id,
+                self.phase,
+            )
+            return
         if self.phase == "opd_done":
             self.run_export_phase(export_phase=EXPORT_PHASE_OPD_DONE, opd_steps=self._opd_steps_completed)
 
@@ -1862,6 +2390,13 @@ class PRMCPTTrainer:
             self._verify_pre_attn_unaltered()
         self.save_checkpoint()
         logger.info("Wave %d lifecycle finished successfully.", self.config.wave_id)
+
+    @property
+    def exit_code(self) -> int:
+        """The process exit code of this wave as it stands: non-zero when a gate refused it."""
+        return {PHASE_OPD_FAILED: EXIT_OPD_GATE_FAILED, PHASE_SEAL_BLOCKED: EXIT_LONG_CONTEXT_GATE_FAILED}.get(
+            self.phase, 0
+        )
 
     # ---- Stage 2 calibration benchmark --------------------------------------------------------------------------
 
@@ -1966,10 +2501,25 @@ class PRMCPTTrainer:
         self._lr_constant = True
         accel = self.accel_status or check_blackwell_accel_status(self.device)
 
-        batches = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
-        if batches is None:
+        queued_batches: list[list[Any]] = []
+        probe: CPTMicrobatch | None = None
+        while len(queued_batches) < max(steps, 8):
+            fetched = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
+            if fetched is None:
+                break
+            queued_batches.append(fetched)
+            for candidate_item in fetched:
+                candidate = self._to_microbatch(candidate_item)
+                if candidate.loss_mask is None or float(candidate.loss_mask.sum()) > 0.0:
+                    probe = candidate
+                    break
+            if probe is not None:
+                break
+        if not queued_batches:
             raise RuntimeError("the Stage 2 benchmark got no data")
-        probe = self._to_microbatch(batches[0])
+        if probe is None:
+            probe = self._to_microbatch(queued_batches[0][0])
+        batches = queued_batches.pop(0)
         dx_cosine, used_bf16_dx = self._measure_first_mount_dx_cosine(probe)
         with torch.no_grad():
             base_logits = self.adapter.forward_logits(probe, self.config.wave_banks, prm=False)
@@ -1995,7 +2545,11 @@ class PRMCPTTrainer:
             if self.global_step % self.config.checkpoint_interval == 0:
                 self.save_checkpoint()
             if completed < steps:
-                batches = self._fetch_step_batches("cpt", self.config.grad_accum_steps)
+                batches = (
+                    queued_batches.pop(0)
+                    if queued_batches
+                    else self._fetch_step_batches("cpt", self.config.grad_accum_steps)
+                )
 
         # every rank is at the same step boundary here and none ran out of memory: collectives are safe again
         self._sync_sparse()
@@ -2063,7 +2617,7 @@ class PRMCPTTrainer:
             "hidden_states": torch.randn(seq_len, dim, device=self.device),
             "prm_stage1_bank_ids": b_slice.repeat(seq_len, 1).to(self.device),
             "prm_active_mask": torch.ones(seq_len, dtype=torch.bool, device=self.device),
-            "moe_routed_experts": torch.zeros((seq_len, 2), dtype=torch.int64, device=self.device),
+            "moe_routed_experts": None,
         }
 
 
@@ -2101,6 +2655,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add("--uint32-data-dir", type=str, default=None, help="CPT corpus as uint32 mmap shards.")
     add("--opd-replay-jsonl", type=str, default=None, help="OPD replay JSONL written by the rollout runner.")
     add("--seq-len", type=int, default=8192, help="Packed sequence length.")
+    add("--prm-prepend-doc-metadata-header", action="store_true", help="Prepend title / repo / path to text docs.")
+    add("--prm-carry-prev-anchor-tokens", type=int, default=0, help="Re-feed this much of a cut document's tail.")
+    add("--prm-chunk-reroute-tokens", type=int, default=0, help="Re-route plain text every this many tokens.")
+    add("--polish-long-seq-len", type=int, default=0, help="Wave 1 Polish long-sequence length (0: off).")
+    add("--polish-long-seq-ratio", type=float, default=0.0, help="Share of Polish steps, at its end, run long.")
     add("--global-batch-size", type=int, default=None, help="Sequences per optimizer step over all dense-DP ranks.")
     add("--micro-batch-size", type=int, default=1, help="Sequences per forward; K3.1's DSA needs 1.")
     add("--allow-gbs-round-down", action="store_true", help="Round an indivisible global batch size down.")
@@ -2113,10 +2672,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add("--export-dir", type=str, default="/tmp/prm_export", help="Quantized export directory.")
     add("--sealed-sha256-path", type=str, default=None, help="Path to sealed pre_attn JSON.")
     add("--sealed-dense-state-path", type=str, default=None, help="Wave 1's sealed pre_attn + Reader + EMA.")
+    add(
+        "--prm-init-archive-dir",
+        type=str,
+        default=None,
+        help="Optional int4_sym_g32 archive to warm-start active wave banks (Stage 5 subset tempering).",
+    )
     add("--opd-kl-report-path", "--opd-report-path", type=str, default=None, help="Per-bank p95 D_KL report.")
-    add("--opd-kl-mode", choices=["reverse_kl", "forward_kl", "jsd"], default="forward_kl", help="KL mode.")
+    add("--opd-kl-mode", choices=list(OPD_KL_MODES), default=DEFAULT_OPD_KL_MODE, help="KL mode.")
     add("--opd-temperature", type=float, default=1.0, help="Distillation temperature.")
-    add("--opd-kl-threshold", type=float, default=0.030, help="Per-bank p95 D_KL acceptance; gates the seal.")
+    add("--opd-kl-threshold", type=float, default=0.030, help="Per-bank p95 D_KL every wave's OPD must reach.")
+    add("--long-context-gate-report", type=str, default=None, help="Wave 1: 64k/256k report gating the seal.")
+    add("--prm-min-sqnr-db", type=float, default=DEFAULT_MIN_SQNR_DB, help="int4_sym_g32 export SQNR floor (dB).")
+    add("--prm-skip-sqnr-check", action="store_true", help="Record the export SQNR without enforcing the floor.")
     add("--distributed-backend", type=str, default="nccl", help="torch.distributed backend (gloo for CPU tests).")
     add("--ep-size", type=int, default=1, help="Expert-parallel size.")
     add("--dp-size", type=int, default=None, help="Data-parallel size; checked against the derived layout.")
@@ -2130,10 +2698,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     add("--sparse-grad", action="store_true", help="Sparse COO bank gradients.")
     add("--lr-sparse", type=float, default=1e-3, help="Sparse bank learning rate.")
     add("--lr-reader", "--lr-dense", type=float, default=1e-4, help="Dense PRM Reader learning rate.")
-    add("--lr-pre-attn", type=float, default=None, help="pre_attn learning rate (default: --lr-reader).")
+    add("--lr-pre-attn", type=float, default=DEFAULT_LR_PRE_ATTN, help="pre_attn learning rate.")
     add("--lr-warmup-steps", type=int, default=0, help="Linear warmup steps.")
     add("--lr-decay-style", choices=["cosine", "constant"], default="cosine", help="Learning-rate schedule.")
     add("--metrics-jsonl", type=str, default=None, help="Append every step's metrics to this file (rank 0).")
+    add("--prm-slot-stats-interval", type=int, default=100, help="Log PKM slot utilization every N steps (0: off).")
     add("--resume", action="store_true", help="Resume from the newest checkpoint step all ranks hold.")
     add("--stage2-benchmark-steps", type=int, default=0, help="Run this many measured steps and exit.")
     add("--stage2-metrics-out", type=str, default=None, help="Where the Stage 2 benchmark writes its metrics.")
@@ -2169,10 +2738,18 @@ def _config_from_args(args: argparse.Namespace, **overrides: Any) -> PRMCPTConfi
         export_dir=args.export_dir,
         sealed_sha256_path=args.sealed_sha256_path,
         sealed_dense_state_path=args.sealed_dense_state_path,
+        init_archive_dir=args.prm_init_archive_dir,
         opd_kl_report_path=args.opd_kl_report_path,
         opd_kl_mode=args.opd_kl_mode,
         opd_temperature=args.opd_temperature,
         kl_acceptance_threshold=args.opd_kl_threshold,
+        prm_chunk_reroute_tokens=args.prm_chunk_reroute_tokens,
+        polish_long_seq_len=args.polish_long_seq_len,
+        polish_long_seq_ratio=args.polish_long_seq_ratio,
+        long_context_gate_report=args.long_context_gate_report,
+        min_sqnr_db=args.prm_min_sqnr_db,
+        skip_sqnr_check=args.prm_skip_sqnr_check,
+        slot_stats_interval=args.prm_slot_stats_interval,
         checkpoint_interval=args.checkpoint_interval,
         distributed_backend=args.distributed_backend,
         metrics_jsonl=args.metrics_jsonl,
@@ -2188,7 +2765,15 @@ def _write_stage2_metrics(path: str, metrics: dict[str, Any]) -> None:
     logger.info("Stage 2 measured metrics written to %s", path)
 
 
-def _run_trainer(trainer: PRMCPTTrainer, args: argparse.Namespace, cpt_data: Any, opd_data: Any, cluster: dict):
+def _run_trainer(
+    trainer: PRMCPTTrainer,
+    args: argparse.Namespace,
+    cpt_data: Any,
+    opd_data: Any,
+    cluster: dict,
+    polish_long_data: Any | None = None,
+) -> int:
+    """Run the benchmark or the wave; returns the process exit code (non-zero when a gate refused the wave)."""
     if args.stage2_benchmark_steps > 0:
         if not args.stage2_metrics_out:
             raise SystemExit("--stage2-benchmark-steps needs --stage2-metrics-out")
@@ -2200,13 +2785,16 @@ def _run_trainer(trainer: PRMCPTTrainer, args: argparse.Namespace, cpt_data: Any
         )
         if trainer.rank == 0:
             _write_stage2_metrics(args.stage2_metrics_out, metrics)
-        return
+        return 0
     if args.resume:
-        trainer.resume_from_checkpoint(cpt_data=cpt_data, opd_data=opd_data, allow_fresh=args.fill_steps > 0)
-    trainer.train_wave(cpt_data=cpt_data, opd_data=opd_data)
+        trainer.resume_from_checkpoint(
+            cpt_data=cpt_data, opd_data=opd_data, polish_long_data=polish_long_data, allow_fresh=args.fill_steps > 0
+        )
+    trainer.train_wave(cpt_data=cpt_data, opd_data=opd_data, polish_long_data=polish_long_data)
+    return trainer.exit_code
 
 
-def _main_synthetic(args: argparse.Namespace, passthrough: list[str]) -> None:
+def _main_synthetic(args: argparse.Namespace, passthrough: list[str]) -> int:
     """``--synthetic-smoke``: the isomorphic CPU model on synthetic hidden states, with the real cross entropy."""
     from miles_plugins.models.kimi_k3.prm_v6.freeze_and_cutoff import IsomorphicKimiK31BlockAttnResModel
 
@@ -2246,9 +2834,10 @@ def _main_synthetic(args: argparse.Namespace, passthrough: list[str]) -> None:
         dp_group=dist.group.WORLD if world_size > 1 else None,
     )
     torch.manual_seed(1234 + rank)  # each data-parallel rank draws its own synthetic data
-    _run_trainer(trainer, args, None, None, cluster={})
+    exit_code = _run_trainer(trainer, args, None, None, cluster={})
     if dist.is_initialized():
         dist.destroy_process_group()
+    return exit_code
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -2444,27 +3033,55 @@ def _hide_prm_modules_from_hf_load(model: nn.Module) -> Iterator[None]:
             layer.prm_module = prm_module
 
 
-def load_stage1_router_state(router: nn.Module, path: str) -> None:
-    """Load a fitted Hyb13Router. Its ``idf_weights`` buffer is empty until ``fit`` sizes it to the vocabulary,
-    so a new router's buffer takes the saved shape before the state loads."""
-    state = torch.load(path, map_location="cpu")
+def load_stage1_router_state(router: nn.Module, source: str | dict[str, Any]) -> None:
+    """Load a fitted Hyb13Router from a state-dict file (or the state dict itself).
+
+    Two of its buffers are sized by the fit, not by the constructor, and take the saved shape before the state
+    loads: ``idf_weights`` (empty until ``fit`` sizes it to the vocabulary) and the SoftWhite projection
+    ``softwhite_proj [eff_dim, hidden]`` with the centroids ``[total_banks, eff_dim]``, whose ``eff_dim`` is the
+    whitening dimension the router was fitted with (256 by default, 512 for some fits).
+    """
+    state = torch.load(source, map_location="cpu") if isinstance(source, str) else source
     saved_idf = state.get("idf_weights")
     if saved_idf is not None and saved_idf.shape != router.idf_weights.shape:
         router.idf_weights = torch.empty_like(saved_idf, device=router.idf_weights.device)
+    eff_dim = stage1_router_whitening_dim(state, router.hidden_size)
+    if eff_dim is not None and eff_dim != router.softwhite_proj.shape[0]:
+        device = router.softwhite_proj.device
+        router.whitening_dim = router.eff_dim = eff_dim
+        router.softwhite_proj = torch.zeros((eff_dim, router.hidden_size), dtype=torch.float32, device=device)
+        router.centroids = torch.zeros((router.total_banks, eff_dim), dtype=torch.float32, device=device)
     router.load_state_dict(state)
+
+
+def stage1_router_whitening_dim(state: dict[str, Any], hidden_size: int) -> int | None:
+    """The whitening dimension a saved Hyb13Router was fitted with: the rows of its ``softwhite_proj``. None
+    when the state has no such projection (another schema, which ``Hyb13Router.load_state_dict`` refuses)."""
+    projection = state.get("softwhite_proj")
+    if not isinstance(projection, torch.Tensor) or projection.dim() != 2:
+        return None
+    if projection.shape[1] != hidden_size:
+        raise ValueError(
+            f"the Stage-1 router was fitted on hidden size {projection.shape[1]}, this model has {hidden_size}"
+        )
+    return int(projection.shape[0])
 
 
 def _build_stage1_router(args: argparse.Namespace, config: Any, device: torch.device) -> Any | None:
     from miles_plugins.models.kimi_k3.prm_v6.router_hyb13 import Hyb13Router
 
+    state = torch.load(args.prm_router_path, map_location="cpu") if args.prm_router_path else None
+    # the fitted router decides its whitening dimension; a constructor default would not fit a 512-dim fit
+    whitening_dim = None if state is None else stage1_router_whitening_dim(state, config.hidden_size)
     router = Hyb13Router(
         hidden_size=config.hidden_size,
         total_banks=config.prm_total_banks,
         top_m=config.prm_top_m,
         turn_window=config.prm_turn_window,
+        **({} if whitening_dim is None else {"whitening_dim": whitening_dim}),
     )
-    if args.prm_router_path:
-        load_stage1_router_state(router, args.prm_router_path)
+    if state is not None:
+        load_stage1_router_state(router, state)
     elif args.random_init_for_smoke:
         logger.warning("No --prm-router-path: random Stage-1 centroids (smoke run only).")
         generator = torch.Generator().manual_seed(7)
@@ -2476,24 +3093,57 @@ def _build_stage1_router(args: argparse.Namespace, config: Any, device: torch.de
     return router.to(device)
 
 
+def _polish_long_enabled(args: argparse.Namespace) -> bool:
+    """Wave 1 Polish mixes long sequences in: a length, a share of its steps, and Polish steps to apply it to."""
+    return (
+        args.wave_id == 1 and args.polish_long_seq_len > 0 and args.polish_long_seq_ratio > 0 and args.polish_steps > 0
+    )
+
+
+def _jsonl_cpt_stream(args: argparse.Namespace, seq_len: int, dp_rank: int, dp_world: int) -> JSONLCPTStreamDataset:
+    from miles.utils.processing_utils import load_tokenizer
+
+    return JSONLCPTStreamDataset(
+        args.jsonl_data,
+        tokenizer=load_tokenizer(args.tokenizer_path or args.hf_checkpoint, trust_remote_code=True),
+        seq_len=seq_len,
+        dp_rank=dp_rank,
+        dp_world_size=dp_world,
+        strict_schema=True,
+        prepend_doc_metadata_header=args.prm_prepend_doc_metadata_header,
+        carry_prev_anchor_tokens=args.prm_carry_prev_anchor_tokens,
+    )
+
+
+def _build_polish_long_stream(args: argparse.Namespace, tp_size: int) -> Any | None:
+    """The long-sequence stream of the last Wave 1 Polish steps: the JSONL corpus read again from its start in
+    ``--polish-long-seq-len`` windows, with its own cursor. None when the mix is off."""
+    from miles.backends.training_utils.parallel import get_parallel_state
+
+    if not _polish_long_enabled(args):
+        return None
+    parallel_state = get_parallel_state()
+    stream = None
+    if parallel_state.tp.rank == 0:
+        stream = _jsonl_cpt_stream(
+            args, args.polish_long_seq_len, parallel_state.intra_dp.rank, parallel_state.intra_dp.size
+        )
+    if tp_size > 1:
+        tp_group = parallel_state.tp.group
+        stream = TPBroadcastStream(stream, tp_group, dist.get_global_rank(tp_group, 0))
+    return stream
+
+
 def _build_data_streams(args: argparse.Namespace, config: PRMCPTConfig, tp_size: int) -> tuple[Any, Any]:
     """CPT and OPD streams. Only the TP group's first rank reads; the corpus is sharded over the dense DP."""
     from miles.backends.training_utils.parallel import get_parallel_state
-    from miles.utils.processing_utils import load_tokenizer
 
     parallel_state = get_parallel_state()
     reads = parallel_state.tp.rank == 0
     dp_rank, dp_world = parallel_state.intra_dp.rank, parallel_state.intra_dp.size
     cpt = opd = None
     if reads and args.jsonl_data:
-        cpt = JSONLCPTStreamDataset(
-            args.jsonl_data,
-            tokenizer=load_tokenizer(args.tokenizer_path or args.hf_checkpoint, trust_remote_code=True),
-            seq_len=args.seq_len,
-            dp_rank=dp_rank,
-            dp_world_size=dp_world,
-            strict_schema=True,
-        )
+        cpt = _jsonl_cpt_stream(args, args.seq_len, dp_rank, dp_world)
     elif reads and args.uint32_data_dir:
         cpt = Uint32CPTStream(StreamingUint32MmapDataset(args.uint32_data_dir), args.seq_len, dp_rank, dp_world)
     if reads and args.opd_replay_jsonl:
@@ -2502,7 +3152,8 @@ def _build_data_streams(args: argparse.Namespace, config: PRMCPTConfig, tp_size:
             wave_banks=config.wave_banks,
             dp_rank=dp_rank,
             dp_world_size=dp_world,
-            max_seq_len=args.seq_len,
+            # Wave 1 OPD also replays long sequences when Polish mixed them in
+            max_seq_len=max(args.seq_len, args.polish_long_seq_len) if _polish_long_enabled(args) else args.seq_len,
             loop=True,
         )
     if tp_size > 1:
@@ -2514,7 +3165,24 @@ def _build_data_streams(args: argparse.Namespace, config: PRMCPTConfig, tp_size:
     return cpt, opd
 
 
-def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
+def _check_polish_long_args(args: argparse.Namespace) -> None:
+    if args.polish_long_seq_len <= 0 and args.polish_long_seq_ratio <= 0:
+        return
+    if not 0.0 < args.polish_long_seq_ratio <= 1.0 or args.polish_long_seq_len <= args.seq_len:
+        raise SystemExit(
+            "--polish-long-seq-len must exceed --seq-len and --polish-long-seq-ratio must be in (0, 1]; pass both "
+            "or neither"
+        )
+    if not args.jsonl_data:
+        raise SystemExit("--polish-long-seq-len reads the JSONL corpus: pass --jsonl-data")
+    if args.sequence_parallel and args.polish_long_seq_len % args.tp_size:
+        raise SystemExit(
+            f"--polish-long-seq-len {args.polish_long_seq_len} must be a multiple of --tp-size {args.tp_size} "
+            "under --sequence-parallel"
+        )
+
+
+def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> int:
     """Build the real Kimi-K3.1 with PRM-V6 mounted and train the wave. Order matters: check the kernels, load
     the checkpoint, then freeze, then convert the frozen backbone to Block-FP8, then report the kernels again."""
     if not torch.cuda.is_available():
@@ -2528,6 +3196,7 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         raise SystemExit("CPT steps need --jsonl-data or --uint32-data-dir")
     if args.opd_steps > 0 and not args.cpt_only and not args.opd_replay_jsonl:
         raise SystemExit("OPD steps need --opd-replay-jsonl (or pass --cpt-only / --opd-steps 0)")
+    _check_polish_long_args(args)
     # Unsafe production defaults (checkpoint interval, local export dir, sealed paths, sparse grads, GBS / dense
     # DP, native-accel pairing, MILES_K31_KDA_BLOCK_FP8) stop every rank here, before a weight is loaded.
     # --random-init-for-smoke and --stage2-benchmark-steps > 0 are exempt.
@@ -2578,6 +3247,8 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         mounted_layers=list(model.config.prm_mount_layers),
         grad_accum_steps=grad_accum,
         opd_grad_accum_steps=grad_accum,
+        # a long-sequence Polish step keeps about the token count of a normal one
+        polish_long_grad_accum_steps=max(1, grad_accum * args.seq_len // max(args.polish_long_seq_len, 1)),
         checkpoint_shard_bytes=None,
         checkpoint_safety_margin_bytes=10 << 30,
         local_shard_count=int(os.environ.get("LOCAL_WORLD_SIZE", "1")),
@@ -2610,6 +3281,7 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         forward_fn=megatron_forward_logits,
         vocab_parallel=args.tp_size > 1,
         sequence_pad_multiple=args.tp_size if args.sequence_parallel else 1,
+        chunk_reroute_tokens=args.prm_chunk_reroute_tokens,
     )
     trainer = PRMCPTTrainer(
         model=None,
@@ -2636,18 +3308,30 @@ def _main_megatron(args: argparse.Namespace, passthrough: list[str]) -> None:
         "gpus_per_node": gpus_per_node,
         "gpu_type": accel_status["device_name"],
     }
-    _run_trainer(trainer, args, cpt_data, opd_data, cluster=cluster)
+    exit_code = _run_trainer(
+        trainer,
+        args,
+        cpt_data,
+        opd_data,
+        cluster=cluster,
+        polish_long_data=_build_polish_long_stream(args, args.tp_size),
+    )
     dist.barrier()
+    return exit_code
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """torchrun entry point. Without ``--synthetic-smoke`` this builds the real Megatron Kimi-K3.1."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """torchrun entry point. Without ``--synthetic-smoke`` this builds the real Megatron Kimi-K3.1.
+
+    Returns the process exit code: 0, ``EXIT_OPD_GATE_FAILED`` when the wave's OPD did not pass (the wave is
+    checkpointed in phase ``opd_failed``, not sealed, not completed) or ``EXIT_LONG_CONTEXT_GATE_FAILED`` when
+    the long-context gate blocked the Wave 1 seal. Every rank returns the same code.
+    """
     args, passthrough = build_arg_parser().parse_known_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     if args.synthetic_smoke:
-        _main_synthetic(args, passthrough)
-    else:
-        _main_megatron(args, passthrough)
+        return _main_synthetic(args, passthrough)
+    return _main_megatron(args, passthrough)
 
 
 if __name__ == "__main__":
@@ -2655,4 +3339,4 @@ if __name__ == "__main__":
     # the same ``_PRM_SPEC_RUNTIME``.
     from miles.backends.megatron_utils.prm_cpt_trainer import main as _canonical_main
 
-    _canonical_main()
+    sys.exit(_canonical_main())

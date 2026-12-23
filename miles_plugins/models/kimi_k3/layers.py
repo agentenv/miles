@@ -549,6 +549,8 @@ class KimiK3TransformerLayer(TransformerLayer):
         prm_ctx = get_active_prm_context() if self.prm_v6_enabled else None
         if prm_ctx is None:
             return self._forward_layer(hidden_states, context, prm_ctx=None, **layer_kwargs)
+        # the first mounted layer is the first reader of the sparse table: an async host update must land here
+        prm_ctx.maybe_wait_before_first_mount(layer_idx)
         if prm_ctx.is_early_layer(layer_idx):
             # no trainable parameter before the cutoff: build no graph and save no activation for backward
             with torch.no_grad():

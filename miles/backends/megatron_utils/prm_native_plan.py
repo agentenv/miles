@@ -15,6 +15,17 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from miles.backends.megatron_utils.prm_launch_guards import (
+    DEFAULT_LR_PRE_ATTN,
+    DEFAULT_OPD_KL_MODE,
+    OPD_KL_MODES,
+    STAGE1_ATTESTATION_STAGE,
+    STAGE2_ATTESTATION_STAGE,
+    StageAttestationError,
+    load_verified_stage_attestation,
+    stage1_selected_kl_mode,
+)
+
 logger = logging.getLogger(__name__)
 
 TRAINER_MODULE = "miles.backends.megatron_utils.prm_cpt_trainer"
@@ -222,7 +233,14 @@ class WaveLaunchSpec:
 
 @dataclasses.dataclass
 class PRMLaunchConfig:
-    """Cluster, trainer and environment settings; the init fields are exactly the plan's ``launcher`` keys."""
+    """Cluster, trainer and environment settings; the init fields are exactly the plan's ``launcher`` keys.
+
+    ``stage1_attestation_path`` / ``stage2_attestation_path`` name the attestations yeto's Stage 1 MoE gate and
+    Stage 2 calibration signed. A path that is given is verified at construction (HMAC, PASS, fields), and a
+    verified Stage 1 attestation supplies ``opd_kl_mode``; an ``opd_kl_mode`` set to another value is refused.
+    Without both attestations a production launch is not ready unless ``allow_missing_stage_attestation``
+    waives it, which the launcher records.
+    """
 
     hosts: list[str]
     gpus_per_node: int = 8
@@ -254,6 +272,11 @@ class PRMLaunchConfig:
     sequence_parallel: bool = False
     block_fp8_backbone: bool = True
     sparse_grad: bool = True
+    lr_pre_attn: float = DEFAULT_LR_PRE_ATTN
+    opd_kl_mode: str = ""  # "": the verified Stage 1 attestation's selected mode, else DEFAULT_OPD_KL_MODE
+    stage1_attestation_path: str = ""
+    stage2_attestation_path: str = ""
+    allow_missing_stage_attestation: bool = False
     checkpoint_interval: int = 250
     parallelism: ParallelTopology | None = None
     extra_env: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -266,6 +289,8 @@ class PRMLaunchConfig:
     poll_interval_s: float = 5.0
     teardown_grace_s: float = 30.0
     master_addr_source: str = dataclasses.field(default="", init=False)
+    # "stage1" / "stage2" -> "verified" | "missing"
+    stage_attestation_status: dict[str, str] = dataclasses.field(default_factory=dict, init=False)
 
     def __post_init__(self) -> None:
         self.hosts = [str(h).strip() for h in self.hosts if str(h).strip()]
@@ -285,6 +310,39 @@ class PRMLaunchConfig:
             self.master_addr, self.master_addr_source = node_ips[self.hosts[0]], "preflight_node_ip"
         else:
             self.master_addr, self.master_addr_source = self.hosts[0], "hosts[0]"
+        self._verify_stage_attestations()
+
+    def _verify_stage_attestations(self) -> None:
+        """Verify the attestations that were named and settle ``opd_kl_mode`` (see the class docstring)."""
+        selected_kl_mode = ""
+        for name, stage, path in (
+            ("stage1", STAGE1_ATTESTATION_STAGE, self.stage1_attestation_path),
+            ("stage2", STAGE2_ATTESTATION_STAGE, self.stage2_attestation_path),
+        ):
+            if not path:
+                self.stage_attestation_status[name] = "missing"
+                continue
+            try:
+                attestation = load_verified_stage_attestation(path, stage=stage)
+                if name == "stage1":
+                    selected_kl_mode = stage1_selected_kl_mode(attestation)
+            except StageAttestationError as err:
+                raise LaunchConfigError(str(err)) from err
+            self.stage_attestation_status[name] = "verified"
+        if selected_kl_mode and self.opd_kl_mode and self.opd_kl_mode != selected_kl_mode:
+            raise LaunchConfigError(
+                f"launcher.opd_kl_mode={self.opd_kl_mode!r} contradicts the Stage 1 attestation's selected "
+                f"kl_mode {selected_kl_mode!r} ({self.stage1_attestation_path})"
+            )
+        self.opd_kl_mode = self.opd_kl_mode or selected_kl_mode or DEFAULT_OPD_KL_MODE
+        if self.opd_kl_mode not in OPD_KL_MODES:
+            raise LaunchConfigError(f"launcher.opd_kl_mode must be one of {OPD_KL_MODES}, got {self.opd_kl_mode!r}")
+        if not float(self.lr_pre_attn) > 0:
+            raise LaunchConfigError(f"launcher.lr_pre_attn must be positive, got {self.lr_pre_attn!r}")
+
+    @property
+    def unverified_stage_attestations(self) -> list[str]:
+        return sorted(name for name, status in self.stage_attestation_status.items() if status != "verified")
 
     @property
     def num_nodes(self) -> int:

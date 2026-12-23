@@ -1,3 +1,4 @@
+import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -11,9 +12,114 @@ import torch.nn.functional as F
 # centroid and duplicates or degenerates them: fit_from_pooled_turns refuses fewer than this many turns per bank.
 MIN_TURNS_PER_BANK = 16
 
+# ``router_schema_version`` of the state dict below. Version 2: truncated power SoftWhite ``softwhite_proj
+# [eff_dim, hidden]``, unit-sphere scoring, ``balance_bias`` (the Sinkhorn column dual) in place of ``log_priors``,
+# banks ordered in NUM_WAVES semantic waves. The inference side loads the same schema.
+ROUTER_SCHEMA_VERSION = 2
+# Banks are trained in this many equal waves (``0..63 / 64..127 / 128..191 / 192..255`` for 256 banks).
+NUM_WAVES = 4
+# ``balance_bias`` is clamped to +-this, so it can re-rank banks of similar cosine but never override the cosine.
+BALANCE_BIAS_CLAMP = 0.5
+MIN_TAU = 1e-4
+
 
 class InsufficientRouterTurnsError(ValueError):
     """Fewer pooled content turns than ``min_turns_per_bank * total_banks``: no router is fitted."""
+
+
+def _spherical_kmeans_pp_init(points: torch.Tensor, num_clusters: int, generator: torch.Generator) -> torch.Tensor:
+    """k-means++ seeding on the unit sphere: ``[num_clusters, D]`` rows of ``points`` ``[N, D]``, each drawn with
+    probability proportional to its squared chordal distance ``2 * (1 - cos)`` to the nearest row already chosen.
+    Every draw comes from ``generator`` (CPU), so the seeding depends on the seed and the points only, not on the
+    global RNG or the order the corpus happened to be read in beyond the points themselves."""
+    num_points = points.shape[0]
+    chosen = [int(torch.randint(num_points, (1,), generator=generator))]
+    min_dist = (1.0 - points @ points[chosen[0]]).clamp(min=0.0)
+    for _ in range(1, num_clusters):
+        cdf = min_dist.to(device="cpu", dtype=torch.float64).cumsum(dim=0)
+        total = float(cdf[-1])
+        if total > 0.0:
+            target = torch.rand(1, generator=generator, dtype=torch.float64) * total
+            index = min(int(torch.searchsorted(cdf, target, right=True)), num_points - 1)
+        else:  # every point coincides with a chosen one (fewer distinct points than clusters)
+            index = int(torch.randint(num_points, (1,), generator=generator))
+        chosen.append(index)
+        min_dist = torch.minimum(min_dist, (1.0 - points @ points[index]).clamp(min=0.0))
+    return points[chosen].clone()
+
+
+def _sinkhorn_log_col_potential(logits: torch.Tensor, sinkhorn_iters: int) -> torch.Tensor:
+    """Log-domain Sinkhorn-Knopp over ``logits`` ``[N, K]``: the column dual potential ``log_v`` ``[K]`` of the plan
+    ``softmax(logits + log_v, dim=1)`` whose rows sum to 1 and whose columns sum to ``N / K``. ``log_v`` is the
+    accumulated log scaling of each column: negative for a column that attracts more than its share (hot), positive
+    for a cold one. The log domain never exponentiates a raw logit, so no column can underflow to zero."""
+    num_points, num_clusters = logits.shape
+    log_target = math.log(num_points / num_clusters)
+    log_v = torch.zeros(num_clusters, dtype=logits.dtype, device=logits.device)
+    for _ in range(sinkhorn_iters):
+        log_u = -torch.logsumexp(logits + log_v, dim=1)
+        log_v = log_target - torch.logsumexp(logits + log_u.unsqueeze(1), dim=0)
+    return log_v
+
+
+def _balanced_spherical_kmeans(
+    points: torch.Tensor,
+    num_clusters: int,
+    *,
+    num_iters: int,
+    sinkhorn_iters: int,
+    tau: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """Sinkhorn-balanced spherical k-means over unit rows ``points`` ``[N, D]``: unit centroids ``[K, D]``."""
+    centroids = F.normalize(_spherical_kmeans_pp_init(points, num_clusters, generator), p=2, dim=-1)
+    for _ in range(num_iters):
+        logits = (points @ centroids.t()) / tau  # both sides unit: within [-1 / tau, 1 / tau]
+        plan = torch.softmax(logits + _sinkhorn_log_col_potential(logits, sinkhorn_iters), dim=1)
+        updated = plan.t() @ points
+        norms = updated.norm(dim=-1, keepdim=True)
+        centroids = torch.where(norms > 1e-12, updated / norms.clamp(min=1e-12), centroids)
+    return centroids
+
+
+def _capacity_assignment(scores: torch.Tensor, capacity: int) -> list[int]:
+    """Assign each row of ``scores`` ``[N, K]`` to one of K clusters holding exactly ``capacity`` rows each
+    (``N == K * capacity``): rows in order of decreasing best-vs-worst margin take their best cluster with room."""
+    scores = scores.to(device="cpu", dtype=torch.float64)
+    num_rows, num_clusters = scores.shape
+    if num_rows != num_clusters * capacity:
+        raise ValueError(f"{num_rows} rows cannot fill {num_clusters} clusters of {capacity}")
+    margin = scores.max(dim=1).values - scores.min(dim=1).values
+    preferences = torch.argsort(scores, dim=1, descending=True, stable=True).tolist()
+    room = [capacity] * num_clusters
+    assignment = [0] * num_rows
+    for row in torch.argsort(margin, descending=True, stable=True).tolist():
+        cluster = next(c for c in preferences[row] if room[c] > 0)
+        assignment[row] = cluster
+        room[cluster] -= 1
+    return assignment
+
+
+def _semantic_wave_order(
+    centroids: torch.Tensor,
+    num_waves: int,
+    *,
+    num_iters: int,
+    sinkhorn_iters: int,
+    tau: float,
+    generator: torch.Generator,
+) -> torch.Tensor:
+    """The bank permutation ``[M]`` (new position -> old bank) that groups unit ``centroids`` ``[M, D]`` into
+    ``num_waves`` semantically coherent runs of exactly ``M // num_waves`` banks: a balanced spherical k-means of
+    the centroids themselves, then an exact-capacity assignment. Banks keep their relative order inside a wave."""
+    wave_centroids = _balanced_spherical_kmeans(
+        centroids, num_waves, num_iters=num_iters, sinkhorn_iters=sinkhorn_iters, tau=tau, generator=generator
+    )
+    logits = (centroids @ wave_centroids.t()) / tau
+    scores = logits + _sinkhorn_log_col_potential(logits, sinkhorn_iters)
+    wave_of_bank = _capacity_assignment(scores, centroids.shape[0] // num_waves)
+    order = sorted(range(centroids.shape[0]), key=lambda bank: (wave_of_bank[bank], bank))
+    return torch.tensor(order, dtype=torch.long, device=centroids.device)
 
 
 class PooledTurns(NamedTuple):
@@ -139,10 +245,16 @@ def content_turn_windows(
 class Hyb13Router(nn.Module):
     """Deterministic Stage-1 Hyb1+3 semantic router.
 
-    Combines token IDF weighting, SoftWhite covariance projection, and Sinkhorn-Knopp
+    Combines token IDF weighting, a truncated power SoftWhite projection onto the unit sphere, and Sinkhorn-Knopp
     balanced bank clustering. Performs causal per-turn routing over content tokens while
     guaranteeing that system prefix tokens bypass PRM entirely and appending future turns
     never alters historical turns' bank allocations.
+
+    A pooled turn ``p`` scores bank ``j`` as ``cos(normalize(softwhite_proj @ (p - softwhite_mean)), centroids[j])
+    + balance_bias[j]``. The state dict (``router_schema_version`` 2) is the contract the inference side loads:
+    ``softwhite_mean [hidden]``, ``softwhite_proj [eff_dim, hidden]``, ``centroids [total_banks, eff_dim]``,
+    ``balance_bias [total_banks]``, ``idf_weights [vocab]`` (empty until fitted), with
+    ``eff_dim = min(whitening_dim, hidden_size)``.
     """
 
     def __init__(
@@ -152,24 +264,55 @@ class Hyb13Router(nn.Module):
         top_m: int = 4,
         turn_window: int = 2048,
         eps: float = 1e-4,
+        whitening_dim: int = 256,
+        softwhite_alpha: float = 0.5,
+        eps_rel: float = 1e-2,
     ) -> None:
         super().__init__()
+        if whitening_dim < 1:
+            raise ValueError(f"whitening_dim must be positive, got {whitening_dim}")
         self.hidden_size = hidden_size
         self.total_banks = total_banks
         self.top_m = top_m
         self.turn_window = turn_window
         self.eps = eps
+        self.whitening_dim = whitening_dim
+        self.eff_dim = min(whitening_dim, hidden_size)
+        self.softwhite_alpha = softwhite_alpha
+        self.eps_rel = eps_rel
+        # Diagnostics of the last fit_from_pooled_turns (not part of the state dict): pc1_variance_ratio,
+        # retained_variance_ratio, eps_eff, eff_dim.
+        self.fit_stats: dict[str, float] = {}
 
-        # Whitening buffers: mean and whitening transformation matrix
+        self.register_buffer("router_schema_version", torch.tensor(ROUTER_SCHEMA_VERSION, dtype=torch.int64))
+
+        # SoftWhite buffers: mean and the truncated power-whitening projection (identity rows until fitted)
         self.register_buffer("softwhite_mean", torch.zeros(hidden_size, dtype=torch.float32))
-        self.register_buffer("softwhite_proj", torch.eye(hidden_size, dtype=torch.float32))
+        self.register_buffer("softwhite_proj", torch.eye(self.eff_dim, hidden_size, dtype=torch.float32))
 
-        # Balanced cluster centroids and calibrated log-priors
-        self.register_buffer("centroids", torch.zeros(total_banks, hidden_size, dtype=torch.float32))
-        self.register_buffer("log_priors", torch.zeros(total_banks, dtype=torch.float32))
+        # Balanced unit centroids and the Sinkhorn column-dual balance bias (hot banks < 0 < cold banks)
+        self.register_buffer("centroids", torch.zeros(total_banks, self.eff_dim, dtype=torch.float32))
+        self.register_buffer("balance_bias", torch.zeros(total_banks, dtype=torch.float32))
 
         # Optional token IDF weights buffer
         self.register_buffer("idf_weights", torch.empty(0, dtype=torch.float32))
+
+    @property
+    def log_priors(self) -> torch.Tensor:
+        """The former name of ``balance_bias`` (same tensor, not a second buffer), for callers that still read it."""
+        return self.balance_bias
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Refuse a state dict of another schema (e.g. a version-1 router with ``log_priors`` and a square
+        ``softwhite_proj``) with one clear error instead of loading it partially or routing with it."""
+        version = state_dict.get("router_schema_version")
+        if version is None or int(version) != ROUTER_SCHEMA_VERSION:
+            found = "no router_schema_version" if version is None else f"router_schema_version {int(version)}"
+            raise RuntimeError(
+                f"Hyb13Router state dict has {found}; this router loads version {ROUTER_SCHEMA_VERSION} only: "
+                "refit the Stage-1 router (prm_fit_router)"
+            )
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def _pool_turn(
         self,
@@ -217,10 +360,9 @@ class Hyb13Router(nn.Module):
         """Fit IDF weights, SoftWhite projection, and Sinkhorn-Knopp balanced centroids.
 
         For packed sequences pass per-sequence ``doc_boundaries_list`` or ``cu_seqlens_list``
-        (see :func:`resolve_doc_spans`); pooling then never crosses a document boundary.
+        (see :func:`resolve_doc_spans`); pooling then never crosses a document boundary. ``seed`` drives the
+        centroid seeding through its own generator; the global RNG is neither read nor written.
         """
-        torch.manual_seed(seed)
-
         # 1. Fit token IDF weights if token IDs are supplied
         if token_ids_list is not None and vocab_size is not None:
             self.fit_idf(token_ids_list, vocab_size)
@@ -254,7 +396,8 @@ class Hyb13Router(nn.Module):
     def fit_idf(self, token_ids_docs: Iterable[torch.Tensor], vocab_size: int) -> int:
         """Fit the token IDF weights from a stream of documents (one token id tensor each; any iterable, so a
         corpus never has to be held in memory). ``idf = log((docs + 1) / (doc_freq + 1)) + 1``. Returns the number
-        of documents seen."""
+        of documents seen. Every item counts as one document: a caller that reads a document in several pieces
+        merges them into one item first, or a long document is counted once per piece."""
         device = self.centroids.device
         doc_freq = torch.zeros(vocab_size, dtype=torch.float32, device=device)
         total_docs = 0
@@ -318,14 +461,23 @@ class Hyb13Router(nn.Module):
         seed: int = 42,
         min_turns_per_bank: int = MIN_TURNS_PER_BANK,
     ) -> None:
-        """Fit the SoftWhite projection, the Sinkhorn-Knopp balanced centroids and the log-priors on already pooled
-        turn vectors ``[N, hidden]`` (from :meth:`pool_sequence_turns`). The IDF weights are not touched: fit them
-        with :meth:`fit_idf` before pooling.
+        """Fit the SoftWhite projection, the Sinkhorn-Knopp balanced centroids and the balance bias on already
+        pooled turn vectors ``[N, hidden]`` (from :meth:`pool_sequence_turns`). The IDF weights are not touched: fit
+        them with :meth:`fit_idf` before pooling.
+
+        1. SoftWhite: the top ``eff_dim`` principal directions of the centered turns, each scaled by
+           ``(eigenvalue + eps_eff) ** (-softwhite_alpha / 2)`` with ``eps_eff = max(eps, eps_rel * mean retained
+           eigenvalue)``; the projected turns are L2-normalized (as :meth:`route_turns` does).
+        2. Balanced spherical k-means, seeded by k-means++ from a generator of ``seed`` (the global RNG is neither
+           read nor written).
+        3. ``balance_bias``: the Sinkhorn column dual of the final centroids, ``tau * (log_v - mean(log_v))``
+           clamped to ``+-BALANCE_BIAS_CLAMP``: banks that attract more than their share score lower.
+        4. With ``total_banks`` a multiple of ``NUM_WAVES``, the banks are reordered into ``NUM_WAVES`` equal,
+           semantically coherent runs (``0..63 / 64..127 / 128..191 / 192..255`` for 256 banks).
 
         Raises :class:`InsufficientRouterTurnsError` when ``N < min_turns_per_bank * total_banks`` (default
         ``16 * total_banks``): too few points per bank duplicate or degenerate centroids. Lowering
         ``min_turns_per_bank`` is for unit tests and the legacy :meth:`fit` only."""
-        torch.manual_seed(seed)
         device = self.centroids.device
         h_matrix = pooled_turns.to(device=device, dtype=torch.float32)  # [N, H]
         num_samples = h_matrix.shape[0]
@@ -341,62 +493,64 @@ class Hyb13Router(nn.Module):
             raise ValueError(
                 f"pooled turns are {h_matrix.shape[1]}-wide, the router's hidden size is {self.hidden_size}"
             )
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        tau = max(tau, MIN_TAU)
 
-        # 3. SoftWhite: Center and whiten covariance
         mean_vec = h_matrix.mean(dim=0)
         centered = h_matrix - mean_vec
-        cov = torch.mm(centered.t(), centered) / float(max(1, num_samples - 1))
-        cov = cov + torch.eye(self.hidden_size, device=device, dtype=torch.float32) * self.eps
+        proj, fit_stats = self._softwhite_projection(centered)
+        whitened = F.normalize(centered @ proj.t(), p=2, dim=-1)  # [N, eff_dim], unit rows
 
-        eigenvalues, eigenvectors = torch.linalg.eigh(cov)
-        inv_sqrt_eigenvalues = torch.diag(1.0 / torch.sqrt(torch.clamp(eigenvalues, min=self.eps)))
-        whitening_matrix = torch.mm(torch.mm(eigenvectors, inv_sqrt_eigenvalues), eigenvectors.t())
+        centroids = _balanced_spherical_kmeans(
+            whitened,
+            self.total_banks,
+            num_iters=num_iters,
+            sinkhorn_iters=sinkhorn_iters,
+            tau=tau,
+            generator=generator,
+        )
+        # the bias is the dual of the centroids that are saved, not of the ones before the last update
+        log_v = _sinkhorn_log_col_potential((whitened @ centroids.t()) / tau, sinkhorn_iters)
+        balance_bias = (tau * (log_v - log_v.mean())).clamp(min=-BALANCE_BIAS_CLAMP, max=BALANCE_BIAS_CLAMP)
 
-        whitened = torch.mm(centered, whitening_matrix.t())  # [N, H]
-
-        # 4. Sinkhorn-Knopp balanced k-means clustering
-        centroids, log_priors = self._sinkhorn_balanced_centroids(whitened, num_iters, sinkhorn_iters, tau)
+        if self.total_banks >= NUM_WAVES and self.total_banks % NUM_WAVES == 0:
+            order = _semantic_wave_order(
+                centroids, NUM_WAVES, num_iters=num_iters, sinkhorn_iters=sinkhorn_iters, tau=tau, generator=generator
+            )
+            centroids, balance_bias = centroids[order], balance_bias[order]
 
         self.softwhite_mean.copy_(mean_vec)
-        self.softwhite_proj.copy_(whitening_matrix)
+        self.softwhite_proj.copy_(proj)
         self.centroids.copy_(centroids)
-        self.log_priors.copy_(log_priors)
+        self.balance_bias.copy_(balance_bias)
+        self.fit_stats = fit_stats
 
-    def _sinkhorn_balanced_centroids(
-        self, whitened: torch.Tensor, num_iters: int, sinkhorn_iters: int, tau: float
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Balanced spherical k-means over whitened turns ``[N, H]``: ``(centroids [M, H], log_priors [M])``."""
-        num_samples = whitened.shape[0]
-        # Deterministically initialize centroids from whitened representations
-        step = max(1, num_samples // self.total_banks)
-        init_indices = [(i * step) % num_samples for i in range(self.total_banks)]
-        centroids = whitened[init_indices].clone()
-        centroids = F.normalize(centroids, p=2, dim=-1)
+    def _softwhite_projection(self, centered: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        """The truncated power-whitening projection ``[eff_dim, hidden]`` of centered turns ``[N, hidden]`` and the
+        spectrum diagnostics of the fit. Each eigenvector's sign is fixed (largest component positive), so the same
+        turns give the same projection whatever sign the eigensolver returns."""
+        num_samples = centered.shape[0]
+        cov = (centered.t() @ centered) / float(max(1, num_samples - 1))
+        all_eigenvalues, all_eigenvectors = torch.linalg.eigh(cov)  # ascending
+        all_eigenvalues = all_eigenvalues.clamp(min=0.0)
+        eigenvalues = all_eigenvalues[-self.eff_dim :].flip(0)  # the eff_dim largest, descending
+        top_vecs = all_eigenvectors[:, -self.eff_dim :].flip(1)  # [hidden, eff_dim]
+        largest = top_vecs.abs().argmax(dim=0, keepdim=True)
+        top_vecs = top_vecs * torch.where(top_vecs.gather(0, largest) < 0, -1.0, 1.0)
 
-        target_col_sum = float(num_samples) / float(self.total_banks)
-        for _ in range(num_iters):
-            sim = torch.mm(whitened, centroids.t()) / max(tau, 1e-4)  # [N, M]
-            sim_max, _ = sim.max(dim=-1, keepdim=True)
-            p_matrix = torch.exp(sim - sim_max)
+        mean_eig = eigenvalues.mean().item()
+        eps_eff = max(self.eps, self.eps_rel * mean_eig)
+        scale = (eigenvalues + eps_eff).pow(-0.5 * self.softwhite_alpha)
+        proj = scale.unsqueeze(1) * top_vecs.t()  # [eff_dim, hidden]
 
-            # Sinkhorn balancing iterations
-            for _ in range(sinkhorn_iters):
-                row_sum = p_matrix.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-                p_matrix = p_matrix / row_sum
-                col_sum = p_matrix.sum(dim=0, keepdim=True).clamp(min=1e-8)
-                p_matrix = p_matrix * (target_col_sum / col_sum)
-
-            row_sum = p_matrix.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-            p_matrix = p_matrix / row_sum
-
-            # Update centroids with balanced soft assignments
-            new_centroids = torch.mm(p_matrix.t(), whitened)
-            centroids = F.normalize(new_centroids, p=2, dim=-1)
-
-        # Calibrate log-priors
-        empirical_counts = p_matrix.sum(dim=0).clamp(min=1e-6)
-        log_priors = torch.log(empirical_counts / empirical_counts.sum())
-        return centroids, log_priors
+        total_variance = float(all_eigenvalues.sum())
+        fit_stats = {
+            "eff_dim": float(self.eff_dim),
+            "eps_eff": float(eps_eff),
+            "pc1_variance_ratio": float(eigenvalues[0]) / total_variance if total_variance > 0.0 else 0.0,
+            "retained_variance_ratio": float(eigenvalues.sum()) / total_variance if total_variance > 0.0 else 0.0,
+        }
+        return proj, fit_stats
 
     def _disallowed_mask(self, allowed: list[int] | None) -> torch.Tensor | None:
         """``[total_banks]`` True for every bank outside the wave's ``allowed`` set; None routes over all banks."""
@@ -407,15 +561,15 @@ class Hyb13Router(nn.Module):
         return disallowed_mask
 
     def _route_pooled(self, pooled: torch.Tensor, disallowed_mask: torch.Tensor | None) -> torch.Tensor:
-        """The ``top_m`` banks of one pooled turn ``[hidden]``, sorted ascending: SoftWhite, then cosine scores plus
-        the calibrated log-priors. ``route_turns`` and ``route_pooled_turns`` share it, so both route bit-identically.
+        """The ``top_m`` banks of one pooled turn ``[hidden]``, sorted ascending: SoftWhite onto the unit sphere,
+        then cosine scores plus the balance bias. ``route_turns`` and ``route_pooled_turns`` share it, so both route
+        bit-identically.
         """
-        # SoftWhite centering and projection
-        centered = pooled - self.softwhite_mean
-        whitened = torch.matmul(self.softwhite_proj, centered)
+        # SoftWhite centering, projection and L2 normalization: the scores below are cosines in [-1, 1]
+        z = torch.matmul(self.softwhite_proj, pooled - self.softwhite_mean)
+        whitened = F.normalize(z, p=2, dim=-1)
 
-        # Cosine similarity + calibrated log-priors
-        scores = torch.matmul(self.centroids, whitened) + self.log_priors
+        scores = torch.matmul(self.centroids, whitened) + self.balance_bias
         if disallowed_mask is not None:
             scores = scores.masked_fill(disallowed_mask, float("-inf"))
 

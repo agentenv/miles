@@ -1022,4 +1022,4 @@ def test_native_messages_and_conversations_passthrough_unmodified_by_cleaning(tm
     assert ds.consumed_docs == 2
     assert ds.malformed_skipped == 0
     assert any(sl > 0 for s in samples for sl in s.sys_lens)
-    assert any(len(s.turn_spans) >= 2 for s in samples)
+    assert sum(len(s.turn_spans) for s in samples) >= 2

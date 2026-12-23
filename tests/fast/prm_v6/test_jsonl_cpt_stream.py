@@ -6,10 +6,12 @@ Kimi K3.1 alignment cases load the real tokenizer (``KIMI_K3_TOKENIZER``, defaul
 ``encoding_k3.py``) and skip when it is unavailable.
 """
 
+import dataclasses
 import json
 import os
 import random
 import sys
+import types
 
 import pytest
 import torch
@@ -17,11 +19,18 @@ import torch
 from miles.data.jsonl_cpt_stream import (
     JSONLCPTStreamDataset,
     Uint64HashSet,
+    build_doc_metadata_header,
     compute_doc_hash64,
+    group_causal_chat_turns,
     parse_jsonl_record,
     render_k3_chat_segments,
     resolve_jsonl_sources,
     split_k3_messages,
+)
+from miles_plugins.models.kimi_k3.prm_v6.runtime_context import (
+    PRMMicrobatchContext,
+    chunk_reroute_spans,
+    packed_sample_documents,
 )
 
 VOCAB = 163_840
@@ -117,7 +126,16 @@ def assert_samples_equal(a, b):
         for name in ("input_ids", "labels", "loss_mask", "position_ids", "cu_seqlens", "prm_active_mask"):
             tx, ty = getattr(x, name), getattr(y, name)
             assert tx.dtype == ty.dtype and torch.equal(tx, ty), name
-        for name in ("doc_boundaries", "turn_spans", "doc_hashes", "doc_indices", "sys_lens", "num_real_tokens"):
+        for name in (
+            "doc_boundaries",
+            "turn_spans",
+            "doc_hashes",
+            "doc_indices",
+            "sys_lens",
+            "num_real_tokens",
+            "carry_lens",
+            "doc_kinds",
+        ):
             assert getattr(x, name) == getattr(y, name), name
 
 
@@ -154,10 +172,19 @@ def test_messages_schema_system_tools_prefix_and_turn_spans(tmp_path):
     (s,) = list(ds)
 
     sys_len = k3_len(msgs[:1], tools)
-    assert s.sys_lens == [sys_len]
-    expected_spans = [(k3_len(msgs[:k], tools), k3_len(msgs[: k + 1], tools)) for k in range(1, len(msgs))]
+    assert s.sys_lens == [sys_len] and s.doc_kinds == ["chat"] and s.carry_lens == [0]
+    # one causal turn per (user -> assistant) pair, from the user message to the end of the response
+    expected_spans = [(k3_len(msgs[:k], tools), k3_len(msgs[: k + 2], tools)) for k in (1, 3)]
     assert s.turn_spans == expected_spans
     total = k3_len(msgs, tools) + 1
+    for (turn_start, turn_end), k in zip(expected_spans, (1, 3), strict=True):
+        response_start = k3_len(msgs[: k + 1], tools)
+        assert turn_start < response_start < turn_end
+        assert (s.loss_mask[turn_start:response_start] == 0).all()  # the user prompt is context only
+        assert (s.labels[turn_start:response_start] == -100).all()
+        assert (s.loss_mask[response_start:turn_end] == 1).all()  # incl. the response's closing boundary
+        assert torch.equal(s.labels[response_start:turn_end], s.input_ids[response_start + 1 : turn_end + 1])
+    assert (s.loss_mask[:sys_len] == 0).all() and s.loss_mask[total - 1].item() == 0.0
     assert s.doc_boundaries == [(0, total)]
     rendered = "".join(seg.text for seg in render_k3_chat_segments(msgs, tools))
     assert s.input_ids[: total - 1].tolist() == high_encode(rendered)
@@ -185,8 +212,12 @@ def test_conversations_schema_maps_roles(tmp_path):
     p = write_jsonl(tmp_path / "a.jsonl", [rec])
     (s,) = list(make_dataset(p, seq_len=1024))
     sys_len = k3_len(list(doc.messages[:1]))
-    assert s.sys_lens == [sys_len] and len(s.turn_spans) == 4
-    assert s.turn_spans[0][0] == sys_len
+    # (human -> function_call) and (observation -> gpt): the tool result is the second turn's prompt
+    turn_ends = [k3_len(list(doc.messages[:k])) for k in (3, 5)]
+    assert s.sys_lens == [sys_len] and s.turn_spans == [(sys_len, turn_ends[0]), (turn_ends[0], turn_ends[1])]
+    observation_end = k3_len(list(doc.messages[:4]))
+    assert (s.loss_mask[turn_ends[0] : observation_end] == 0).all()
+    assert (s.loss_mask[observation_end : turn_ends[1]] == 1).all()
     assert not s.prm_active_mask[:sys_len].any() and s.prm_active_mask[sys_len : s.turn_spans[-1][1]].all()
     # the observation resolves its tool name from the preceding function_call
     assert '<|open|>message role="tool" tool="x" index="1"<|sep|>O' in "".join(
@@ -246,8 +277,17 @@ def test_multi_doc_packing_boundaries_are_isolated(tmp_path):
         assert s.position_ids[st:en].tolist() == list(range(en - st))
         assert s.input_ids[en - 1].item() == EOS
         assert s.labels[en - 1].item() == -100 and s.loss_mask[en - 1].item() == 0.0
-        assert torch.equal(s.labels[st : en - 1], s.input_ids[st + 1 : en])
-        assert (s.loss_mask[st : en - 1] == 1.0).all()
+        supervised = s.loss_mask[st : en - 1] > 0
+        assert torch.equal(s.labels[st : en - 1][supervised], s.input_ids[st + 1 : en][supervised])
+        assert (s.labels[st : en - 1][~supervised] == -100).all()
+    assert s.doc_kinds == ["text", "chat", "text"]
+    for (st, en), kind in zip(s.doc_boundaries, s.doc_kinds, strict=True):
+        if kind == "text":  # plain text is supervised on every content token
+            assert (s.loss_mask[st : en - 1] == 1.0).all()
+    (chat_turn,) = s.turn_spans[1:-1]
+    chat_supervised = (s.loss_mask[s.doc_boundaries[1][0] : s.doc_boundaries[1][1]] > 0).nonzero().flatten()
+    assert chat_turn[0] < s.doc_boundaries[1][0] + int(chat_supervised[0]) < chat_turn[1]  # prompt, then response
+    assert s.doc_boundaries[1][0] + int(chat_supervised[-1]) == chat_turn[1] - 1
     real = cu[-1]
     assert (s.labels[real:] == -100).all() and (s.loss_mask[real:] == 0).all() and not s.prm_active_mask[real:].any()
     # [System + Tools] of the chat doc is PRM-OFF, at pack-global offsets
@@ -593,8 +633,9 @@ def test_native_k31_template_tokens_spans_and_prefix(tmp_path, kimi_tokenizer, c
     )
     assert s.sys_lens == [len(sys_ids)]
     assert not s.prm_active_mask[: len(sys_ids)].any() and s.prm_active_mask[len(sys_ids) : end].all()
-    # one turn per remaining message, each closed by <|end_of_msg|>; user-text literals stay plain
-    assert len(s.turn_spans) == len(messages) - lead_sys
+    # one turn per assistant message (with its user / tool prompt), closed by <|end_of_msg|>; literals stay plain
+    assert len(s.turn_spans) == sum(m["role"] == "assistant" for m in messages)
+    assert all(a_end == b_start for (_, a_end), (b_start, _) in zip(s.turn_spans, s.turn_spans[1:], strict=False))
     assert s.turn_spans[0][0] == len(sys_ids) and s.turn_spans[-1][1] == end - 1
     assert all(ids[e - 1] == K3_END_OF_MSG_ID for _, e in s.turn_spans)
     rendered_msgs = len(messages) + bool(tools) + bool(kw.get("thinking_effort") and kw.get("thinking", True))
@@ -647,7 +688,10 @@ def test_generic_jinja_template_incremental_spans(tmp_path):
     (s,) = list(ds)
     render = lambda k: tok.apply_chat_template(rec["messages"][:k], tools=rec["tools"])  # noqa: E731
     assert s.sys_lens == [len(render(1))]
-    assert s.turn_spans == [(len(render(k)), len(render(k + 1))) for k in range(1, len(rec["messages"]))]
+    assert s.turn_spans == [(len(render(k)), len(render(k + 2))) for k in (1, 3)]
+    for k in (1, 3):  # user prompt unsupervised, assistant response supervised
+        assert (s.loss_mask[len(render(k)) : len(render(k + 1))] == 0).all()
+        assert (s.loss_mask[len(render(k + 1)) : len(render(k + 2))] == 1).all()
     assert s.input_ids[: len(render(len(rec["messages"])))].tolist() == high_encode(render(len(rec["messages"])))
 
 
@@ -666,3 +710,274 @@ def test_sharegpt_and_openai_copies_dedup_to_same_hash():
     sharegpt = {"conversations": [{"from": "human", "value": "hi"}, {"from": "gpt", "value": "yo"}]}
     openai = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
     assert compute_doc_hash64(parse_jsonl_record(sharegpt)) == compute_doc_hash64(parse_jsonl_record(openai))
+
+
+# --------------------------------------------------------------------------- #
+# Causal chat turns: prompt -> response binding, loss_mask and Stage-1 anchors
+# --------------------------------------------------------------------------- #
+
+
+def test_group_causal_chat_turns():
+    group = group_causal_chat_turns
+    assert group([("user", 3), ("assistant", 4), ("user", 2), ("tool", 1), ("assistant", 5)], start=10) == (
+        [(10, 17), (17, 25)],
+        [(13, 17), (20, 25)],
+    )
+    # consecutive assistant messages are one turn; a leading assistant message has no prompt
+    assert group([("assistant", 2), ("assistant", 3), ("user", 1), ("assistant", 1)], start=0) == (
+        [(0, 5), (5, 7)],
+        [(0, 5), (6, 7)],
+    )
+    # trailing user / tool messages have no response: no turn; a mid-conversation system message is prompt
+    assert group([("user", 2), ("system", 3), ("assistant", 1), ("user", 4), ("tool", 2)], start=1) == (
+        [(1, 7)],
+        [(6, 7)],
+    )
+    assert group([("user", 2), ("assistant", 0)], start=0) == ([], [])
+    assert group([], start=5) == ([], [])
+
+
+def _chat_layout(msgs, tools=None):
+    """Token offset after each message of the built-in K3 render under ``high_encode``."""
+    return [k3_len(msgs[:k], tools) for k in range(len(msgs) + 1)]
+
+
+def test_multi_turn_chat_anchors_end_at_the_response_start(tmp_path):
+    msgs = [
+        {"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "What is the capital of France? " + "context " * 30},
+        {"role": "assistant", "content": "Paris."},
+        {"role": "user", "content": "hi"},  # a short follow-up
+        {"role": "assistant", "content": "ok"},
+    ]
+    (s,) = list(make_dataset(write_jsonl(tmp_path / "a.jsonl", [{"messages": msgs}]), seq_len=2048))
+    ends = _chat_layout(msgs)
+    sys_len, total = ends[1], ends[-1] + 1
+    offsets, spans, sys_lens = packed_sample_documents(s)
+    assert offsets == [0, total, 2048] and sys_lens == [sys_len, 2048 - total]
+    # (turn_start, turn_end, anchor_end): the anchor is the user prompt, the whole response is PRM-active
+    assert spans == [[(ends[1], ends[3], ends[2]), (ends[3], ends[5], ends[4])], []]
+    for turn_start, turn_end, anchor_end in spans[0]:
+        assert anchor_end - turn_start > 30  # even "hi" anchors on its whole rendered user message, not 1 token
+        assert (s.loss_mask[turn_start:anchor_end] == 0).all() and (s.loss_mask[anchor_end:turn_end] == 1).all()
+        assert s.prm_active_mask[turn_start:turn_end].all()
+    assert s.loss_mask.sum().item() == (ends[3] - ends[2]) + (ends[5] - ends[4])
+
+
+def test_trailing_prompt_without_response_is_unsupervised_and_has_no_turn(tmp_path):
+    msgs = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "never answered"},
+    ]
+    (s,) = list(make_dataset(write_jsonl(tmp_path / "a.jsonl", [{"messages": msgs}]), seq_len=1024))
+    ends = _chat_layout(msgs)
+    assert s.sys_lens == [0] and s.turn_spans == [(0, ends[2])]
+    assert (s.loss_mask[ends[2] :] == 0).all() and (s.labels[ends[2] :] == -100).all()
+    # the response's last position still predicts the token after it
+    assert s.loss_mask[ends[2] - 1].item() == 1.0 and s.labels[ends[2] - 1].item() == s.input_ids[ends[2]].item()
+    _, spans, _ = packed_sample_documents(s)
+    assert spans[0] == [(0, ends[2], ends[1])]
+
+    only_prompt = write_jsonl(tmp_path / "b.jsonl", [{"messages": msgs[2:]}])
+    (s,) = list(make_dataset(only_prompt, seq_len=1024))
+    assert s.turn_spans == [] and s.loss_mask.sum().item() == 0
+    assert packed_sample_documents(s)[1][0] == []
+
+
+def test_assistant_without_prompt_keeps_the_cpt_window_anchor(tmp_path):
+    msgs = [{"role": "system", "content": "s"}, {"role": "assistant", "content": "monologue " * 40}]
+    (s,) = list(make_dataset(write_jsonl(tmp_path / "a.jsonl", [{"messages": msgs}]), seq_len=2048))
+    ends = _chat_layout(msgs)
+    assert s.turn_spans == [(ends[1], ends[2])]
+    ((turn_start, turn_end, anchor_end),) = packed_sample_documents(s)[1][0]
+    assert anchor_end == turn_start + min(256, (turn_end - turn_start) // 8)
+
+
+def _long_chat_record():
+    msgs = [{"role": "system", "content": "sys prompt"}]
+    for t in range(3):
+        msgs.append({"role": "user", "content": f"question {t} " + "q" * (5 + 30 * t)})
+        msgs.append({"role": "assistant", "content": f"answer {t} " + "a" * (90 - 40 * t)})
+    msgs.append({"role": "user", "content": "left hanging"})
+    return {"messages": msgs}
+
+
+@pytest.mark.parametrize("carry", [0, 8])
+def test_chat_cut_by_seq_len_trains_every_response_token_once_with_causal_anchors(tmp_path, carry):
+    p = write_jsonl(tmp_path / "a.jsonl", [_long_chat_record()])
+    (ref,) = list(make_dataset(p, seq_len=4096))
+    samples = list(make_dataset(p, seq_len=64, carry_prev_anchor_tokens=carry))
+    assert len(samples) > 6
+    new_tokens, supervised_inputs, supervised_labels = [], [], []
+    for i, s in enumerate(samples):
+        (c,) = s.carry_lens
+        assert c == (carry if i else 0)
+        n = s.num_real_tokens
+        seg = s.input_ids[:n].tolist()
+        assert seg[:c] == new_tokens[len(new_tokens) - c :] if c else True
+        assert (s.loss_mask[:c] == 0).all() and (s.labels[:c] == -100).all() and not s.prm_active_mask[:c].any()
+        keep = s.loss_mask[:n] > 0
+        supervised_inputs += s.input_ids[:n][keep].tolist()
+        supervised_labels += s.labels[:n][keep].tolist()
+        new_tokens += seg[c:]
+
+        offsets, spans, sys_lens = packed_sample_documents(s)  # a cut turn never breaks the anchor contract
+        for turn_start, turn_end, anchor_end in spans[0]:
+            content_start = max(turn_start, sys_lens[0])
+            assert turn_start <= anchor_end <= turn_end
+            if anchor_end == turn_end:  # nothing active: no supervised token after the context, or a 1-token piece
+                assert s.loss_mask[content_start:turn_end].sum().item() == 0 or turn_end - content_start <= 1
+                continue
+            if s.loss_mask[content_start].item() == 0:  # prompt (or carried context) -> first supervised token
+                assert (s.loss_mask[content_start:anchor_end] == 0).all() and s.loss_mask[anchor_end].item() == 1
+                assert anchor_end >= c
+            else:  # a response cut mid-way without carried context: the leading-window anchor
+                assert c == 0 and anchor_end == content_start + min(256, max(1, (turn_end - content_start) // 8))
+    real = ref.num_real_tokens
+    assert new_tokens == ref.input_ids[:real].tolist()
+    ref_keep = ref.loss_mask[:real] > 0
+    assert supervised_inputs == ref.input_ids[:real][ref_keep].tolist()
+    assert supervised_labels == ref.labels[:real][ref_keep].tolist()
+
+
+# --------------------------------------------------------------------------- #
+# Plain-text anchors: metadata header, carried context, chunk re-routing
+# --------------------------------------------------------------------------- #
+
+
+def test_carry_prev_anchor_tokens_on_a_long_text_document(tmp_path):
+    text = "".join(chr(0x4E00 + i) for i in range(50))
+    doc = high_encode(text) + [EOS]
+    p = write_jsonl(tmp_path / "a.jsonl", [{"text": text}])
+    ds = make_dataset(p, seq_len=16, carry_prev_anchor_tokens=4)
+    samples = list(ds)
+    # [0:16], then 4 carried + 12 new: [12:28], [24:40], [36:51]
+    assert [s.num_real_tokens for s in samples] == [16, 16, 16, 15]
+    assert [s.carry_lens for s in samples] == [[0], [4], [4], [4]]
+    assert [s.input_ids[: s.num_real_tokens].tolist() for s in samples] == [doc[0:16], doc[12:28], doc[24:40], doc[36:51]]
+    assert ds.consumed_tokens == len(doc) and ds.consumed_docs == 1
+    for s, start in zip(samples[1:], (12, 24, 36), strict=True):
+        n = s.num_real_tokens
+        assert s.position_ids[:n].tolist() == list(range(n))
+        assert (s.loss_mask[:4] == 0).all() and (s.labels[:4] == -100).all() and not s.prm_active_mask[:4].any()
+        assert s.prm_active_mask[4:n].all()
+        last_supervised = n if start + n < len(doc) else n - 1  # the final EOS predicts nothing
+        assert (s.loss_mask[4:last_supervised] == 1).all() and (s.loss_mask[last_supervised:] == 0).all()
+        assert s.labels[4:last_supervised].tolist() == doc[start + 5 : start + last_supervised + 1]
+    # the first new token of a continuation is the anchor end: routed from the 4 carried tokens, all new tokens active
+    assert packed_sample_documents(samples[0]) == ([0, 16], [[(0, 16, 2)]], [0])
+    assert packed_sample_documents(samples[1]) == ([0, 16], [[(0, 16, 4)]], [0])
+    assert packed_sample_documents(samples[3]) == ([0, 15, 16], [[(0, 14, 4)], []], [0, 1])
+    # without the option a continuation falls back to the short leading window of its own tokens
+    plain = list(make_dataset(p, seq_len=16))
+    assert plain[1].carry_lens == [0] and packed_sample_documents(plain[1])[1] == [[(0, 16, 2)]]
+
+
+def test_carry_prev_anchor_tokens_resume_and_config(tmp_path):
+    paths = mixed_corpus(tmp_path)
+    kw = dict(seq_len=48, carry_prev_anchor_tokens=12)
+    continuous = list(make_dataset(paths, **kw))
+    assert any(c for s in continuous for c in s.carry_lens)
+    assert all(c == 0 for s in continuous for c in s.carry_lens[1:])  # only a sample's first segment continues
+    saw_pending = False
+    for cut in range(1, len(continuous)):
+        ds = make_dataset(paths, **kw)
+        it = iter(ds)
+        head = [next(it) for _ in range(cut)]
+        state = json.loads(json.dumps(ds.state_dict()))
+        saw_pending |= state["pending"] is not None
+        assert state["consumed_tokens"] == sum(s.num_real_tokens - sum(s.carry_lens) for s in head)
+        resumed = make_dataset(paths, **kw)
+        resumed.load_state_dict(state)
+        assert_samples_equal(head + list(resumed), continuous)
+    assert saw_pending
+    assert state["config"]["carry_prev_anchor_tokens"] == 12
+    with pytest.raises(ValueError, match="config mismatch"):
+        make_dataset(paths, seq_len=48).load_state_dict(state)
+    # the options are absent from a default cursor, so one saved before they existed still loads
+    default = make_dataset(paths, seq_len=48)
+    next(iter(default))
+    legacy_state = default.state_dict()
+    assert not {"carry_prev_anchor_tokens", "prepend_doc_metadata_header"} & set(legacy_state["config"])
+    with pytest.raises(ValueError, match="config mismatch"):
+        make_dataset(paths, **kw).load_state_dict(legacy_state)
+    for bad in (-1, 48, 100):
+        with pytest.raises(ValueError, match="carry_prev_anchor_tokens"):
+            make_dataset(paths, seq_len=48, carry_prev_anchor_tokens=bad)
+
+
+def test_prepend_doc_metadata_header(tmp_path):
+    assert build_doc_metadata_header({"text": "x"}) == ""
+    assert build_doc_metadata_header({"title": True, "path": ["a"], "source": "  "}) == ""
+    rec = {"text": "body text", "title": "My \n Book", "metadata": {"path": "a/b.md", "repo": 5, "title": "nested"}}
+    header = build_doc_metadata_header(rec)
+    assert header == "title: My Book | repo: 5 | path: a/b.md\n"
+    assert build_doc_metadata_header({"source": "s" * 500}) == "source: " + "s" * 200 + "\n"
+
+    chat = dict(chat_record(2, turns=1), title="ignored for chat")
+    p = write_jsonl(tmp_path / "a.jsonl", [rec, {"text": "no metadata"}, chat])
+    (plain,) = list(make_dataset(p, seq_len=1024))
+    (s,) = list(make_dataset(p, seq_len=1024, prepend_doc_metadata_header=True))
+    n = len(header) + len("body text")
+    assert s.input_ids[: n + 1].tolist() == high_encode(header) + high_encode("body text") + [EOS]
+    assert s.turn_spans[0] == (0, n) and (s.loss_mask[:n] == 1).all()  # the header is ordinary content
+    assert s.doc_hashes == plain.doc_hashes  # dedup ignores the header
+    assert plain.input_ids[:10].tolist() == high_encode("body text") + [EOS]
+    # documents without metadata, and chat documents, are unchanged
+    shift = len(header)
+    rest = plain.num_real_tokens - plain.doc_boundaries[0][1]
+    assert s.num_real_tokens == plain.num_real_tokens + shift
+    assert torch.equal(s.input_ids[n + 1 : n + 1 + rest], plain.input_ids[10 : 10 + rest])
+    assert torch.equal(s.loss_mask[n + 1 : n + 1 + rest], plain.loss_mask[10 : 10 + rest])
+
+    state_ds = make_dataset(p, seq_len=1024, prepend_doc_metadata_header=True)
+    assert state_ds.state_dict()["config"]["prepend_doc_metadata_header"] is True
+
+
+def test_chunk_reroute_spans():
+    assert chunk_reroute_spans(0, 100, 10, 0) == [(0, 100, 10)]
+    assert chunk_reroute_spans(0, 40, 10, 30) == [(0, 40, 10)]  # the active part fits one chunk
+    assert chunk_reroute_spans(0, 41, 10, 30) == [(0, 40, 10), (0, 41, 40)]
+    assert chunk_reroute_spans(5, 100, 10, 30) == [(5, 40, 10), (5, 70, 40), (5, 100, 70)]
+    assert chunk_reroute_spans(5, 100, 100, 30) == [(5, 100, 100)]  # nothing active
+
+
+def test_chunk_reroute_tokens_splits_long_text_turns_only(tmp_path):
+    text = "".join(chr(0x4E00 + i) for i in range(100))
+    p = write_jsonl(tmp_path / "a.jsonl", [{"text": text}, _long_chat_record()])
+    (s,) = list(make_dataset(p, seq_len=4096))
+    assert s.doc_kinds == ["text", "chat"]
+    offsets, base, sys_lens = packed_sample_documents(s)
+    assert base[0] == [(0, 100, 12)]  # the leading window: min(256, 100 // 8)
+    chunk_offsets, chunked, chunk_sys_lens = packed_sample_documents(s, chunk_reroute_tokens=32)
+    assert (chunk_offsets, chunk_sys_lens) == (offsets, sys_lens)
+    # each chunk is routed from the content before it and activates only itself; the chunks tile [12, 100)
+    assert chunked[0] == [(0, 44, 12), (0, 76, 44), (0, 100, 76)]
+    assert [anchor for _, _, anchor in chunked[0]][1:] == [end for _, end, _ in chunked[0]][:-1]
+    assert chunked[1:] == base[1:]  # a chat turn keeps its one per-turn route
+    assert any(end - anchor > 32 for _, end, anchor in base[1])  # ... even with a response longer than a chunk
+    assert packed_sample_documents(s, chunk_reroute_tokens=4096) == (offsets, base, sys_lens)
+
+    config = types.SimpleNamespace(
+        prm_mount_layers=[4], prm_router_layer_idx=2, prm_cutoff_layer_idx=None, prm_active_banks=None
+    )
+    ctx = PRMMicrobatchContext.from_packed_sample(config, s, stage1_router=object(), chunk_reroute_tokens=32)
+    assert ctx.turn_spans == chunked
+    assert PRMMicrobatchContext.from_packed_sample(config, s, stage1_router=object()).turn_spans == base
+
+    with pytest.raises(ValueError, match="doc_kinds"):
+        packed_sample_documents(dataclasses.replace(s, doc_kinds=[]), chunk_reroute_tokens=32)
+    with pytest.raises(ValueError, match="chunk_reroute_tokens"):
+        packed_sample_documents(s, chunk_reroute_tokens=-1)
+    assert packed_sample_documents(dataclasses.replace(s, doc_kinds=[])) == (offsets, base, sys_lens)
+
+
+def test_chunk_reroute_with_carried_context_on_a_continued_text(tmp_path):
+    text = "".join(chr(0x4E00 + i) for i in range(200))
+    p = write_jsonl(tmp_path / "a.jsonl", [{"text": text}])
+    samples = list(make_dataset(p, seq_len=64, carry_prev_anchor_tokens=16))
+    second = samples[1]
+    assert second.carry_lens == [16] and second.num_real_tokens == 64
+    # carried context anchors the first chunk; later chunks pool what the model has read of this sample
+    assert packed_sample_documents(second, chunk_reroute_tokens=20)[1] == [[(0, 36, 16), (0, 56, 36), (0, 64, 56)]]

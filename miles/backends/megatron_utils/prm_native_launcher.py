@@ -26,6 +26,16 @@ Process control is exact-PID only; name-pattern matching (``pkill`` / ``pgrep`` 
 
 Unsafe trainer defaults (see :mod:`miles.backends.megatron_utils.prm_launch_guards`) are refused at render
 time, for ``dry-run`` and ``launch`` alike, before anything reaches a node.
+
+Stage gates: ``--stage1-attestation`` / ``--stage2-attestation`` name the attestations yeto's gates signed; each
+is verified (HMAC with ``$YETO_PRM_ATTESTATION_HMAC_KEY``, PASS, fields) and the Stage 1 one supplies the
+``--opd-kl-mode`` every trainer gets. A production launch without both is not ready unless
+``--allow-missing-stage-attestation`` waives it, which is logged as ``PRM_STAGE_ATTESTATION_WAIVED``.
+
+Exit code: a first failure with one of the trainer's gate codes (OPD gate 5, long-context gate 6) is returned
+as that code, any other failure as 1. ``torchrun`` itself reports a failed worker as 1, so the gate codes arrive
+only through a wrapper that preserves the trainer's; the wave's ``opd_kl_report.json`` (``opd_passed``) is the
+record either way.
 """
 
 from __future__ import annotations
@@ -47,6 +57,7 @@ from typing import Any
 from miles.backends.megatron_utils.prm_launch_guards import (
     KDA_BLOCK_FP8_ENV,
     REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV,
+    TRAINER_GATE_EXIT_CODES,
     ProductionLaunchFacts,
     is_production_launch,
     production_launch_problems,
@@ -288,6 +299,8 @@ class PRMNativeLauncher:
             "--tp-size", str(topo.tp),
             "--opd-kl-report-path", self.opd_kl_report_path(wave.wave_id),
             "--metrics-jsonl", run_tag_of(cfg, wave.wave_id, phase),
+            "--lr-pre-attn", repr(float(cfg.lr_pre_attn)),
+            "--opd-kl-mode", cfg.opd_kl_mode,
         ]  # fmt: skip
         if wave.active_banks:
             args += ["--prm-active-banks", ",".join(str(b) for b in sorted({int(b) for b in wave.active_banks}))]
@@ -422,6 +435,12 @@ class PRMNativeLauncher:
             )
         if not cfg.hf_checkpoint:
             problems.append("no --hf-checkpoint: set launcher.hf_checkpoint or bootstrap.weights.local_dir")
+        unverified = cfg.unverified_stage_attestations
+        if unverified and self._is_production(specs) and not cfg.allow_missing_stage_attestation:
+            problems.append(
+                f"no verified attestation for {unverified}: pass --stage1-attestation / --stage2-attestation, or "
+                "waive the gate on record with --allow-missing-stage-attestation"
+            )
         for spec in specs:
             missing = [k for k in REQUIRED_NODE_ENV_KEYS if not spec.env.get(k)]
             if missing:
@@ -439,6 +458,32 @@ class PRMNativeLauncher:
             )
         return problems
 
+    @staticmethod
+    def _is_production(specs: Sequence[NodeLaunchSpec]) -> bool:
+        """Whether the rendered trainer is a production run (not a smoke test or a Stage 2 benchmark)."""
+        if not specs:
+            return False
+        args, _ = trainer_guard_parser().parse_known_args(specs[0].trainer_argv)
+        return is_production_launch(
+            synthetic_smoke=args.synthetic_smoke,
+            random_init_for_smoke=args.random_init_for_smoke,
+            stage2_benchmark_steps=args.stage2_benchmark_steps,
+        )
+
+    def stage_attestation_waiver(self, specs: Sequence[NodeLaunchSpec]) -> dict[str, Any] | None:
+        """The audit record of a production launch that goes ahead without a verified attestation, else None."""
+        cfg = self.config
+        unverified = cfg.unverified_stage_attestations
+        if not (unverified and cfg.allow_missing_stage_attestation and self._is_production(specs)):
+            return None
+        return {
+            "waived_by": "--allow-missing-stage-attestation",
+            "unverified": unverified,
+            "run_tag": specs[0].run_tag,
+            "opd_kl_mode": cfg.opd_kl_mode,
+            "hosts": len(cfg.hosts),
+        }
+
     def selfcheck_table(self) -> list[str]:
         topo, cfg = self.topology, self.config
         rows = [
@@ -450,6 +495,9 @@ class PRMNativeLauncher:
             f"checkpoint    : every {cfg.checkpoint_interval} steps under {cfg.checkpoint_root}",
             f"export        : {cfg.export_root}; sealed {cfg.sealed_sha256_path} + {cfg.sealed_dense_state_path}",
             f"torchrun      : {cfg.torchrun_bin}",
+            f"stage gates   : {cfg.stage_attestation_status}"
+            f"{' (missing ones WAIVED)' if cfg.allow_missing_stage_attestation else ''}; "
+            f"opd_kl_mode={cfg.opd_kl_mode} lr_pre_attn={cfg.lr_pre_attn!r}",
         ]
         unresolved = [h for h in cfg.hosts if not cfg.node_hca(h)]
         rows.append(f"NCCL_IB_HCA   : per node ({len(unresolved)} unresolved of {len(cfg.hosts)})")
@@ -534,6 +582,10 @@ class PRMNativeLauncher:
         for row in self.selfcheck_table():
             self._echo(f"[prm-v6 selfcheck] {row}")
         self._check_ready(specs)
+        waiver = self.stage_attestation_waiver(specs)
+        if waiver is not None:
+            logger.warning("PRM_STAGE_ATTESTATION_WAIVED %s", json.dumps(waiver))
+            self._echo(f"[launch] stage attestation gate WAIVED: {json.dumps(waiver)}")
         if self.config.precompile_sparse_adamw:
             self._precompile()
         started = time.time()
@@ -638,6 +690,13 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--torchrun-bin", help="torchrun or a wrapper such as /opt/prm/bin/torchrun-docker.")
     parser.add_argument("--socket-ifname", help="Sets NCCL_SOCKET_IFNAME and GLOO_SOCKET_IFNAME on every node.")
     parser.add_argument("--pythonpath", help="Sets PYTHONPATH on every node (must start with miles_root).")
+    parser.add_argument("--stage1-attestation", help="Stage 1 MoE-gate attestation; verified, supplies --opd-kl-mode.")
+    parser.add_argument("--stage2-attestation", help="Stage 2 calibration attestation; verified.")
+    parser.add_argument(
+        "--allow-missing-stage-attestation",
+        action="store_true",
+        help="Launch production without both attestations; the waiver is logged for audit.",
+    )
     parser.add_argument("--dry-run", action="store_true", help="With launch: render and validate only.")
     parser.add_argument("--json", action="store_true", help="dry-run: print the rendered nodes as JSON.")
     return parser
@@ -661,6 +720,12 @@ def config_from_cli(args: argparse.Namespace, plan: Mapping[str, Any]) -> PRMLau
         overrides["extra_env"] = extra_env
     if args.hca_map:
         overrides["nccl_ib_hca_per_node"] = load_hca_map(args.hca_map)
+    if args.stage1_attestation:
+        overrides["stage1_attestation_path"] = args.stage1_attestation
+    if args.stage2_attestation:
+        overrides["stage2_attestation_path"] = args.stage2_attestation
+    if args.allow_missing_stage_attestation:
+        overrides["allow_missing_stage_attestation"] = True
     return PRMLaunchConfig.from_plan(
         plan, hosts=hosts, preflight_report_path=args.preflight_report, overrides=overrides
     )
@@ -668,8 +733,15 @@ def config_from_cli(args: argparse.Namespace, plan: Mapping[str, Any]) -> PRMLau
 
 def _print_dry_run(launcher: PRMNativeLauncher, specs: Sequence[NodeLaunchSpec], as_json: bool) -> None:
     readiness = launcher.readiness_problems(specs)
+    waiver = launcher.stage_attestation_waiver(specs)
     if as_json:
-        print(json.dumps({"nodes": [s.to_dict() for s in specs], "readiness_problems": readiness}, indent=2))
+        doc = {
+            "nodes": [s.to_dict() for s in specs],
+            "readiness_problems": readiness,
+            "stage_attestations": dict(launcher.config.stage_attestation_status),
+            "stage_attestation_waiver": waiver,
+        }
+        print(json.dumps(doc, indent=2))
         return
     for row in launcher.selfcheck_table():
         print(f"[prm-v6 selfcheck] {row}")
@@ -679,6 +751,8 @@ def _print_dry_run(launcher: PRMNativeLauncher, specs: Sequence[NodeLaunchSpec],
         print(f"[dry-run]   torchrun: {shlex.join(spec.torchrun_argv)}")
         print(f"[dry-run]   ssh: {shlex.join(spec.ssh_argv)}")
     print("[dry-run] production guards: PASS")
+    if waiver is not None:
+        print(f"[dry-run] stage attestation gate WAIVED: {json.dumps(waiver)}")
     for problem in readiness:
         print(f"[dry-run] launch readiness: BLOCKED: {problem}")
     if not readiness:
@@ -724,6 +798,9 @@ def main(argv: Sequence[str] | None = None, *, launcher_kwargs: Mapping[str, Any
     if outcome.first_failure:
         host, rank, rc = outcome.first_failure
         print(f"launch FAILED: first failure node_rank={rank} host={host} rc={rc}; tore down {outcome.torn_down}")
+        if rc in TRAINER_GATE_EXIT_CODES:  # the trainer's own verdict: hand it to the caller unchanged
+            print(f"trainer gate exit code {rc}: {TRAINER_GATE_EXIT_CODES[rc]}", file=sys.stderr)
+            return rc
         return 1
     print(f"launch complete: {len(outcome.returncodes)} nodes exited 0 in {outcome.elapsed_s:.0f}s")
     return 0

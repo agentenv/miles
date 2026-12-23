@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from miles.backends.megatron_utils import prm_launch_guards as launch_guards
+from miles.backends.megatron_utils import prm_native_plan as plan_mod
 from miles.backends.megatron_utils import prm_native_preflight as pf
 from miles.backends.megatron_utils import prm_native_preflight_host_stack as stack
 from miles.backends.megatron_utils import prm_native_preflight_probe as pp
@@ -293,8 +295,20 @@ def stack_failures(rep: pf.NodePreflightReport) -> list[str]:
 # ----------------------------------------------------------------------------- module hygiene
 
 
+# The standard-library-only siblings a preflight module may import: each other, the launcher's plan module (for
+# the topology) and the launch guards the plan module itself imports.
+STDLIB_ONLY_SIBLINGS = (
+    "miles.backends.megatron_utils.prm_native_preflight",
+    "miles.backends.megatron_utils.prm_native_plan",
+    "miles.backends.megatron_utils.prm_launch_guards",
+)
+# The one optional torch import: the probe asks the trainer's own estimator for the host optimizer bill when
+# torch is there and falls back to its standard-library mirror when it is not.
+OPTIONAL_TORCH_IMPORT = "miles_plugins.models.kimi_k3.prm_v6.sharding"
+
+
 def test_modules_import_only_the_standard_library_and_never_yeto():
-    for module in (pf, pp, stack):
+    for module in (pf, pp, stack, plan_mod, launch_guards):
         tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
         roots = set()
         for node in ast.walk(tree):
@@ -302,11 +316,91 @@ def test_modules_import_only_the_standard_library_and_never_yeto():
                 roots |= {a.name.split(".")[0] for a in node.names}
             elif isinstance(node, ast.ImportFrom):
                 roots.add((node.module or "").split(".")[0])
-                if node.module and node.module.startswith("miles"):
-                    assert node.module.startswith("miles.backends.megatron_utils.prm_native_preflight")
+                if node.module and node.module.startswith("miles_plugins"):
+                    assert module is pp and node.module == OPTIONAL_TORCH_IMPORT
+                    assert node not in tree.body  # lazy, inside the function that tolerates its absence
+                elif node.module and node.module.startswith("miles"):
+                    assert node.module.startswith(STDLIB_ONLY_SIBLINGS)
         assert "yeto" not in roots
-        # yaml: lazy, YAML snapshot only; miles: the sibling preflight modules checked above
-        assert roots - {"__future__", "yaml", "miles"} <= set(sys.stdlib_module_names), module.__name__
+        # yaml: lazy, YAML snapshot only; miles / miles_plugins: the modules checked above
+        allowed = {"__future__", "yaml", "miles", "miles_plugins"}
+        assert roots - allowed <= set(sys.stdlib_module_names), module.__name__
+
+
+# ----------------------------------------------------------------------------- host optimizer memory bill
+
+TB = 10**12
+PRODUCTION_LAYOUT = dict(banks_per_node=16, slots_per_bank=194 * 194, hidden_size=7168, num_mount_layers=16)
+
+
+def test_host_memory_floor_matches_the_six_edp_zero1_host_optimizer_bill():
+    """The memory a node needs is billed under the ownership the trainer really uses. 24 x 8 with EDP ZeRO-1
+    keeps 0.28 TB of optimizer state per node; billed as if every replica held every row it is 1.66 TB, which
+    the 1536 GiB floor would have let through and the node could not have held."""
+    bill = pp.host_optimizer_bill(24)
+    assert (bill["ep"], bill["edp"], bill["edp_world_size"], bill["zero1"]) == (32, 6, 6, True)
+    assert bill["host_optimizer_bytes"] == 276_409_098_240 and round(bill["host_optimizer_bytes"] / TB, 2) == 0.28
+    assert bill["required_host_memory_gib"] == bill["host_optimizer_gib"] + pp.HOST_MEMORY_HEADROOM_GIB
+    assert bill["required_host_memory_gib"] < pp.MIN_HOST_MEMORY_GIB == 1536.0  # the floor covers the real need
+
+    unsharded = pp.host_optimizer_bill(24, zero1=False)
+    assert unsharded["host_optimizer_bytes"] == 1_657_573_744_640 and unsharded["edp_world_size"] == 1
+    assert unsharded["host_optimizer_gib"] > pp.MIN_HOST_MEMORY_GIB  # the inversion ZeRO-1 removes
+    assert unsharded["host_optimizer_bytes"] / bill["host_optimizer_bytes"] == pytest.approx(6.0, rel=1e-3)
+
+    # 8 x 8: EP 32, EDP 2, half of every table per node
+    assert pp.host_optimizer_bill(8)["host_optimizer_bytes"] == 828_874_956_800
+    assert pp.host_optimizer_bill(8)["edp_world_size"] == 2
+    # 4 x 8: one replica, nothing to share
+    assert pp.host_optimizer_bill(4)["host_optimizer_bytes"] == unsharded["host_optimizer_bytes"]
+    # one node holds every bank and both of its EDP replicas
+    assert pp.host_optimizer_bill(1)["edp"] == 2
+    assert pp.host_optimizer_bill(1)["host_optimizer_bytes"] == pytest.approx(4 * 1_657_573_744_640, rel=1e-3)
+    assert pp.host_optimizer_bill(1, 7) is None  # no PRM-V6 topology for this shape
+
+
+def test_host_optimizer_bill_is_the_trainers_own_estimate():
+    """The standard-library mirror a torch-less head node uses gives the integers of
+    ``sharding.estimate_host_optimizer_bytes``, the rule HostSparseAdamW allocates by."""
+    sharding = pytest.importorskip("miles_plugins.models.kimi_k3.prm_v6.sharding")
+    layouts = [
+        dict(PRODUCTION_LAYOUT, edp_world_size=edp_world_size, stripe_width=8) for edp_world_size in (1, 2, 6)
+    ] + [
+        # ownership ranges that do not divide the shard evenly
+        dict(banks_per_node=3, slots_per_bank=37, hidden_size=20, num_mount_layers=2, edp_world_size=6, stripe_width=4),
+        dict(banks_per_node=5, slots_per_bank=101, hidden_size=8, num_mount_layers=3, edp_world_size=4, stripe_width=1),
+        dict(banks_per_node=1, slots_per_bank=7, hidden_size=4, num_mount_layers=1, edp_world_size=5, stripe_width=8),
+    ]
+    for layout in layouts:
+        owner = sharding.estimate_host_optimizer_bytes(**layout)
+        assert pp._estimate_host_optimizer_bytes_stdlib(**layout) == owner, layout
+        assert pp.estimate_host_optimizer_bytes(**layout) == owner, layout
+    six_edp = dict(PRODUCTION_LAYOUT, edp_world_size=6, stripe_width=8)
+    assert pp.host_optimizer_bill(24)["host_optimizer_bytes"] == sharding.estimate_host_optimizer_bytes(**six_edp)
+
+
+def test_probe_records_carry_the_bill_and_a_production_node_that_cannot_hold_it_fails():
+    _, records = probe(cluster(24))
+    for record in records:
+        assert record["host_optimizer_bill"]["enforced"] is True and record["host_optimizer_bill"]["edp"] == 6
+        assert record["host_optimizer_bill"]["host_optimizer_bytes"] == 276_409_098_240
+        assert not any("HostSparseAdamW" in failure for failure in record["probe_failures"])
+    assert evaluate(cluster(24), expected_nodes=24).passed
+
+    nodes = [{"name": f"b200-{i:02d}", "cgroup_memory_max_gib": 2560.0, "probe_failures": []} for i in range(1, 25)]
+    nodes[4]["cgroup_memory_max_gib"] = 400.0  # below 257 GiB of optimizer state + 256 GiB headroom
+    nodes[9].pop("probe_failures")  # an unreachable node's record may lack the list
+    pp.annotate_host_memory_bill(nodes)
+    assert nodes[4]["probe_failures"] == [
+        "Node b200-05: host memory 400.0 GiB cannot hold the HostSparseAdamW state of EDP=6 ZeRO-1 (257.4 GiB) plus "
+        "256 GiB headroom"
+    ]
+    assert all(not node.get("probe_failures") for index, node in enumerate(nodes) if index != 4)
+
+    # a scaled-down cluster trains a cut-down model: the production bill is recorded, not enforced
+    small = [{"name": f"n{i}", "cgroup_memory_max_gib": 64.0, "probe_failures": []} for i in range(2)]
+    pp.annotate_host_memory_bill(small)
+    assert all(node["host_optimizer_bill"]["enforced"] is False and node["probe_failures"] == [] for node in small)
 
 
 # ----------------------------------------------------------------------------- online probe
