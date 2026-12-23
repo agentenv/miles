@@ -147,7 +147,10 @@ def test_freeze_stage_matrix_on_megatron_and_isomorphic_paths():
                 assert (f"{prefix}.{layer_idx}.self_attention.weight" in trainable) == pre_attn_trainable, stage
                 assert (f"{prefix}.{layer_idx}.input_layernorm.weight" in trainable) == pre_attn_trainable, stage
             assert f"{prefix}.0.self_attention.weight" not in trainable
-            assert f"{prefix}.2.prm_module.reader.gamma" in trainable
+            # scheme A: the dense Reader trains in Wave 1 Fill / Polish only; OPD and Waves 2-4 run on the seal
+            reader_trainable = stage in ("fill", "wave1_polish")
+            assert (f"{prefix}.2.prm_module.reader.gamma" in trainable) == reader_trainable, stage
+            assert all(c.freeze_ema == (not reader_trainable) for c in _centerers(model)), stage
             assert {name.split("banks.")[1][0] for name in trainable if "banks." in name} == {"1"}, stage
 
 
@@ -201,22 +204,23 @@ def test_freeze_uses_global_layer_number_not_local_position():
     assert unfrozen == {"decoder.layers.1.self_attention.weight", "decoder.layers.3.self_attention.weight"}
 
 
-def test_opd_stages_freeze_every_centerer_ema_and_optionally_the_reader():
+def test_opd_and_wave2_4_stages_freeze_every_centerer_ema_and_the_reader():
     model = _MegatronShapedModel(num_layers=4, mount_layers=(2, 3))
     assert len(_centerers(model)) == 2
 
-    apply_prm_stage_freeze(model, "fill", active_banks=[0])
-    assert not any(centerer.freeze_ema for centerer in _centerers(model))
-
-    for stage in ("wave1_opd", "wave2_4_opd"):
-        for centerer in _centerers(model):
-            centerer.freeze_ema = False
-        apply_prm_stage_freeze(model, stage, active_banks=[0], freeze_mem_dense_opd=True)
-        assert all(centerer.freeze_ema for centerer in _centerers(model))
-        assert not any(".reader." in name for name in _trainable(model))
-
+    for stage in ("fill", "wave1_polish"):
         apply_prm_stage_freeze(model, stage, active_banks=[0])
+        assert not any(centerer.freeze_ema for centerer in _centerers(model))
         assert "decoder.layers.2.prm_module.reader.q_proj.weight" in _trainable(model)
+
+    # scheme A: the Reader and the EMA are part of the Wave-1 seal; freeze_mem_dense_opd no longer decides it
+    for stage in ("wave1_opd", "wave2_4_opd", "wave2_4_cpt"):
+        for freeze_mem_dense_opd in (True, False):
+            for centerer in _centerers(model):
+                centerer.freeze_ema = False
+            apply_prm_stage_freeze(model, stage, active_banks=[0], freeze_mem_dense_opd=freeze_mem_dense_opd)
+            assert all(centerer.freeze_ema for centerer in _centerers(model)), stage
+            assert not any(".reader." in name for name in _trainable(model)), stage
 
     # the frozen EMA does not move on a post-forward step
     before = [centerer.ema_mean.clone() for centerer in _centerers(model)]
@@ -553,7 +557,9 @@ def test_router_allowed_bank_ids_confines_every_bank_to_the_wave():
             continue
         start, _, anchor_end = turn
         pooled = hs[max(start, anchor_end - router.turn_window) : anchor_end].mean(dim=0)
-        scores = router.centroids @ (router.softwhite_proj @ (pooled - router.softwhite_mean)) + router.log_priors
+        # SoftWhite, then L2 normalization onto the unit sphere: the scores are cosines plus the balance bias
+        whitened = F.normalize(router.softwhite_proj @ (pooled - router.softwhite_mean), p=2, dim=-1)
+        scores = router.centroids @ whitened + router.balance_bias
         expected = torch.sort(torch.topk(scores[64:128], k=4).indices + 64).values
         assert torch.equal(turn_banks[turn_idx], expected)
         checked += 1
@@ -798,6 +804,9 @@ def _export_wave(
         pkm_heads=2,
         total_banks=total_banks,
         pre_attn_sha256=pre_attn_sha256,
+        # four Gaussian slots per bank are too few for a stable SQNR (one group of 32 per half); the gate has its
+        # own tests, these exports only feed the merge
+        verify_sqnr=False,
     )
     return wave_dir, weights
 

@@ -18,15 +18,24 @@ when any trainer default that is unsafe at 24 x 8 B200 scale was left in place:
 * ``--global-batch-size`` missing or not a multiple of the dense DP (``world / (TP * PP)``);
 * ``MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL=1`` and ``--require-native-blackwell-accel`` not set together;
 * ``MILES_K31_KDA_BLOCK_FP8`` present in the environment at all (old ``linear_attn.py`` BF16-dequant path).
+
+The module also owns what the trainer and the launcher must agree on without importing each other: the
+``--lr-pre-attn`` production default, the OPD KL modes, the trainer's gate exit codes, and the verification of
+the Stage 1 / Stage 2 attestations yeto's gates sign (same canonical JSON and HMAC as
+``yeto/prm_v6/stage1_moe_gate.py``).
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
+import hmac
+import json
 import os
 import posixpath
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 MIN_PRODUCTION_CHECKPOINT_INTERVAL = 50
 # Same names as miles_plugins.models.linear_attn.KDA_BLOCK_FP8_ENV and
@@ -35,6 +44,21 @@ KDA_BLOCK_FP8_ENV = "MILES_K31_KDA_BLOCK_FP8"
 REQUIRE_NATIVE_BLACKWELL_ACCEL_ENV = "MILES_REQUIRE_NATIVE_BLACKWELL_ACCEL"
 # Directories that are node-local on every cluster we launch on (never shared between hosts).
 NODE_LOCAL_DIRS = ("/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/run/user")
+
+# pre_attn learning rate of Wave 1 Polish / OPD: 1e-4 (the Reader's) disturbs q_lora -> DSA Indexer.
+DEFAULT_LR_PRE_ATTN = 1.5e-5
+OPD_KL_MODES = ("reverse_kl", "forward_kl", "jsd")
+DEFAULT_OPD_KL_MODE = "forward_kl"
+
+# Exit codes of prm_cpt_trainer.main() for a wave that ran but may not be taken as completed.
+EXIT_OPD_GATE_FAILED = 5  # OPD KL above the threshold, no token distilled, or the replay ran dry
+EXIT_LONG_CONTEXT_GATE_FAILED = 6  # Wave 1: the long-context regression report blocks the seal
+TRAINER_GATE_EXIT_CODES = {
+    EXIT_OPD_GATE_FAILED: "OPD gate failed: the wave is not completed; add replay samples and relaunch with --resume",
+    EXIT_LONG_CONTEXT_GATE_FAILED: (
+        "long-context gate blocked the Wave 1 seal; provide a passing report and relaunch with --resume"
+    ),
+}
 
 # Trainer defaults of the flags these guards read (a test pins them to prm_cpt_trainer.build_arg_parser()).
 TRAINER_DEFAULTS: dict[str, object] = {
@@ -52,6 +76,8 @@ TRAINER_DEFAULTS: dict[str, object] = {
     "random_init_for_smoke": False,
     "synthetic_smoke": False,
     "resume": False,
+    "lr_pre_attn": DEFAULT_LR_PRE_ATTN,
+    "opd_kl_mode": DEFAULT_OPD_KL_MODE,
 }
 
 
@@ -166,6 +192,8 @@ def trainer_guard_parser() -> argparse.ArgumentParser:
     parser.add_argument("--random-init-for-smoke", action="store_true")
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--lr-pre-attn", type=float, default=d["lr_pre_attn"])
+    parser.add_argument("--opd-kl-mode", choices=list(OPD_KL_MODES), default=d["opd_kl_mode"])
     return parser
 
 
@@ -206,3 +234,75 @@ def check_trainer_production_launch(args: argparse.Namespace, env: Mapping[str, 
     if problems:
         raise ProductionLaunchRefused(problems)
     return []
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Stage 1 / Stage 2 attestations (signed by yeto/prm_v6/stage1_moe_gate.py and stage2_k31_calibration.py)
+# ----------------------------------------------------------------------------------------------------------------
+
+ATTESTATION_HMAC_KEY_ENV = "YETO_PRM_ATTESTATION_HMAC_KEY"
+ATTESTATION_SIGNATURE_FIELD = "attestation_sha256"
+STAGE1_ATTESTATION_STAGE = "stage1_moe_gate"
+STAGE2_ATTESTATION_STAGE = "stage2_k31_calibration"
+
+
+class StageAttestationError(ValueError):
+    """A Stage 1 / Stage 2 attestation is missing, unsigned, altered or not a PASS."""
+
+
+def attestation_signature(payload: Mapping[str, Any], secret_key: str) -> str:
+    """HMAC-SHA256 of the payload's canonical JSON (sorted keys, no whitespace), as yeto's gates sign it."""
+    canonical = json.dumps(dict(payload), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
+def load_verified_stage_attestation(
+    path: str, *, stage: str, secret_key: str | None = None, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """The attestation at ``path`` once it is shown to be a keyed, unaltered PASS of ``stage``.
+
+    The key is ``secret_key``, else ``$YETO_PRM_ATTESTATION_HMAC_KEY``; without one nothing is accepted (the
+    unkeyed SHA-256 yeto writes without a key can be recomputed by anyone who edits the file).
+    """
+    env = os.environ if env is None else env
+    key = secret_key or env.get(ATTESTATION_HMAC_KEY_ENV)
+    if not key:
+        raise StageAttestationError(
+            f"{stage} attestation {path}: no HMAC key; set {ATTESTATION_HMAC_KEY_ENV} to the key the gate signed with"
+        )
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError as err:
+        raise StageAttestationError(f"{stage} attestation not found: {path}") from err
+    except (OSError, ValueError) as err:
+        raise StageAttestationError(f"{stage} attestation {path} is unreadable: {err}") from err
+    if not isinstance(data, dict):
+        raise StageAttestationError(f"{stage} attestation {path} is not a JSON object")
+    if data.get("stage") != stage or data.get("status") != "PASS":
+        raise StageAttestationError(
+            f"attestation {path} is not a PASS of {stage}: stage={data.get('stage')!r} status={data.get('status')!r}"
+        )
+    stored = data.get(ATTESTATION_SIGNATURE_FIELD)
+    payload = {name: value for name, value in data.items() if name != ATTESTATION_SIGNATURE_FIELD}
+    if not isinstance(stored, str) or not hmac.compare_digest(stored, attestation_signature(payload, key)):
+        raise StageAttestationError(
+            f"{stage} attestation {path}: HMAC signature is missing or does not match (altered content or another key)"
+        )
+    return data
+
+
+def stage1_selected_kl_mode(attestation: Mapping[str, Any]) -> str:
+    """The KL mode the Stage 1 gate selected, after checking the fields a launch relies on (``model``,
+    ``hardware``, ``selected_candidate.kl_mode``)."""
+    for name in ("model", "hardware"):
+        value = attestation.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise StageAttestationError(f"Stage 1 attestation field {name!r} is missing or empty")
+    selected = attestation.get("selected_candidate")
+    kl_mode = selected.get("kl_mode") if isinstance(selected, Mapping) else None
+    if kl_mode not in OPD_KL_MODES:
+        raise StageAttestationError(
+            f"Stage 1 attestation selected_candidate.kl_mode {kl_mode!r} is not one of {OPD_KL_MODES}"
+        )
+    return str(kl_mode)

@@ -23,7 +23,7 @@ the shards for whole-document routing, and a mounted layer gets its own shard of
 
 import inspect
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -132,6 +132,9 @@ class PRMMicrobatchContext:
     activated_layers: set[int] = field(default_factory=set)
     # the cumulative caps the mounted layers ran in this microbatch, by id; reset when the context closes
     block_caps: dict[int, BlockAttnResCumulativeCap] = field(default_factory=dict)
+    # called once, on entering the first mounted layer (see :meth:`maybe_wait_before_first_mount`)
+    before_first_mount_cb: Callable[[], None] | None = None
+    first_mount_wait_done: bool = False
 
     def __post_init__(self) -> None:
         self.mount_layers = {int(layer) for layer in self.mount_layers}
@@ -178,6 +181,7 @@ class PRMMicrobatchContext:
         stage1_router: object | None = None,
         active_bank_ids: torch.Tensor | None = None,
         cutoff_layer_idx: int | None = ...,
+        chunk_reroute_tokens: int = 0,
     ) -> "PRMMicrobatchContext":
         """The context of ``JSONLCPTStreamDataset`` samples: one sample is a packed ``[T, 1, H]`` microbatch, a
         sequence of ``B`` samples the batch rows of ``[S, B, H]``.
@@ -186,7 +190,8 @@ class PRMMicrobatchContext:
         with its turn spans and ``[System + Tools]`` length relative to its first token. Each turn span is a causal
         ``(turn_start, turn_end, anchor_end)``: Stage-1 pools only ``[content_start, anchor_end)`` and only
         ``[anchor_end, turn_end)`` is PRM-active (see :func:`causal_anchor_end`). Tail padding is one more document
-        with no turn and PRM off. ``cutoff_layer_idx`` left out keeps the config's.
+        with no turn and PRM off. ``cutoff_layer_idx`` left out keeps the config's. ``chunk_reroute_tokens`` re-routes
+        long plain-text turns chunk by chunk (see :func:`chunk_reroute_spans`).
         """
         samples = (
             # config-access-exempt: duck-types one PackedCPTSample against a sequence without importing miles.data
@@ -199,7 +204,7 @@ class PRMMicrobatchContext:
         seq_lens = {int(row.input_ids.shape[0]) for row in samples}
         if len(seq_lens) != 1:
             raise ValueError(f"the packed samples of one microbatch must share a sequence length, got {seq_lens}")
-        rows = [packed_sample_documents(row) for row in samples]
+        rows = [packed_sample_documents(row, chunk_reroute_tokens=chunk_reroute_tokens) for row in samples]
         fields = dict(
             # [S, B]: one column per sample
             prm_active_mask=torch.stack([row.prm_active_mask.bool() for row in samples], dim=1),
@@ -213,6 +218,21 @@ class PRMMicrobatchContext:
         if cutoff_layer_idx is not ...:
             fields["cutoff_layer_idx"] = cutoff_layer_idx
         return cls.from_config(config, **fields)
+
+    # ---- sparse-table readiness -------------------------------------------------------------------------------
+
+    def maybe_wait_before_first_mount(self, layer_idx: int) -> None:
+        """Run ``before_first_mount_cb`` once, when the forward enters the first mounted layer.
+
+        No layer before it reads the sparse table, so a trainer whose host optimizer writes the table back
+        asynchronously waits for that write-back here (``HostSparseAdamW.wait_for_weights``) and lets the host
+        update run beside the frozen early layers. Later calls, and calls for any other layer, do nothing.
+        """
+        if self.first_mount_wait_done or layer_idx != min(self.mount_layers):
+            return
+        self.first_mount_wait_done = True
+        if self.before_first_mount_cb is not None:
+            self.before_first_mount_cb()
 
     # ---- early-layer cutoff -------------------------------------------------------------------------------------
 
@@ -371,10 +391,13 @@ def causal_anchor_end(loss_mask: torch.Tensor, content_start: int, turn_end: int
     never reads bank ids pooled from itself or a later token (the inference sampler routes the same way: from the
     context before the tokens it generates).
 
-    - A turn whose content opens with unsupervised tokens (``loss_mask == 0``, a prompt) followed by supervised ones:
-      the anchor is the prompt, up to the first supervised token.
-    - Otherwise (plain CPT text, supervised from its first content token): a leading window of
-      ``min(CPT_ANCHOR_MAX_TOKENS, max(1, len // CPT_ANCHOR_LEN_DIVISOR))`` tokens.
+    - A turn whose content opens with unsupervised tokens (``loss_mask == 0``) followed by supervised ones: the
+      anchor is that unsupervised context, up to the first supervised token. This is a chat turn (its user / tool
+      prompt, then the assistant response, which is PRM-active from its first token) and the continuation of a
+      document that carries the end of its previous piece (``carry_prev_anchor_tokens``). The router pools the
+      last ``turn_window`` (2,048) tokens of the anchor.
+    - Otherwise (plain CPT text, or a response cut by a sample boundary, supervised from its first content token):
+      a leading window of ``min(CPT_ANCHOR_MAX_TOKENS, max(1, len // CPT_ANCHOR_LEN_DIVISOR))`` tokens.
 
     A turn without content, or without any supervised token after its prompt, ends its anchor at ``turn_end``: no
     token of it is PRM-active.
@@ -389,13 +412,36 @@ def causal_anchor_end(loss_mask: torch.Tensor, content_start: int, turn_end: int
     return min(turn_end, content_start + window)
 
 
+def chunk_reroute_spans(
+    turn_start: int, turn_end: int, anchor_end: int, chunk_tokens: int
+) -> list[tuple[int, int, int]]:
+    """A causal turn as one span per ``chunk_tokens`` of its PRM-active part ``[anchor_end, turn_end)``.
+
+    Chunk ``[c, c + chunk_tokens)`` becomes ``(turn_start, chunk_end, c)``: the router pools the turn's content
+    before ``c`` (its last ``turn_window`` tokens) and activates only the chunk, so a long text is re-routed as its
+    topic moves and no token reads bank ids pooled from itself or a later token. The chunks tile the active part,
+    and the first one keeps the turn's own anchor. ``chunk_tokens <= 0``, or a part no longer than one chunk,
+    leaves the turn as it is.
+    """
+    if chunk_tokens <= 0 or turn_end - anchor_end <= chunk_tokens:
+        return [(turn_start, turn_end, anchor_end)]
+    return [
+        (turn_start, min(chunk_start + chunk_tokens, turn_end), chunk_start)
+        for chunk_start in range(anchor_end, turn_end, chunk_tokens)
+    ]
+
+
 def packed_sample_documents(
-    sample: "PackedCPTSample",
+    sample: "PackedCPTSample", chunk_reroute_tokens: int = 0
 ) -> tuple[list[int], list[list[tuple[int, int, int]]], list[int]]:
     """``(document offsets tiling [0, seq_len], turn spans per document, [System + Tools] length per document)``
     of one packed sample, the spans ``(turn_start, turn_end, anchor_end)`` relative to their document with the
     causal anchor of :func:`causal_anchor_end`. Tail padding is a last document without turns whose whole length
-    is prefix, so it is neither pooled nor PRM-active."""
+    is prefix, so it is neither pooled nor PRM-active.
+
+    With ``chunk_reroute_tokens > 0`` the turns of plain-text documents (``sample.doc_kinds``) are split by
+    :func:`chunk_reroute_spans`; a chat turn keeps its one per-turn route, as the inference sampler routes it.
+    """
     seq_len = int(sample.input_ids.shape[0])
     bounds = [(int(start), int(end)) for start, end in sample.doc_boundaries]
     offsets = [int(offset) for offset in sample.cu_seqlens.tolist()]
@@ -409,6 +455,14 @@ def packed_sample_documents(
     if len(sample.sys_lens) != len(bounds):
         raise ValueError(f"packed sample: {len(sample.sys_lens)} sys_lens for {len(bounds)} segments")
 
+    if chunk_reroute_tokens < 0:
+        raise ValueError(f"chunk_reroute_tokens must be >= 0, got {chunk_reroute_tokens}")
+    if chunk_reroute_tokens and len(sample.doc_kinds) != len(bounds):
+        raise ValueError(
+            f"packed sample: chunk re-routing needs doc_kinds for its {len(bounds)} segments, "
+            f"got {len(sample.doc_kinds)}"
+        )
+
     sys_lens = [min(int(sys_len), end - start) for sys_len, (start, end) in zip(sample.sys_lens, bounds, strict=True)]
     spans: list[list[tuple[int, int, int]]] = [[] for _ in bounds]
     doc_idx = 0
@@ -421,7 +475,9 @@ def packed_sample_documents(
         doc_start = bounds[doc_idx][0]
         content_start = max(turn_start, doc_start + sys_lens[doc_idx])
         anchor_end = causal_anchor_end(sample.loss_mask, content_start, turn_end)
-        spans[doc_idx].append((turn_start - doc_start, turn_end - doc_start, anchor_end - doc_start))
+        span = (turn_start - doc_start, turn_end - doc_start, anchor_end - doc_start)
+        chunk_tokens = chunk_reroute_tokens if chunk_reroute_tokens and sample.doc_kinds[doc_idx] == "text" else 0
+        spans[doc_idx].extend(chunk_reroute_spans(*span, chunk_tokens))
 
     if sample.prm_active_mask[fill:].any():
         raise ValueError("packed sample: prm_active_mask is set on padding")

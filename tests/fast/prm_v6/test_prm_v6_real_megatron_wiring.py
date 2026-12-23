@@ -1229,6 +1229,7 @@ def test_packed_cpt_samples_drive_the_real_layers_end_to_end(tmp_path, dtype, ba
         )
     # [T, 1]: one packed sample; [S, B]: the last two samples (a continued document, and the padded one) as rows
     microbatches = [samples[-2:]] if batched else [[sample] for sample in samples]
+    saw_active_microbatch = False
     for rows in microbatches:
         prm.zero_grad(set_to_none=True)
         deltas.clear()
@@ -1258,22 +1259,28 @@ def test_packed_cpt_samples_drive_the_real_layers_end_to_end(tmp_path, dtype, ba
                     continue
                 for turn_start, turn_end, anchor_end in spans:
                     start, end, anchor = doc_start + turn_start, doc_start + turn_end, doc_start + anchor_end
-                    assert start < anchor < end
+                    assert start < anchor <= end
                     assert not ctx.prm_active_mask[start:anchor, row].any()
-                    assert ctx.prm_active_mask[anchor:end, row].all()
-                    assert (ctx.active_bank_ids[anchor:end, row] == ctx.active_bank_ids[anchor, row]).all()
+                    if anchor < end:
+                        assert ctx.prm_active_mask[anchor:end, row].all()
+                        assert (ctx.active_bank_ids[anchor:end, row] == ctx.active_bank_ids[anchor, row]).all()
             for start, end in _off_ranges(sample):
                 assert not ctx.prm_active_mask[start:end, row].any()
                 for layer_idx in MOUNT_LAYERS:
                     assert deltas[layer_idx][start:end, row].abs().sum().item() == 0.0, (layer_idx, start, end)
+        has_active = bool(ctx.prm_active_mask.any())
         for layer_idx in MOUNT_LAYERS:
             delta = deltas[layer_idx]
             assert delta.dtype == dtype
             assert delta[~ctx.prm_active_mask].abs().sum().item() == 0.0
-            assert delta[ctx.prm_active_mask].abs().max() > 0
-        table, reader = _prm_param_groups(prm)
-        assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in table)
-        assert all(p.grad is not None and torch.isfinite(p.grad.float()).all() for p in reader)
+            if has_active:
+                assert delta[ctx.prm_active_mask].abs().max() > 0
+        if has_active:
+            saw_active_microbatch = True
+            table, reader = _prm_param_groups(prm)
+            assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in table)
+            assert all(p.grad is not None and torch.isfinite(p.grad.float()).all() for p in reader)
+    assert saw_active_microbatch
     assert commit_prm_centerer_emas(prm) == len(MOUNT_LAYERS)
     assert all(centerer.ema_mean.dtype == torch.float32 for centerer in _centerers(prm))
 

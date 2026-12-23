@@ -6,6 +6,13 @@ One read-only bash script per host (``nvidia-smi``, ``nvidia-smi topo -m``, ``ib
 SSH; :func:`parse_node_probe_output` turns its recorded text into a node record. Standard
 library only (PyYAML lazily, for a YAML snapshot). The hardware floors are those of
 ``yeto/prm_v6/cluster_preflight.py``. CUDA / NVIDIA hosts only.
+
+Host memory: every node record also carries ``host_optimizer_bill``, the HostSparseAdamW host state one node
+holds for the production model on a cluster of the probed size, under the EDP ZeRO-1 slot ownership the trainer
+uses (``sharding.estimate_host_optimizer_bytes`` with ``edp_world_size`` = the cluster's EDP; a torch-less head
+node computes the same integer with the standard-library mirror below). On a production-size cluster a node
+whose memory cannot hold that bill plus :data:`HOST_MEMORY_HEADROOM_GIB` is a probe failure, so the static
+floor (:data:`MIN_HOST_MEMORY_GIB`) and the real requirement cannot drift apart unnoticed.
 """
 
 from __future__ import annotations
@@ -21,6 +28,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from miles.backends.megatron_utils.prm_native_plan import LaunchConfigError, derive_parallel_topology
 from miles.backends.megatron_utils.prm_native_preflight_host_stack import (
     DEFAULT_CONTAINER_RUNTIME,
     host_stack_sections,
@@ -41,6 +49,15 @@ MIN_GPU_MEMORY_GIB = 175.0
 MIN_HOST_MEMORY_GIB = 1536.0
 MIN_MEMLOCK_BYTES = 64 * (1024**3)
 DEFAULT_GPU_MODEL = "B200"
+
+# The production PRM-V6 model whose host optimizer state the memory floor has to hold (Kimi-K3.1: one wave of
+# 64 banks, 194 x 194 slots, hidden 7168, 16 mounted layers).
+PRM_BANKS_PER_WAVE = 64
+PRM_SLOTS_PER_BANK = 194 * 194
+PRM_HIDDEN_SIZE = 7168
+PRM_NUM_MOUNT_LAYERS = 16
+# Host memory a node needs beyond the optimizer state: 8 trainer processes, pinned staging buffers, page cache.
+HOST_MEMORY_HEADROOM_GIB = 256.0
 
 SSH_OPTIONS = (
     "-T",
@@ -86,6 +103,112 @@ class PreflightThresholds:
 
 
 DEFAULT_THRESHOLDS = PreflightThresholds()
+
+
+# ----------------------------------------------------------------------------- host optimizer memory bill
+
+
+def _estimate_host_optimizer_bytes_stdlib(
+    *, banks_per_node: int, slots_per_bank: int, hidden_size: int, num_mount_layers: int, edp_world_size: int,
+    stripe_width: int,
+) -> int:  # fmt: skip
+    """``sharding.estimate_host_optimizer_bytes`` without torch (a test pins the two to the same integers):
+    the replica that owns the most slot rows keeps three FP32 tensors and an int32 step count per row, for
+    two tables per bank, ``banks_per_node`` banks and ``num_mount_layers`` layers."""
+    bytes_per_row = 3 * hidden_size * 4 + 4
+
+    def owned_rows(edp_rank: int) -> int:
+        owned = 0
+        for stripe_rank in range(stripe_width):
+            local_slots = len(range(stripe_rank, slots_per_bank, stripe_width))
+            owned += local_slots * (edp_rank + 1) // edp_world_size - local_slots * edp_rank // edp_world_size
+        return owned
+
+    worst_rows = max(owned_rows(edp_rank) for edp_rank in range(edp_world_size))
+    return worst_rows * bytes_per_row * 2 * banks_per_node * num_mount_layers
+
+
+def estimate_host_optimizer_bytes(**layout: int) -> int:
+    """Host optimizer bytes of one EDP replica on one node, from the trainer's own estimator when torch is
+    importable (the owner of the rule), else from the standard-library mirror."""
+    try:
+        from miles_plugins.models.kimi_k3.prm_v6.sharding import (  # noqa: PLC0415 - needs torch; optional here
+            estimate_host_optimizer_bytes as owner_estimate,
+        )
+    except ImportError:
+        return _estimate_host_optimizer_bytes_stdlib(**layout)
+    return owner_estimate(**layout)
+
+
+def host_optimizer_bill(
+    num_nodes: int,
+    gpus_per_node: int = EXPECTED_GPUS_PER_NODE,
+    *,
+    zero1: bool = True,
+    banks_per_wave: int = PRM_BANKS_PER_WAVE,
+    slots_per_bank: int = PRM_SLOTS_PER_BANK,
+    hidden_size: int = PRM_HIDDEN_SIZE,
+    num_mount_layers: int = PRM_NUM_MOUNT_LAYERS,
+) -> dict[str, Any] | None:
+    """What HostSparseAdamW keeps in one node's RAM on a ``num_nodes`` x ``gpus_per_node`` cluster.
+
+    The topology is the launcher's (``derive_parallel_topology``). The banks of a wave are spread over the
+    nodes of one expert-parallel group, and under EDP ZeRO-1 every expert-DP replica keeps the state of its own
+    slot rows only: 24 x 8 (EP 32, EDP 6) bills 0.28 TB per node, against 1.66 TB with ``zero1=False`` (every
+    replica holding all rows), which no 1536 GiB node holds. A node that hosts several replicas (a single node)
+    pays for each. None when the shape has no PRM-V6 topology.
+    """
+    try:
+        topo = derive_parallel_topology(num_nodes, gpus_per_node)
+    except LaunchConfigError:
+        return None
+    nodes_per_ep_group = max(1, topo.ep // gpus_per_node)
+    replicas_per_node = max(1, gpus_per_node // topo.ep) if zero1 else 1
+    edp_world_size = topo.edp if zero1 else 1
+    bill_bytes = replicas_per_node * estimate_host_optimizer_bytes(
+        banks_per_node=-(-banks_per_wave // nodes_per_ep_group),
+        slots_per_bank=slots_per_bank,
+        hidden_size=hidden_size,
+        num_mount_layers=num_mount_layers,
+        edp_world_size=edp_world_size,
+        stripe_width=min(gpus_per_node, topo.ep),
+    )
+    bill_gib = bill_bytes / float(1024**3)
+    return {
+        "num_nodes": num_nodes,
+        "ep": topo.ep,
+        "edp": topo.edp,
+        "edp_world_size": edp_world_size,
+        "zero1": zero1,
+        "host_optimizer_bytes": bill_bytes,
+        "host_optimizer_gib": bill_gib,
+        "required_host_memory_gib": bill_gib + HOST_MEMORY_HEADROOM_GIB,
+    }
+
+
+def annotate_host_memory_bill(
+    nodes: list[dict[str, Any]], thresholds: PreflightThresholds = DEFAULT_THRESHOLDS
+) -> list[dict[str, Any]]:
+    """Add ``host_optimizer_bill`` to every node record of one cluster and return the records.
+
+    On a cluster of at least :data:`DEFAULT_PRODUCTION_NODES` nodes (where the production model runs) a node
+    whose host memory is below the bill plus headroom gets a ``probe_failures`` entry; on a smaller cluster,
+    which trains a cut-down model, the bill is information only (``enforced`` False).
+    """
+    bill = host_optimizer_bill(len(nodes), thresholds.gpus_per_node)
+    if bill is None:
+        return nodes
+    enforced = len(nodes) >= DEFAULT_PRODUCTION_NODES
+    for node in nodes:
+        node["host_optimizer_bill"] = {**bill, "enforced": enforced}
+        host_memory = node.get("cgroup_memory_max_gib")
+        if enforced and host_memory and float(host_memory) < bill["required_host_memory_gib"]:
+            node.setdefault("probe_failures", []).append(
+                f"Node {node.get('name')}: host memory {float(host_memory):.1f} GiB cannot hold the "
+                f"HostSparseAdamW state of EDP={bill['edp']} ZeRO-1 ({bill['host_optimizer_gib']:.1f} GiB) plus "
+                f"{HOST_MEMORY_HEADROOM_GIB:.0f} GiB headroom"
+            )
+    return nodes
 
 
 @dataclass(frozen=True)
@@ -666,7 +789,7 @@ def probe_cluster_over_ssh(
     if not hosts:
         return []
     with ThreadPoolExecutor(max_workers=max(1, min(max_parallel, len(hosts)))) as pool:
-        return list(pool.map(one, hosts))
+        return annotate_host_memory_bill(list(pool.map(one, hosts)), thresholds)
 
 
 def replay_probe_dir(
@@ -691,7 +814,7 @@ def replay_probe_dir(
                     h, p.read_text(encoding="utf-8"), thresholds=thresholds, container_runtime=container_runtime
                 )
             )
-    return out
+    return annotate_host_memory_bill(out, thresholds)
 
 
 def load_snapshot(path: str | Path) -> list[dict[str, Any]]:

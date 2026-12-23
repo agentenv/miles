@@ -671,6 +671,118 @@ class BlockAttnResCumulativeCap(nn.Module):
         return delta_eff
 
 
+# Share of a window's live slots counted as "the hottest" by SlotUtilizationTracker.
+HOT_SLOT_FRACTION = 0.01
+
+
+class SlotUtilizationTracker:
+    """Counts which slots of one memory table shard the Stage-2 PKM addressing hits, to detect slot collapse.
+
+    A hit is one ``(bank, slot)`` address of a PRM-active token that this rank's table shard holds. Counts are
+    kept per held slot for the current window and for the whole run, for the banks hit so far only: a bank gets
+    its row of counters on its first hit, so the memory follows the banks in use (one wave), not the table.
+    Recording runs without autograd on integer ids only, and its temporaries scale with the hits of one forward.
+
+    Ratios are taken over the slots of *live* banks, the held banks hit at least once in the window: a bank
+    Stage-1 never routes to says nothing about Stage-2. A warning needs evidence: with fewer than
+    ``min_mean_hits_per_slot`` hits per live slot on average, a healthy uniform reader leaves many slots unhit
+    by chance (a fraction ``exp(-mean)``), so the window is reported with ``sufficient_evidence=False`` and no
+    warning.
+
+    This is a plain object, not a module: its counts are not parameters, buffers or checkpoint state.
+    """
+
+    def __init__(
+        self,
+        dead_slot_warn_threshold: float = 0.5,
+        concentration_warn_threshold: float = 0.5,
+        min_mean_hits_per_slot: float = 4.0,
+    ) -> None:
+        self.dead_slot_warn_threshold = dead_slot_warn_threshold
+        self.concentration_warn_threshold = concentration_warn_threshold
+        self.min_mean_hits_per_slot = min_mean_hits_per_slot
+        self.window_forward_calls = 0
+        # local bank -> its row of counters, -1 until the bank is first hit
+        self._bank_row: torch.Tensor | None = None
+        # [banks hit so far, held slots per bank] int64: this window, and the windows before it
+        self._window_hits: torch.Tensor | None = None
+        self._earlier_hits: torch.Tensor | None = None
+
+    def record(self, hit_bank: torch.Tensor, hit_slot: torch.Tensor, num_banks: int, slots_per_bank: int) -> None:
+        """Count hits of local row ``hit_slot[i]`` of local bank ``hit_bank[i]`` in a shard of
+        ``num_banks`` x ``slots_per_bank`` held slots."""
+        with torch.no_grad():
+            device = hit_bank.device
+            bank_row = self._bank_row
+            if (
+                bank_row is None
+                or bank_row.numel() != num_banks
+                or bank_row.device != device
+                or self._window_hits.size(1) != slots_per_bank
+            ):
+                bank_row = self._bank_row = torch.full((num_banks,), -1, dtype=torch.long, device=device)
+                self._window_hits = torch.zeros((0, slots_per_bank), dtype=torch.int64, device=device)
+                self._earlier_hits = torch.zeros((0, slots_per_bank), dtype=torch.int64, device=device)
+            new_banks = torch.unique(hit_bank[bank_row[hit_bank] < 0])
+            if new_banks.numel() > 0:
+                first_row = self._window_hits.size(0)
+                bank_row[new_banks] = torch.arange(first_row, first_row + new_banks.numel(), device=device)
+                new_rows = torch.zeros((new_banks.numel(), slots_per_bank), dtype=torch.int64, device=device)
+                self._window_hits = torch.cat([self._window_hits, new_rows])
+                self._earlier_hits = torch.cat([self._earlier_hits, new_rows.clone()])
+            flat = bank_row[hit_bank] * slots_per_bank + hit_slot
+            self._window_hits.view(-1).index_add_(0, flat, torch.ones_like(flat))
+            self.window_forward_calls += 1
+
+    def stats(self, reset: bool = False) -> dict:
+        """Utilization of the current window; ``reset`` starts a new window (the run totals keep counting)."""
+        window = self._window_hits
+        if window is None:
+            stats = self._stats_of(torch.zeros((0, 1), dtype=torch.int64), torch.zeros((0, 1), dtype=torch.int64))
+        else:
+            stats = self._stats_of(window, self._earlier_hits + window)
+        stats["window_forward_calls"] = self.window_forward_calls
+        if reset:
+            self.window_forward_calls = 0
+            if window is not None:
+                self._earlier_hits += window
+                window.zero_()
+        return stats
+
+    def _stats_of(self, window: torch.Tensor, cumulative: torch.Tensor) -> dict:
+        live = window[(window > 0).any(dim=1)]  # [live banks, slots]
+        tracked_slots = live.numel()
+        total_hits = int(live.sum())
+        active_slots = int((live > 0).sum())
+        active_ratio = active_slots / tracked_slots if tracked_slots else 0.0
+        dead_ratio = 1.0 - active_ratio if tracked_slots else 0.0
+        if total_hits:
+            hottest = max(1, math.ceil(HOT_SLOT_FRACTION * tracked_slots))
+            top_share = float(torch.topk(live.reshape(-1), hottest).values.sum()) / total_hits
+        else:
+            top_share = 0.0
+        sufficient = tracked_slots > 0 and total_hits >= self.min_mean_hits_per_slot * tracked_slots
+        collapsed = dead_ratio > self.dead_slot_warn_threshold or top_share > self.concentration_warn_threshold
+
+        ever_live = cumulative[(cumulative > 0).any(dim=1)]
+        ever_active_ratio = float((ever_live > 0).sum()) / ever_live.numel() if ever_live.numel() else 0.0
+        return {
+            "live_banks": live.shape[0],
+            "tracked_slots": tracked_slots,
+            "active_slots": active_slots,
+            "total_hits": total_hits,
+            "active_slot_ratio": active_ratio,
+            "dead_slot_ratio": dead_ratio,
+            "top1pct_hit_share": top_share,
+            "sufficient_evidence": sufficient,
+            "collapse_warning": bool(sufficient and collapsed),
+            "dead_slot_warn_threshold": self.dead_slot_warn_threshold,
+            "concentration_warn_threshold": self.concentration_warn_threshold,
+            "cumulative_hits": int(ever_live.sum()),
+            "cumulative_active_slot_ratio": ever_active_ratio,
+        }
+
+
 class PRMV6Layer(nn.Module):
     """Complete deep MLA mounted PRM-V6 module.
 
@@ -695,11 +807,19 @@ class PRMV6Layer(nn.Module):
         eps: float = 1e-6,
         init_seed: int = DEFAULT_PRM_INIT_SEED,
         layer_idx: int | None = None,
+        track_slot_utilization: bool = True,
+        dead_slot_warn_threshold: float = 0.5,
+        concentration_warn_threshold: float = 0.5,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
         self.total_banks = total_banks
         self.pkm_heads = pkm_heads
+        self.track_slot_utilization = track_slot_utilization
+        self.slot_utilization = SlotUtilizationTracker(
+            dead_slot_warn_threshold=dead_slot_warn_threshold,
+            concentration_warn_threshold=concentration_warn_threshold,
+        )
         self.pkm_grid_size = pkm_grid_size
         self.slots_per_bank = pkm_grid_size * pkm_grid_size
 
@@ -743,6 +863,40 @@ class PRMV6Layer(nn.Module):
                 gamma.grad = gamma.grad.to(dtype=torch.float32)
         return self
 
+    def _record_slot_hits(
+        self, bank_ids: torch.Tensor, local_slot_ids: torch.Tensor, prm_active_mask: torch.Tensor
+    ) -> None:
+        """Count the addresses ``[..., K]`` of the PRM-active tokens that this rank's table shard holds.
+
+        A rank sees its own tokens only, and of their addresses the ones in its banks and slot stripe: under
+        sharding every rank counts a disjoint sample of the hits, and the per-rank counts add up.
+        """
+        table = self.memory_table
+        with torch.no_grad():
+            k = bank_ids.shape[-1]
+            active = prm_active_mask.reshape(-1)
+            flat_bank = bank_ids.reshape(-1, k)[active].reshape(-1)
+            flat_slot = local_slot_ids.reshape(-1, k)[active].reshape(-1)
+            _, hit_bank, hit_slot = table._select_local_hits(flat_bank, flat_slot)
+            self.slot_utilization.record(
+                hit_bank,
+                hit_slot,
+                num_banks=len(table.local_bank_ids),
+                slots_per_bank=table.sharding_layout.num_local_slots(table.slots_per_bank),
+            )
+
+    def get_slot_utilization_stats(self, reset: bool = False) -> dict:
+        """Stage-2 PKM slot utilization of this layer on this rank since the last reset.
+
+        Keys: ``active_slot_ratio`` (share of the live banks' slots hit at least once), ``dead_slot_ratio``
+        (the rest), ``top1pct_hit_share`` (share of all hits taken by the hottest 1% of those slots) and
+        ``collapse_warning`` (``dead_slot_ratio > dead_slot_warn_threshold`` or ``top1pct_hit_share >
+        concentration_warn_threshold``, once the window holds enough hits to tell; see
+        ``SlotUtilizationTracker``), plus the raw counts (``tracked_slots``, ``active_slots``, ``total_hits``,
+        ``live_banks``) to add up over ranks, and run totals. ``reset=True`` starts a new window.
+        """
+        return self.slot_utilization.stats(reset=reset)
+
     def forward(
         self,
         mlp_input: torch.Tensor,
@@ -767,6 +921,8 @@ class PRMV6Layer(nn.Module):
         """
         # 1. Stage-2 PKM addressing from h_{l-2}.detach()
         _, slot_weights, bank_ids_64, local_slot_ids_64 = self.reader(h_prev2=h_prev2, active_bank_ids=active_bank_ids)
+        if self.track_slot_utilization and self.training:
+            self._record_slot_hits(bank_ids_64, local_slot_ids_64, prm_active_mask)
 
         # 2. Rank-1 PeerSwiGLU evaluation
         raw = self.memory_table(

@@ -17,10 +17,63 @@ import torch
 import torch.nn as nn
 
 from miles.data.jsonl_cpt_stream import resolve_jsonl_sources
+from miles.utils.replay_base import routing_replay_manager
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MOUNTED_LAYERS = [27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75, 79, 83, 87]
+
+
+def _is_non_empty_routed_experts(moe_routed_experts: Any) -> bool:
+    """Return True when ``moe_routed_experts`` carries expert ids that must be replayed."""
+    if moe_routed_experts is None:
+        return False
+    if isinstance(moe_routed_experts, torch.Tensor):
+        return moe_routed_experts.numel() > 0
+    return len(moe_routed_experts) > 0
+
+
+def _has_moe_r3_replay_toggle(model: nn.Module) -> bool:
+    """Return True when ``model`` exposes an explicit R3 replay toggle method or attribute."""
+    return callable(
+        getattr(model, "set_moe_r3_replay_enabled", None)  # config-access-exempt: R3 replay toggle hook check
+    ) or hasattr(model, "moe_r3_replay_enabled")  # config-access-exempt: R3 replay toggle attribute check
+
+
+def _set_moe_r3_replay_enabled(model: nn.Module, enabled: bool, *, required: bool) -> None:
+    """Toggle MoE R3 routing replay on ``model``, failing closed when R3 replay is required or active."""
+    setter = getattr(
+        model, "set_moe_r3_replay_enabled", None
+    )  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
+    if callable(setter):
+        setter(enabled)
+        return
+    if hasattr(
+        model, "moe_r3_replay_enabled"
+    ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
+        model.moe_r3_replay_enabled = enabled
+        return
+    if required or routing_replay_manager.enabled:
+        raise NotImplementedError(
+            f"MoE R3 replay toggle is required (enabled={enabled}), but model {type(model).__name__} "
+            "implements neither set_moe_r3_replay_enabled() nor moe_r3_replay_enabled. "
+            "Refusing to silently skip R3 replay toggling."
+        )
+
+
+def _set_moe_r3_replay(model: nn.Module, moe_routed_experts: torch.Tensor | None, *, required: bool) -> None:
+    """Install or clear MoE R3 routed experts on ``model``, failing closed when R3 replay is required."""
+    setter = getattr(
+        model, "set_moe_r3_replay", None
+    )  # config-access-exempt: R3 replay hook differs across MoE model wrappers
+    if callable(setter):
+        setter(moe_routed_experts)
+        return
+    if required:
+        raise NotImplementedError(
+            f"MoE R3 routing replay was requested, but model {type(model).__name__} "
+            "does not implement set_moe_r3_replay(). Refusing to silently skip R3 replay."
+        )
 
 
 class PointerSwapWhiteBoxTeacher:
@@ -35,11 +88,23 @@ class PointerSwapWhiteBoxTeacher:
         self,
         model: nn.Module,
         mounted_layers: list[int] | None = None,
+        *,
+        require_moe_r3_replay: bool = False,
     ):
         self.model = model
         self.mounted_layers = mounted_layers or DEFAULT_MOUNTED_LAYERS
+        self.require_moe_r3_replay = bool(require_moe_r3_replay)
         self.teacher_snapshots: dict[str, torch.Tensor] = {}
         self.student_ptrs: dict[str, torch.Tensor] = {}
+
+        if (self.require_moe_r3_replay or routing_replay_manager.enabled) and not _has_moe_r3_replay_toggle(
+            self.model
+        ):
+            raise NotImplementedError(
+                f"MoE R3 replay toggle is required, but model {type(self.model).__name__} "
+                "implements neither set_moe_r3_replay_enabled() nor moe_r3_replay_enabled. "
+                "Refusing to silently skip R3 replay toggling."
+            )
 
         self._snapshot_pre_attn_params()
 
@@ -66,8 +131,12 @@ class PointerSwapWhiteBoxTeacher:
         """Manually update or inject a snapshot tensor."""
         self.teacher_snapshots[name] = tensor.detach().clone()
 
-    def swap_to_teacher(self) -> None:
+    def swap_to_teacher(self, *, require_moe_r3_replay: bool | None = None) -> None:
         """Swap 16 layers' pre_attn parameter pointers to Teacher snapshots."""
+        required = self.require_moe_r3_replay if require_moe_r3_replay is None else bool(require_moe_r3_replay)
+        if (required or routing_replay_manager.enabled) and not _has_moe_r3_replay_toggle(self.model):
+            _set_moe_r3_replay_enabled(self.model, False, required=True)
+
         pre_attn_params = self._get_pre_attn_params()
         self.student_ptrs.clear()
         for name, param in pre_attn_params.items():
@@ -84,17 +153,11 @@ class PointerSwapWhiteBoxTeacher:
         ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.prm_enabled = False
 
-        if hasattr(
-            self.model, "set_moe_r3_replay_enabled"
-        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
-            self.model.set_moe_r3_replay_enabled(False)
-        elif hasattr(
-            self.model, "moe_r3_replay_enabled"
-        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
-            self.model.moe_r3_replay_enabled = False
+        _set_moe_r3_replay_enabled(self.model, False, required=required)
 
-    def restore_to_student(self) -> None:
+    def restore_to_student(self, *, require_moe_r3_replay: bool | None = None) -> None:
         """Restore parameter pointers back to Student weights and re-enable student features."""
+        required = self.require_moe_r3_replay if require_moe_r3_replay is None else bool(require_moe_r3_replay)
         pre_attn_params = self._get_pre_attn_params()
         for name, param in pre_attn_params.items():
             if name in self.student_ptrs:
@@ -110,23 +173,16 @@ class PointerSwapWhiteBoxTeacher:
         ):  # config-access-exempt: supports both Megatron GPTModel wrappers and standalone PRM-V6 test models
             self.model.prm_enabled = True
 
-        if hasattr(
-            self.model, "set_moe_r3_replay_enabled"
-        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
-            self.model.set_moe_r3_replay_enabled(True)
-        elif hasattr(
-            self.model, "moe_r3_replay_enabled"
-        ):  # config-access-exempt: R3 replay toggle differs across MoE model wrappers
-            self.model.moe_r3_replay_enabled = True
+        _set_moe_r3_replay_enabled(self.model, True, required=required)
 
     @contextlib.contextmanager
-    def teacher_context(self):
+    def teacher_context(self, *, require_moe_r3_replay: bool | None = None):
         """Context manager executing code with Teacher parameter pointers swapped."""
-        self.swap_to_teacher()
+        self.swap_to_teacher(require_moe_r3_replay=require_moe_r3_replay)
         try:
             yield
         finally:
-            self.restore_to_student()
+            self.restore_to_student(require_moe_r3_replay=require_moe_r3_replay)
 
 
 def apply_freeze_mem_dense_opd(
@@ -558,34 +614,46 @@ class DualLevelOPDReplayContext:
         model: nn.Module,
         prm_stage1_bank_ids: torch.Tensor,
         prm_active_mask: torch.Tensor,
-        moe_routed_experts: torch.Tensor,
+        moe_routed_experts: torch.Tensor | None = None,
+        *,
+        require_moe_r3_replay: bool = False,
     ):
         self.model = model
         self.prm_stage1_bank_ids = prm_stage1_bank_ids
         self.prm_active_mask = prm_active_mask
         self.moe_routed_experts = moe_routed_experts
+        self.require_moe_r3_replay = (
+            bool(require_moe_r3_replay)
+            or _is_non_empty_routed_experts(moe_routed_experts)
+            or bool(routing_replay_manager.enabled)
+        )
 
     def enter_student_replay(self) -> None:
         """Configure model to replay discrete PRM banks and MoE R3 experts."""
-        if hasattr(
-            self.model, "set_prm_replay"
-        ):  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
-            self.model.set_prm_replay(self.prm_stage1_bank_ids, self.prm_active_mask)
-        if hasattr(
-            self.model, "set_moe_r3_replay"
-        ):  # config-access-exempt: optional R3 replay hook across MoE model wrappers
-            self.model.set_moe_r3_replay(self.moe_routed_experts)
+        prm_setter = getattr(
+            self.model, "set_prm_replay", None
+        )  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
+        if callable(prm_setter):
+            prm_setter(self.prm_stage1_bank_ids, self.prm_active_mask)
+        _set_moe_r3_replay(self.model, self.moe_routed_experts, required=self.require_moe_r3_replay)
 
     def enter_teacher_autonomous(self) -> None:
         """Configure model for Teacher pass: autonomous MoE routing and PRM disabled."""
-        if hasattr(
-            self.model, "set_prm_replay"
-        ):  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
-            self.model.set_prm_replay(None, None)
-        if hasattr(
-            self.model, "set_moe_r3_replay"
-        ):  # config-access-exempt: optional R3 replay hook across MoE model wrappers
-            self.model.set_moe_r3_replay(None)
+        prm_setter = getattr(
+            self.model, "set_prm_replay", None
+        )  # config-access-exempt: optional replay hook across Megatron and standalone PRM models
+        if callable(prm_setter):
+            prm_setter(None, None)
+        _set_moe_r3_replay(self.model, None, required=self.require_moe_r3_replay)
+
+    @contextlib.contextmanager
+    def student_replay_context(self):
+        """Enter student replay for the block and restore autonomous routing on exit."""
+        self.enter_student_replay()
+        try:
+            yield self
+        finally:
+            self.enter_teacher_autonomous()
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -607,10 +675,16 @@ OPD_REPLAY_FIELDS: tuple[str, ...] = (
     "mode",
 )
 OPD_REPLAY_STATE_VERSION = 1
+_TRUNCATION_WARNINGS = 10  # per counter and dataset; the counters keep the full tally
 
 
 class OPDReplayRecordError(ValueError):
     """A replay record violates the OPD replay JSONL contract."""
+
+
+class OPDReplayOverlongResponse(OPDReplayRecordError):
+    """A replay sequence is longer than ``max_seq_len`` and its on-policy response cannot be kept whole (it is
+    itself longer, or empty). The record is skipped: OPD never trains on a prompt whose response was cut off."""
 
 
 def decode_routed_experts(field: Any) -> torch.Tensor | None:
@@ -644,7 +718,18 @@ class OPDReplaySample:
     routed_experts: torch.Tensor | None  # long [T - 1 or T, num_moe_layers, topk]
     primary_bank_id: int
     mode: str
-    prompt_len: int
+    prompt_len: int  # the on-policy response is token_ids[prompt_len:]
+    left_truncated: int = 0  # leading prompt tokens dropped to fit max_seq_len
+
+    @property
+    def response_start(self) -> int:
+        return self.prompt_len
+
+    def response_mask(self) -> torch.Tensor:
+        """bool ``[T]``: True on the on-policy generated tokens."""
+        mask = torch.zeros(self.token_ids.numel(), dtype=torch.bool)
+        mask[self.prompt_len :] = True
+        return mask
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -654,6 +739,37 @@ class OPDReplaySample:
         }
 
 
+def left_truncate_opd_sample(sample: OPDReplaySample, max_seq_len: int) -> OPDReplaySample:
+    """``sample`` cut to its last ``max_seq_len`` tokens: the whole on-policy response and the end of the prompt.
+
+    Every per-token field (bank ids, PRM mask, routed experts) drops the same leading tokens, and ``turn_spans``
+    and ``prompt_len`` move with them. Raises :class:`OPDReplayOverlongResponse` when the response is empty or
+    longer than ``max_seq_len``: cutting it, or keeping only prompt, would train OPD on nothing on-policy.
+    """
+    num_tokens = int(sample.token_ids.numel())
+    if num_tokens <= max_seq_len:
+        return sample
+    response_len = num_tokens - sample.prompt_len
+    if response_len <= 0 or response_len > max_seq_len:
+        raise OPDReplayOverlongResponse(
+            f"sample {sample.sample_id}: {num_tokens} tokens exceed max_seq_len={max_seq_len} and the response of "
+            f"{response_len} tokens cannot be kept whole"
+        )
+    shift = num_tokens - max_seq_len
+    turn_spans = [(max(start, shift) - shift, end - shift) for start, end in sample.turn_spans if end > shift]
+    return dataclasses.replace(
+        sample,
+        token_ids=sample.token_ids[shift:],
+        prm_stage1_bank_ids=sample.prm_stage1_bank_ids[shift:],
+        prm_active_mask=sample.prm_active_mask[shift:],
+        turn_spans=turn_spans,
+        # row i routes token i, whether the engine returned T or T - 1 rows
+        routed_experts=None if sample.routed_experts is None else sample.routed_experts[shift:],
+        prompt_len=sample.prompt_len - shift,
+        left_truncated=sample.left_truncated + shift,
+    )
+
+
 def parse_opd_replay_record(
     record: Mapping[str, Any],
     wave_banks: Sequence[int] | None = None,
@@ -661,8 +777,9 @@ def parse_opd_replay_record(
 ) -> OPDReplaySample:
     """Validate one replay record against the contract and tensorize it.
 
-    Active tokens must address banks of ``wave_banks`` (when given). A sequence longer than ``max_seq_len`` keeps
-    its first ``max_seq_len`` tokens.
+    Active tokens must address banks of ``wave_banks`` (when given). A sequence longer than ``max_seq_len`` is cut
+    from the left by :func:`left_truncate_opd_sample`, which keeps the whole response or raises
+    :class:`OPDReplayOverlongResponse`.
     """
     missing = [key for key in OPD_REPLAY_FIELDS if key not in record]
     if missing:
@@ -694,12 +811,7 @@ def parse_opd_replay_record(
     if not isinstance(record["mode"], str) or not record["mode"]:
         raise OPDReplayRecordError("mode must be a non-empty string")
 
-    if max_seq_len is not None and num_tokens > max_seq_len:
-        token_ids, mask, bank_ids = token_ids[:max_seq_len], mask[:max_seq_len], bank_ids[:max_seq_len]
-        if routed_experts is not None:
-            routed_experts = routed_experts[:max_seq_len]
-        turn_spans = [(start, min(end, max_seq_len)) for start, end in turn_spans if start < max_seq_len]
-    return OPDReplaySample(
+    sample = OPDReplaySample(
         sample_id=str(record["sample_id"]),
         token_ids=token_ids,
         prm_stage1_bank_ids=bank_ids,
@@ -708,8 +820,9 @@ def parse_opd_replay_record(
         routed_experts=routed_experts,
         primary_bank_id=int(record["primary_bank_id"]),
         mode=record["mode"],
-        prompt_len=min(prompt_len, token_ids.numel()),
+        prompt_len=prompt_len,
     )
+    return sample if max_seq_len is None else left_truncate_opd_sample(sample, max_seq_len)
 
 
 class OPDReplayJSONLDataset:
@@ -719,6 +832,10 @@ class OPDReplayJSONLDataset:
     are skipped unparsed. Iteration is stateful like ``JSONLCPTStreamDataset``: ``state_dict()`` taken between two
     samples resumes exactly after the last yielded one. With ``loop`` the files are replayed when exhausted, so a
     fixed number of OPD steps never runs out of samples.
+
+    A sequence longer than ``max_seq_len`` loses the start of its prompt and keeps its whole response
+    (``opd_left_truncated`` counts them); one whose response does not fit is skipped with a warning
+    (``opd_truncated_skipped``). Both counters are in :meth:`stats` and the cursor state.
     """
 
     def __init__(
@@ -745,6 +862,16 @@ class OPDReplayJSONLDataset:
         self.samples_yielded = 0
         self.consumed_tokens = 0
         self.epoch = 0
+        self.opd_truncated_skipped = 0
+        self.opd_left_truncated = 0
+
+    def _count_truncation(self, where: str, sample: OPDReplaySample | None, reason: str) -> None:
+        """Count a left-truncated (``sample``) or skipped (``None``) record; the first few of each are logged."""
+        counter = "opd_left_truncated" if sample is not None else "opd_truncated_skipped"
+        count = getattr(self, counter) + 1  # config-access-exempt: counter selected by name
+        setattr(self, counter, count)
+        if count <= _TRUNCATION_WARNINGS:
+            logger.warning("OPD replay %s: %s (%s=%d, max_seq_len=%s)", where, reason, counter, count, self.max_seq_len)
 
     def _next_record(self) -> OPDReplaySample | None:
         while self.file_idx < len(self.files):
@@ -758,10 +885,19 @@ class OPDReplayJSONLDataset:
                     record_idx, self.record_idx = self.record_idx, self.record_idx + 1
                     if record_idx % self.dp_world_size != self.dp_rank:
                         continue
+                    where = f"{path} record {record_idx}"
                     try:
-                        return parse_opd_replay_record(json.loads(line), self.wave_banks, self.max_seq_len)
+                        sample = parse_opd_replay_record(json.loads(line), self.wave_banks, self.max_seq_len)
+                    except OPDReplayOverlongResponse as err:
+                        self._count_truncation(where, None, f"skipped, {err}")
+                        continue
                     except (json.JSONDecodeError, OPDReplayRecordError) as err:
-                        raise OPDReplayRecordError(f"{path} record {record_idx}: {err}") from err
+                        raise OPDReplayRecordError(f"{where}: {err}") from err
+                    if sample.left_truncated:
+                        self._count_truncation(
+                            where, sample, f"dropped the first {sample.left_truncated} prompt tokens, response kept"
+                        )
+                    return sample
             self.file_idx, self.byte_offset = self.file_idx + 1, 0
         return None
 
@@ -773,7 +909,8 @@ class OPDReplayJSONLDataset:
                     return
                 if self.samples_yielded == 0:
                     raise OPDReplayRecordError(
-                        f"OPD replay {self.files} holds no record for DP rank {self.dp_rank} of {self.dp_world_size}"
+                        f"OPD replay {self.files} holds no usable record for DP rank {self.dp_rank} of "
+                        f"{self.dp_world_size} (opd_truncated_skipped={self.opd_truncated_skipped})"
                     )
                 self.file_idx, self.byte_offset, self.record_idx, self.epoch = 0, 0, 0, self.epoch + 1
                 continue
@@ -791,12 +928,22 @@ class OPDReplayJSONLDataset:
         }
 
     _CURSOR = ("file_idx", "byte_offset", "record_idx", "samples_yielded", "consumed_tokens", "epoch")
+    _TRUNCATION_COUNTERS = ("opd_truncated_skipped", "opd_left_truncated")
+
+    def stats(self) -> dict[str, int]:
+        """Cumulative counters (over every epoch of a looping stream), for the trainer's metrics."""
+        return {
+            # config-access-exempt: selected by counter name
+            key: int(getattr(self, key))
+            for key in ("samples_yielded", "consumed_tokens", *self._TRUNCATION_COUNTERS)
+        }
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "version": OPD_REPLAY_STATE_VERSION,
             "config": self._config(),
-            **{key: getattr(self, key) for key in self._CURSOR},  # config-access-exempt: selected by cursor name
+            # config-access-exempt: selected by cursor / counter name
+            **{key: getattr(self, key) for key in (*self._CURSOR, *self._TRUNCATION_COUNTERS)},
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -806,6 +953,8 @@ class OPDReplayJSONLDataset:
             raise ValueError(f"OPD replay state config mismatch: saved {state['config']}, current {self._config()}")
         for key in self._CURSOR:
             setattr(self, key, int(state[key]))
+        for key in self._TRUNCATION_COUNTERS:  # absent from cursors saved before the counters existed
+            setattr(self, key, int(state.get(key, 0)))
 
 
 # ----------------------------------------------------------------------------------------------------

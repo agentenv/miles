@@ -87,7 +87,9 @@ PLAN_24 = {
 }
 
 # What yeto/prm_v6/launcher.py (origin/main) renders for PLAN_24, wave 1 CPT, node 0 / node 23, with the
-# preflight report written by ``_write_preflight`` (golden captured from yeto's renderer).
+# preflight report written by ``_write_preflight`` (golden captured from yeto's renderer), plus the two flags
+# every production trainer now gets explicitly: the pre_attn learning rate and the OPD KL mode.
+LR_AND_KL_MODE_ARGV = ["--lr-pre-attn", "1.5e-05", "--opd-kl-mode", "forward_kl"]
 GOLDEN_ENV_BASE = {
     "MILES_ENABLE_PRM_V6": "1",
     "MILES_K3_MOE_A2A_OVERLAP": "1",
@@ -129,6 +131,7 @@ def _golden_trainer_argv(wave: int, phase: str) -> list[str]:
         "--distributed-backend", "nccl", "--ep-size", "32", "--dp-size", "24", "--edp-size", "6", "--tp-size", "8",
         "--opd-kl-report-path", f"/workspace/prm_waves/wave_{wave}_int4_g32/opd_kl_report.json",
         "--metrics-jsonl", f"/tmp/data/yeto_prm_logs/wave{wave}_{phase}_metrics.jsonl",
+        *LR_AND_KL_MODE_ARGV,
         "--prm-active-banks", ",".join(str(b) for b in range(64 * (wave - 1), 64 * wave)),
         "--hf-checkpoint", "/workspace/prm_models/k31_pro",
         "--prm-router-path", "/workspace/prm_attestations/router_hyb13.pt",
@@ -160,7 +163,10 @@ def _write_preflight(path: Path, hosts=HOSTS_24) -> Path:
 
 
 def _launcher(tmp_path: Path, plan=None, overrides=None, **kwargs) -> nl.PRMNativeLauncher:
+    """A launcher on the 24-node plan. The Stage 1 / 2 attestation gate is waived unless ``overrides`` say
+    otherwise: the tests of that gate set it up themselves."""
     plan = PLAN_24 if plan is None else plan
+    overrides = {"allow_missing_stage_attestation": True, **(overrides or {})}
     config = nl.PRMLaunchConfig.from_plan(
         plan, preflight_report_path=str(_write_preflight(tmp_path / "preflight.json")), overrides=overrides
     )
@@ -253,6 +259,43 @@ def test_rendering_matches_the_yeto_launcher_golden_item_for_item(tmp_path):
     assert nl.B200_ACCEL_ENV == {k: GOLDEN_ENV_BASE[k] for k in nl.B200_ACCEL_ENV}
 
 
+def _without_lr_and_kl_mode(argv: list[str]) -> list[str]:
+    """``argv`` without the ``--lr-pre-attn`` / ``--opd-kl-mode`` pairs."""
+    out, skip = [], False
+    for item in argv:
+        if skip:
+            skip = False
+        elif item in ("--lr-pre-attn", "--opd-kl-mode"):
+            skip = True
+        else:
+            out.append(item)
+    return out
+
+
+def test_production_launch_passes_lr_pre_attn_and_opd_kl_mode_explicitly(tmp_path):
+    """Every rendered trainer carries ``--lr-pre-attn 1.5e-5`` (never the Reader's 1e-4 by default) and the OPD
+    KL mode; the plan's launcher keys change them."""
+    launcher = _launcher(tmp_path)
+    assert launcher.config.lr_pre_attn == guards.DEFAULT_LR_PRE_ATTN == 1.5e-5
+    for wave, phase in ((1, "cpt"), (1, "opd"), (3, "cpt"), (4, "opd")):
+        argv = launcher.render_all(_wave(launcher, wave), phase)[0].trainer_argv
+        args, _ = guards.trainer_guard_parser().parse_known_args(argv)
+        assert (args.lr_pre_attn, args.opd_kl_mode) == (1.5e-5, "forward_kl")
+        assert argv.count("--lr-pre-attn") == argv.count("--opd-kl-mode") == 1
+    if prm_cpt_trainer is not None:  # the trainer reads the same values from the same argv
+        parsed = prm_cpt_trainer.build_arg_parser().parse_args(argv)
+        assert (parsed.lr_pre_attn, parsed.opd_kl_mode) == (1.5e-5, "forward_kl")
+        assert prm_cpt_trainer.build_arg_parser().parse_args([]).lr_pre_attn == 1.5e-5
+
+    tuned = _launcher(tmp_path, plan=_plan_with(lr_pre_attn=2e-5, opd_kl_mode="reverse_kl"))
+    argv = tuned.render_all(_wave(tuned), "opd")[0].trainer_argv
+    assert argv[argv.index("--lr-pre-attn") + 1] == "2e-05" and argv[argv.index("--opd-kl-mode") + 1] == "reverse_kl"
+    with pytest.raises(nl.LaunchConfigError, match="opd_kl_mode must be one of"):
+        _launcher(tmp_path, plan=_plan_with(opd_kl_mode="kl"))
+    with pytest.raises(nl.LaunchConfigError, match="lr_pre_attn must be positive"):
+        _launcher(tmp_path, plan=_plan_with(lr_pre_attn=0))
+
+
 def _yeto_source(tmp_path: Path) -> Path | None:
     """A directory with yeto/prm_v6/launcher.py on it: MILES_PRM_YETO_SRC, an importable yeto, or the
     origin/main of a local yeto checkout (MILES_PRM_YETO_REPO, default ~/work/yeto) extracted read-only."""
@@ -336,11 +379,20 @@ def test_rendering_matches_yeto_launcher_directly_when_a_yeto_checkout_is_availa
             for phase in ("cpt", "opd"):
                 for ours, theirs in zip(launcher.render_all(wave, phase), yeto[f"{key}/{phase}"], strict=True):
                     assert list(ours.env.items()) == list(theirs["env"].items()), (name, key, phase)
-                    for field in ("host", "node_rank", "torchrun_argv", "trainer_argv", "remote_pidfile"):
+                    for field in ("host", "node_rank", "remote_pidfile"):
                         assert getattr(ours, field) == theirs[field], (name, key, phase, field)
                     assert ours.remote_logfile == theirs["remote_logfile"]
-                    # the one deliberate difference: an explicit unset of the forbidden KDA switch
-                    assert ours.remote_script.replace("unset MILES_K31_KDA_BLOCK_FP8; ", "") == theirs["remote_script"]
+                    if "--lr-pre-attn" in theirs["trainer_argv"]:
+                        for field in ("torchrun_argv", "trainer_argv"):
+                            assert getattr(ours, field) == theirs[field], (name, key, phase, field)
+                        # the one deliberate difference: an explicit unset of the forbidden KDA switch
+                        ours_script = ours.remote_script.replace("unset MILES_K31_KDA_BLOCK_FP8; ", "")
+                        assert ours_script == theirs["remote_script"]
+                    else:
+                        # a yeto checkout from before its launcher passed --lr-pre-attn / --opd-kl-mode: every
+                        # other item still matches, in order
+                        for field in ("torchrun_argv", "trainer_argv"):
+                            assert _without_lr_and_kl_mode(getattr(ours, field)) == theirs[field], (name, key, field)
                     compared += 1
         assert compared == 4 * 2 * 24, name
 
@@ -426,15 +478,20 @@ def test_cli_dry_run_prints_every_node_and_runs_no_ssh(tmp_path, capsys):
     forbidden = {"popen_fn": _no_call, "run_fn": _no_call}
     base = ["--plan", str(tmp_path / "plan.json"), "--wave", "1", "--hostfile", str(hostfile)]
     preflight = ["--preflight-report", str(_write_preflight(tmp_path / "preflight.json"))]
-    ready = ["--socket-ifname", "bond0", "--pythonpath", "/opt/miles"]
+    ready = ["--socket-ifname", "bond0", "--pythonpath", "/opt/miles", "--allow-missing-stage-attestation"]
     assert nl.main(["dry-run", *base, *preflight, *ready], launcher_kwargs=forbidden) == 0
     out = capsys.readouterr().out
     assert out.count("[dry-run] node_rank=") == 24 and "launch readiness: PASS" in out
+    assert "stage attestation gate WAIVED" in out and "--lr-pre-attn 1.5e-05 --opd-kl-mode forward_kl" in out
     assert "NCCL_SOCKET_IFNAME=bond0" in out and "--node_rank=23" in out and "production guards: PASS" in out
 
     assert nl.main(["launch", "--dry-run", *base, "--json"], launcher_kwargs=forbidden) == 0
     doc = json.loads(capsys.readouterr().out)
     assert len(doc["nodes"]) == 24 and any("NCCL_IB_HCA is unresolved" in p for p in doc["readiness_problems"])
+    # without attestations and without the waiver a production launch is not ready
+    assert any("no verified attestation for ['stage1', 'stage2']" in p for p in doc["readiness_problems"])
+    assert doc["stage_attestations"] == {"stage1": "missing", "stage2": "missing"}
+    assert doc["stage_attestation_waiver"] is None
 
     (tmp_path / "unsafe.json").write_text(json.dumps(_plan_with(checkpoint_interval=5, sparse_grad=False)))
     unsafe = ["dry-run", "--plan", str(tmp_path / "unsafe.json"), "--wave", "1", *preflight]
@@ -727,6 +784,172 @@ def test_cli_stop_reports_refused_nodes(tmp_path, capsys):
     assert nl.main(argv, launcher_kwargs={"run_fn": run, "popen_fn": _no_call}) == 1
     assert "refused ['b200-12']" in capsys.readouterr().out and len(seen) == 24
     assert all('kill -TERM "$pid"' in s and "pkill" not in s and "pgrep" not in s for s in seen)
+
+
+# ---- Stage 1 / Stage 2 attestations and the trainer's gate exit codes ------------------------------------------
+
+HMAC_KEY = "unit-test-attestation-key"
+
+
+def _write_attestation(path: Path, stage: str, key: str = HMAC_KEY, **fields) -> Path:
+    """An attestation as yeto's gates write it: the payload plus its HMAC over the canonical JSON."""
+    payload = {
+        "stage": stage,
+        "status": "PASS",
+        "model": "Qwen3-30B-A3B",
+        "hardware": "8xB200",
+        "created_at_utc": "2026-12-15T00:00:00Z",
+        **fields,
+    }
+    payload = {name: value for name, value in payload.items() if value is not None}
+    path.write_text(json.dumps({**payload, "attestation_sha256": guards.attestation_signature(payload, key)}))
+    return path
+
+
+def _stage1(path: Path, kl_mode: str = "reverse_kl", **fields) -> Path:
+    selected = {"candidate_id": "c1", "kl_mode": kl_mode, "think_length_drift": 0.01}
+    return _write_attestation(path, guards.STAGE1_ATTESTATION_STAGE, selected_candidate=selected, **fields)
+
+
+def test_attestation_signature_is_the_hmac_of_the_canonical_json():
+    import hashlib
+    import hmac
+
+    payload = {"stage": "stage1_moe_gate", "status": "PASS", "b": [1, 2], "a": {"y": 1.5, "x": None}}
+    canonical = b'{"a":{"x":null,"y":1.5},"b":[1,2],"stage":"stage1_moe_gate","status":"PASS"}'
+    expected = hmac.new(HMAC_KEY.encode(), canonical, hashlib.sha256).hexdigest()
+    assert guards.attestation_signature(payload, HMAC_KEY) == expected
+    assert guards.ATTESTATION_HMAC_KEY_ENV == "YETO_PRM_ATTESTATION_HMAC_KEY"
+
+
+def test_verified_stage_attestations_supply_the_opd_kl_mode(tmp_path, monkeypatch):
+    monkeypatch.setenv(guards.ATTESTATION_HMAC_KEY_ENV, HMAC_KEY)
+    stage1 = _stage1(tmp_path / "stage1.json")
+    stage2 = _write_attestation(tmp_path / "stage2.json", guards.STAGE2_ATTESTATION_STAGE, config_fingerprint="abc")
+    overrides = {
+        "stage1_attestation_path": str(stage1),
+        "stage2_attestation_path": str(stage2),
+        "allow_missing_stage_attestation": False,
+    }
+    launcher = _launcher(tmp_path, plan=_plan_with(extra_env=READY_ENV), overrides=overrides)
+    assert launcher.config.stage_attestation_status == {"stage1": "verified", "stage2": "verified"}
+    assert launcher.config.opd_kl_mode == "reverse_kl"  # the Stage 1 gate's selected mode, not the default
+    specs = launcher.render_all(_wave(launcher), "opd")
+    argv = specs[0].trainer_argv
+    assert argv[argv.index("--opd-kl-mode") + 1] == "reverse_kl"
+    assert launcher.readiness_problems(specs) == [] and launcher.stage_attestation_waiver(specs) is None
+
+    # the plan may repeat the selected mode, never contradict it
+    same = {**overrides, "opd_kl_mode": "reverse_kl"}
+    assert _launcher(tmp_path, overrides=same).config.opd_kl_mode == "reverse_kl"
+    with pytest.raises(nl.LaunchConfigError, match="contradicts the Stage 1 attestation's selected kl_mode"):
+        _launcher(tmp_path, overrides={**overrides, "opd_kl_mode": "jsd"})
+
+
+def test_stage_attestations_are_refused_when_altered_unkeyed_or_not_a_pass(tmp_path, monkeypatch):
+    monkeypatch.setenv(guards.ATTESTATION_HMAC_KEY_ENV, HMAC_KEY)
+
+    def launch_with(path: Path, which: str = "stage1_attestation_path"):
+        return _launcher(tmp_path, overrides={which: str(path)})
+
+    good = _stage1(tmp_path / "good.json")
+    assert launch_with(good).config.stage_attestation_status == {"stage1": "verified", "stage2": "missing"}
+
+    tampered = json.loads(good.read_text())
+    tampered["selected_candidate"]["kl_mode"] = "jsd"  # edited after signing
+    (tmp_path / "tampered.json").write_text(json.dumps(tampered))
+    with pytest.raises(nl.LaunchConfigError, match="HMAC signature is missing or does not match"):
+        launch_with(tmp_path / "tampered.json")
+    with pytest.raises(nl.LaunchConfigError, match="HMAC signature is missing or does not match"):
+        launch_with(_stage1(tmp_path / "other_key.json", key="another-key"))
+    with pytest.raises(nl.LaunchConfigError, match="attestation not found"):
+        launch_with(tmp_path / "absent.json")
+    with pytest.raises(nl.LaunchConfigError, match="is not a PASS of stage1_moe_gate"):
+        launch_with(_stage1(tmp_path / "fail.json", status="FAIL"))
+    with pytest.raises(nl.LaunchConfigError, match="is not a PASS of stage2_k31_calibration"):
+        launch_with(good, which="stage2_attestation_path")  # a Stage 1 attestation is not a Stage 2 one
+    with pytest.raises(nl.LaunchConfigError, match="field 'model' is missing or empty"):
+        launch_with(_stage1(tmp_path / "no_model.json", model=None))
+    with pytest.raises(nl.LaunchConfigError, match="field 'hardware' is missing or empty"):
+        launch_with(_stage1(tmp_path / "no_hardware.json", hardware=" "))
+    with pytest.raises(nl.LaunchConfigError, match="selected_candidate.kl_mode 'kl' is not one of"):
+        launch_with(_stage1(tmp_path / "bad_mode.json", kl_mode="kl"))
+
+    # without the key nothing is accepted: the unkeyed SHA-256 can be recomputed by whoever edits the file
+    monkeypatch.delenv(guards.ATTESTATION_HMAC_KEY_ENV)
+    with pytest.raises(nl.LaunchConfigError, match="no HMAC key; set YETO_PRM_ATTESTATION_HMAC_KEY"):
+        launch_with(good)
+
+
+def test_a_production_launch_needs_both_attestations_or_a_recorded_waiver(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv(guards.ATTESTATION_HMAC_KEY_ENV, HMAC_KEY)
+    ready_plan = _plan_with(extra_env=READY_ENV)
+
+    cluster = FakeCluster(exit_rcs=[0] * 24)
+    fakes = dict(popen_fn=cluster.popen, run_fn=cluster.run, sleep_fn=lambda _: None)
+    gated = _launcher(tmp_path, plan=ready_plan, overrides={"allow_missing_stage_attestation": False}, **fakes)
+    specs = gated.render_all(_wave(gated), "cpt")
+    assert gated.readiness_problems(specs) == [
+        "no verified attestation for ['stage1', 'stage2']: pass --stage1-attestation / --stage2-attestation, or "
+        "waive the gate on record with --allow-missing-stage-attestation"
+    ]
+    with pytest.raises(nl.LaunchError, match="no verified attestation"):
+        gated.launch(_wave(gated), "cpt")
+    assert cluster.clients == {}  # nothing was started
+
+    # Stage 1 alone is not enough
+    stage1_only = {"allow_missing_stage_attestation": False, "stage1_attestation_path": str(_stage1(tmp_path / "s1"))}
+    partial = _launcher(tmp_path, plan=ready_plan, overrides=stage1_only)
+    assert "['stage2']" in partial.readiness_problems(partial.render_all(_wave(partial), "cpt"))[0]
+
+    # the Stage 2 benchmark is how the Stage 2 attestation comes to exist: it is not gated on it
+    bench_plan = _plan_with(extra_env=READY_ENV, extra_trainer_args=["--stage2-benchmark-steps", "20"])
+    bench = _launcher(tmp_path, plan=bench_plan, overrides={"allow_missing_stage_attestation": False})
+    bench_specs = bench.render_all(_wave(bench), "cpt")
+    assert bench.readiness_problems(bench_specs) == [] and bench.stage_attestation_waiver(bench_specs) is None
+
+    # the waiver launches, and leaves an audit record naming what was not verified
+    waived = _launcher(tmp_path, plan=ready_plan, **fakes)
+    with caplog.at_level("WARNING", logger=nl.logger.name):
+        outcome = waived.launch(_wave(waived), "cpt")
+    assert outcome.first_failure is None and len(cluster.clients) == 24
+    records = [r.getMessage() for r in caplog.records if r.getMessage().startswith("PRM_STAGE_ATTESTATION_WAIVED")]
+    assert len(records) == 1
+    assert json.loads(records[0].split(" ", 1)[1]) == {
+        "waived_by": "--allow-missing-stage-attestation",
+        "unverified": ["stage1", "stage2"],
+        "run_tag": "/tmp/data/yeto_prm_logs/wave1_cpt_metrics.jsonl",
+        "opd_kl_mode": "forward_kl",
+        "hosts": 24,
+    }
+
+
+@pytest.mark.parametrize(
+    "trainer_rc, launcher_rc",
+    [(guards.EXIT_OPD_GATE_FAILED, 5), (guards.EXIT_LONG_CONTEXT_GATE_FAILED, 6), (3, 1), (137, 1)],
+)
+def test_cli_launch_returns_the_trainers_gate_exit_code(tmp_path, monkeypatch, capsys, trainer_rc, launcher_rc):
+    """An OPD or long-context gate failure reaches the caller as the trainer's own exit code; any other node
+    failure stays a plain 1."""
+    monkeypatch.setenv(guards.ATTESTATION_HMAC_KEY_ENV, HMAC_KEY)
+    (tmp_path / "plan.json").write_text(json.dumps(PLAN_24))
+    stage1 = _stage1(tmp_path / "stage1.json", kl_mode="jsd")
+    stage2 = _write_attestation(tmp_path / "stage2.json", guards.STAGE2_ATTESTATION_STAGE)
+    cluster = FakeCluster(failing_rank=7, rc=trainer_rc)
+    argv = [
+        "launch", "--plan", str(tmp_path / "plan.json"), "--wave", "2", "--phase", "opd",
+        "--preflight-report", str(_write_preflight(tmp_path / "preflight.json")),
+        "--socket-ifname", "bond0", "--pythonpath", "/opt/miles",
+        "--stage1-attestation", str(stage1), "--stage2-attestation", str(stage2),
+    ]  # fmt: skip
+    fakes = {"popen_fn": cluster.popen, "run_fn": cluster.run, "sleep_fn": lambda _: None, "echo": lambda _: None}
+    assert nl.main(argv, launcher_kwargs=fakes) == launcher_rc
+    captured = capsys.readouterr()
+    assert f"first failure node_rank=7 host=b200-8 rc={trainer_rc}" in captured.out
+    assert ("trainer gate exit code" in captured.err) == (trainer_rc in guards.TRAINER_GATE_EXIT_CODES)
+    # every node was started with the Stage 1 gate's KL mode
+    assert all("--opd-kl-mode jsd" in client.argv[-1] for client in cluster.clients.values())
+    assert guards.TRAINER_GATE_EXIT_CODES.keys() == {5, 6}
 
 
 # ---- exact-PID stop script ---------------------------------------------------------------------------------------

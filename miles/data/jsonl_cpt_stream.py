@@ -23,8 +23,30 @@ Chat rendering (``chat_template``):
 
 Rendered messages are split at their boundaries; the leading run of system
 messages (K3 tool declaration, optional thinking-effort message, system prompts)
-is the ``[System + Tool Schemas]`` prefix (``sys_len``, ``prm_active_mask=False``)
-and every following message is one ``turn_spans`` entry.
+is the ``[System + Tool Schemas]`` prefix (``sys_len``, ``prm_active_mask=False``).
+The following messages are grouped into causal turns: every assistant message
+and the user / tool messages since the previous assistant message (or since the
+prefix) are one ``turn_spans`` entry ``(turn_start, assistant_end)``. Only the
+assistant tokens are supervised (``loss_mask = 1``); the user / tool prompt of a
+turn has ``loss_mask = 0`` / ``labels = -100``, so
+``runtime_context.causal_anchor_end`` ends the Stage-1 anchor exactly at the
+first assistant token: the banks are pooled from the prompt and the whole
+response is PRM-active, as at inference. An assistant message that directly
+follows another one extends that turn. Trailing user / tool messages without a
+response are unsupervised and belong to no turn.
+
+Plain-text anchors (both off by default):
+
+* ``prepend_doc_metadata_header`` puts one line built from the record's
+  ``title`` / ``repo`` / ``path`` / ``source`` (top level, or under ``metadata``
+  / ``meta``) in front of a ``text`` document. It is ordinary supervised
+  content; the dedup hash ignores it.
+* ``carry_prev_anchor_tokens = N`` starts the continuation of a document cut by
+  ``seq_len`` with the last ``min(N, tokens already emitted)`` tokens of the
+  previous piece as unsupervised context (``loss_mask = 0``, ``labels = -100``,
+  ``prm_active_mask = False``, listed in ``carry_lens``). The anchor of the
+  continued turn then ends at its first new token, so the new tokens are
+  routed from tokens that precede them and are all PRM-active.
 
 Determinism contract (identical on every DP rank):
 
@@ -51,7 +73,8 @@ Packing semantics:
 * ``labels[i] = input_ids[i + 1]`` inside a segment. The last position of a
   segment is labelled with the next token of the same document when the
   document continues in the next sample, otherwise ``-100`` (never the first
-  token of another document). Padding is ``-100`` / ``loss_mask = 0``.
+  token of another document). Padding, the prompt tokens of a chat document
+  and carried context are ``-100`` / ``loss_mask = 0``.
 * ``cu_seqlens`` covers the real (non-padding) segments: ``[0, e_1, ..., e_k]``.
 """
 
@@ -224,6 +247,7 @@ class NormalizedDoc:
     text: str = ""
     messages: tuple[dict[str, Any], ...] = ()
     tools: Any = None
+    meta_header: str = ""  # optional one-line header of a text document; not part of the dedup hash
 
     def is_empty(self) -> bool:
         return not self.text if self.kind == "text" else not self.messages
@@ -304,8 +328,28 @@ def _parse_conversations(convs: Any) -> tuple[dict[str, Any], ...]:
     return tuple(out)
 
 
-def parse_jsonl_record(obj: Any) -> NormalizedDoc:
-    """Normalize one JSON object of schema ``messages`` / ``conversations`` / ``text``."""
+_METADATA_HEADER_KEYS = ("title", "repo", "path", "source")
+_METADATA_HEADER_MAX_CHARS = 200
+
+
+def build_doc_metadata_header(obj: dict[str, Any]) -> str:
+    """One ``"title: ... | repo: ... | path: ... | source: ..."`` line (newline-terminated) from a record's
+    metadata, read at the top level and then under ``metadata`` / ``meta``; ``""`` when it has none."""
+    nested = next((obj[key] for key in ("metadata", "meta") if isinstance(obj.get(key), dict)), {})
+    parts = []
+    for key in _METADATA_HEADER_KEYS:
+        value = obj.get(key, nested.get(key))
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            continue
+        value = " ".join(str(value).split())[:_METADATA_HEADER_MAX_CHARS]
+        if value:
+            parts.append(f"{key}: {value}")
+    return " | ".join(parts) + "\n" if parts else ""
+
+
+def parse_jsonl_record(obj: Any, metadata_header: bool = False) -> NormalizedDoc:
+    """Normalize one JSON object of schema ``messages`` / ``conversations`` / ``text``. With ``metadata_header``
+    a ``text`` document also carries :func:`build_doc_metadata_header`."""
     if not isinstance(obj, dict):
         raise ValueError(f"JSONL record must be an object, got {type(obj).__name__}")
     if "messages" in obj:
@@ -319,7 +363,8 @@ def parse_jsonl_record(obj: Any) -> NormalizedDoc:
     if "text" in obj:
         if not isinstance(obj["text"], str):
             raise ValueError("'text' must be a string")
-        return NormalizedDoc(kind="text", text=obj["text"])
+        header = build_doc_metadata_header(obj) if metadata_header else ""
+        return NormalizedDoc(kind="text", text=obj["text"], meta_header=header)
     raise ValueError(f"Unrecognized JSONL schema; keys={sorted(obj)[:8]}")
 
 
@@ -834,6 +879,32 @@ def _render_jinja_messages(
     return chunks
 
 
+def group_causal_chat_turns(
+    messages: Sequence[tuple[str, int]], start: int
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """``(turn spans, response spans)`` of the ``(role, token count)`` messages laid out from ``start``.
+
+    A turn is one assistant message with the non-assistant messages before it, back to the previous turn:
+    ``(turn_start, assistant_end)``; its response span is the assistant part. An assistant message with nothing
+    between it and the previous one extends that turn. Messages after the last assistant message form no turn.
+    """
+    turns: list[tuple[int, int]] = []
+    responses: list[tuple[int, int]] = []
+    turn_start = pos = start
+    for role, length in messages:
+        end = pos + length
+        if role == "assistant" and length:
+            if responses and responses[-1][1] == pos:
+                turns[-1] = (turns[-1][0], end)
+                responses[-1] = (responses[-1][0], end)
+            else:
+                turns.append((turn_start, end))
+                responses.append((pos, end))
+            turn_start = end
+        pos = end
+    return turns, responses
+
+
 @dataclass
 class _TokenizedDoc:
     file_idx: int
@@ -844,6 +915,8 @@ class _TokenizedDoc:
     active: np.ndarray  # bool [L]
     sys_len: int
     turn_spans: list[tuple[int, int]]  # doc-local
+    trainable: np.ndarray  # bool [L]: the position is supervised (text content, assistant responses)
+    kind: str  # "text" | "chat"
     offset: int = 0  # tokens already emitted
 
 
@@ -866,6 +939,9 @@ class PackedCPTSample:
     doc_indices: list[int] = field(default_factory=list)
     sys_lens: list[int] = field(default_factory=list)  # masked prefix tokens per segment
     num_real_tokens: int = 0
+    # leading tokens per segment re-fed from the previous sample as unsupervised context (carry_prev_anchor_tokens)
+    carry_lens: list[int] = field(default_factory=list)
+    doc_kinds: list[str] = field(default_factory=list)  # "text" | "chat" per segment
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -907,9 +983,16 @@ class JSONLCPTStreamDataset:
         drop_last_partial: bool = False,
         chat_template: str = "auto",
         chat_template_kwargs: dict[str, Any] | None = None,
+        prepend_doc_metadata_header: bool = False,
+        carry_prev_anchor_tokens: int = 0,
     ):
         if seq_len < 2:
             raise ValueError(f"seq_len must be >= 2, got {seq_len}")
+        if not 0 <= carry_prev_anchor_tokens < seq_len:
+            raise ValueError(
+                f"carry_prev_anchor_tokens must be in [0, seq_len={seq_len}), got {carry_prev_anchor_tokens}: a "
+                "continued sample needs room for at least one new token"
+            )
         if dp_world_size < 1 or not 0 <= dp_rank < dp_world_size:
             raise ValueError(f"Invalid dp_rank={dp_rank} / dp_world_size={dp_world_size}")
         if max_seen_doc_count != 1:
@@ -948,6 +1031,8 @@ class JSONLCPTStreamDataset:
         self.strict_schema = strict_schema
         self.split_short_docs = split_short_docs
         self.drop_last_partial = drop_last_partial
+        self.prepend_doc_metadata_header = bool(prepend_doc_metadata_header)
+        self.carry_prev_anchor_tokens = int(carry_prev_anchor_tokens)
         self._fh = None
         self._reset_cursor()
 
@@ -989,7 +1074,7 @@ class JSONLCPTStreamDataset:
     # ------------------------------------------------------------- line scan
     def _parse_line(self, line: bytes, where: str, replay: bool) -> NormalizedDoc | None:
         try:
-            return parse_jsonl_record(json.loads(line))
+            return parse_jsonl_record(json.loads(line), metadata_header=self.prepend_doc_metadata_header)
         except (ValueError, UnicodeDecodeError) as e:
             if replay:
                 return None
@@ -1087,9 +1172,14 @@ class JSONLCPTStreamDataset:
         self, doc: NormalizedDoc, *, file_idx: int, line_offset: int, doc_idx: int, doc_hash: int
     ) -> _TokenizedDoc:
         if doc.kind == "text":
-            pieces = [self._encode_checked(doc.text, False)]
+            body = self._encode_checked(doc.text, False)
+            # the header is encoded on its own, so the document's tokens are the same with and without it
+            header = self._encode_checked(doc.meta_header, False) if doc.meta_header and len(body) else body[:0]
+            pieces = [header, body]
             sys_len = 0
-            turn_spans = [(0, len(pieces[0]))] if len(pieces[0]) else []
+            content_len = len(header) + len(body)
+            turn_spans = [(0, content_len)] if content_len else []
+            responses = None  # every content token is supervised
         else:
             chunks = self._render_chat(doc)
             n_prefix = 0
@@ -1097,17 +1187,22 @@ class JSONLCPTStreamDataset:
                 n_prefix += 1
             pieces = [ids for _, ids in chunks]
             sys_len = sum(len(ids) for ids in pieces[:n_prefix])
-            turn_spans, pos = [], sys_len
-            for ids in pieces[n_prefix:]:
-                if len(ids):
-                    turn_spans.append((pos, pos + len(ids)))
-                pos += len(ids)
+            turn_spans, responses = group_causal_chat_turns(
+                [(role, len(ids)) for role, ids in chunks[n_prefix:]], start=sys_len
+            )
         if self.eos_token_id is not None:
             pieces.append(np.array([self.eos_token_id], dtype=np.uint32))
         tokens = np.concatenate(pieces) if pieces else np.zeros(0, dtype=np.uint32)
         active = np.ones(len(tokens), dtype=bool)
         active[:sys_len] = False
-        return _TokenizedDoc(file_idx, line_offset, doc_idx, doc_hash, tokens, active, sys_len, turn_spans)
+        trainable = np.ones(len(tokens), dtype=bool)
+        if responses is not None:
+            trainable[:] = False
+            for response_start, response_end in responses:
+                trainable[response_start:response_end] = True
+        return _TokenizedDoc(
+            file_idx, line_offset, doc_idx, doc_hash, tokens, active, sys_len, turn_spans, trainable, doc.kind
+        )
 
     def _next_owned_doc(self) -> _TokenizedDoc | None:
         while True:
@@ -1129,10 +1224,11 @@ class JSONLCPTStreamDataset:
                 return tdoc
 
     # ---------------------------------------------------------------- packing
-    def _take_segments(self) -> tuple[list[tuple[_TokenizedDoc, int, int]], int, int]:
-        """Greedily pull ``(doc, start_in_doc, take)`` pieces until ``seq_len`` is filled."""
+    def _take_segments(self) -> tuple[list[tuple[_TokenizedDoc, int, int, int]], int, int]:
+        """Greedily pull ``(doc, start_in_doc, length, carry)`` pieces until ``seq_len`` is filled. The first
+        ``carry`` tokens of a piece were already emitted by the previous sample and are context only."""
         L = self.seq_len
-        segs: list[tuple[_TokenizedDoc, int, int]] = []
+        segs: list[tuple[_TokenizedDoc, int, int, int]] = []
         fill = finished = 0
         while fill < L:
             doc = self._pending or self._next_owned_doc()
@@ -1143,16 +1239,35 @@ class JSONLCPTStreamDataset:
             if remaining > space and fill > 0 and not self.split_short_docs and remaining <= L:
                 self._pending = doc
                 break
-            take = min(remaining, space)
-            segs.append((doc, doc.offset, take))
+            # a document continues only at the start of a sample: the piece before it filled the previous one
+            carry = max(0, min(self.carry_prev_anchor_tokens, doc.offset, space - 1))
+            take = min(remaining, space - carry)
+            segs.append((doc, doc.offset - carry, carry + take, carry))
             doc.offset += take
-            fill += take
+            fill += carry + take
             if doc.offset < len(doc.tokens):
                 self._pending = doc
             else:
                 self._pending = None
                 finished += 1
         return segs, fill, finished
+
+    @staticmethod
+    def _segment_supervision(doc: _TokenizedDoc, start: int, n: int, carry: int) -> tuple[np.ndarray, np.ndarray]:
+        """``(labels [n], supervised [n])`` of the piece ``doc.tokens[start : start + n]``: the next token of the
+        same document where the position is trainable and is not carried context, ``-100`` elsewhere."""
+        end = start + n
+        labels = np.full(n, -100, dtype=np.int64)
+        has_label = np.zeros(n, dtype=bool)
+        labels[: n - 1] = doc.tokens[start + 1 : end]
+        has_label[: n - 1] = True
+        if end < len(doc.tokens):  # same document continues: predict its own next token
+            labels[n - 1] = int(doc.tokens[end])
+            has_label[n - 1] = True
+        supervised = has_label & doc.trainable[start:end]
+        supervised[:carry] = False  # the previous sample already trained these positions
+        labels[~supervised] = -100
+        return labels, supervised
 
     def _build_sample(self) -> PackedCPTSample | None:
         L = self.seq_len
@@ -1165,20 +1280,16 @@ class JSONLCPTStreamDataset:
         position_ids = np.zeros(L, dtype=np.int64)
         prm_active = np.zeros(L, dtype=bool)
         cu = [0]
-        boundaries, turn_spans, hashes, indices, sys_lens = [], [], [], [], []
+        boundaries, turn_spans, hashes, indices, sys_lens, carry_lens, kinds = [], [], [], [], [], [], []
         pos = 0
-        for doc, start, n in segs:
+        for doc, start, n, carry in segs:
             end = start + n
-            toks = doc.tokens[start:end]
-            input_ids[pos : pos + n] = toks
+            input_ids[pos : pos + n] = doc.tokens[start:end]
             position_ids[pos : pos + n] = np.arange(n)
             prm_active[pos : pos + n] = doc.active[start:end]
-            if n > 1:
-                labels[pos : pos + n - 1] = toks[1:]
-                loss_mask[pos : pos + n - 1] = 1.0
-            if end < len(doc.tokens):  # same document continues: predict its own next token
-                labels[pos + n - 1] = int(doc.tokens[end])
-                loss_mask[pos + n - 1] = 1.0
+            prm_active[pos : pos + carry] = False
+            labels[pos : pos + n], supervised = self._segment_supervision(doc, start, n, carry)
+            loss_mask[pos : pos + n] = supervised
             for s, e in doc.turn_spans:
                 cs, ce = max(s, start), min(e, end)
                 if cs < ce:
@@ -1187,9 +1298,11 @@ class JSONLCPTStreamDataset:
             boundaries.append((pos, pos + n))
             hashes.append(doc.doc_hash)
             indices.append(doc.doc_idx)
+            carry_lens.append(carry)
+            kinds.append(doc.kind)
             pos += n
             cu.append(pos)
-        self.consumed_tokens += fill
+        self.consumed_tokens += fill - sum(carry_lens)  # carried context was consumed by the previous sample
         self.consumed_docs += finished
         self.samples_yielded += 1
         return PackedCPTSample(
@@ -1205,6 +1318,8 @@ class JSONLCPTStreamDataset:
             doc_indices=indices,
             sys_lens=sys_lens,
             num_real_tokens=fill,
+            carry_lens=carry_lens,
+            doc_kinds=kinds,
         )
 
     def __iter__(self) -> Iterator[PackedCPTSample]:
@@ -1226,7 +1341,7 @@ class JSONLCPTStreamDataset:
     )
 
     def _config(self) -> dict[str, Any]:
-        return {
+        config = {
             "files": list(self.files),
             "seq_len": self.seq_len,
             "dp_rank": self.dp_rank,
@@ -1238,6 +1353,12 @@ class JSONLCPTStreamDataset:
             "chat_template": self.chat_template,
             "chat_template_kwargs": json.loads(json.dumps(self.chat_template_kwargs, sort_keys=True)),
         }
+        # listed only when set, so a cursor saved before these options existed still loads with them off
+        if self.prepend_doc_metadata_header:
+            config["prepend_doc_metadata_header"] = True
+        if self.carry_prev_anchor_tokens:
+            config["carry_prev_anchor_tokens"] = self.carry_prev_anchor_tokens
+        return config
 
     def state_dict(self, include_seen_hashes: bool = True) -> dict[str, Any]:
         """JSON-serializable resume cursor.
@@ -1294,7 +1415,7 @@ class JSONLCPTStreamDataset:
         with open(self.files[fidx], "rb") as f:
             f.seek(off)
             line = f.readline()
-        doc = parse_jsonl_record(json.loads(line))
+        doc = parse_jsonl_record(json.loads(line), metadata_header=self.prepend_doc_metadata_header)
         h = compute_doc_hash64(doc)
         if f"{h:016x}" != p["doc_hash"]:
             raise RuntimeError(
@@ -1312,7 +1433,7 @@ class JSONLCPTStreamDataset:
         if state.get("version") != STATE_VERSION:
             raise ValueError(f"Unsupported JSONL CPT state version {state.get('version')}")
         cfg, mine = state["config"], self._config()
-        diff = {k: (cfg.get(k), v) for k, v in mine.items() if cfg.get(k) != v}
+        diff = {k: (cfg.get(k), mine.get(k)) for k in {*cfg, *mine} if cfg.get(k) != mine.get(k)}
         if diff:
             raise ValueError(f"JSONL CPT state config mismatch (saved, current): {diff}")
         self._reset_cursor()
@@ -1339,7 +1460,9 @@ __all__ = [
     "NormalizedDoc",
     "PackedCPTSample",
     "Uint64HashSet",
+    "build_doc_metadata_header",
     "compute_doc_hash64",
+    "group_causal_chat_turns",
     "parse_jsonl_record",
     "render_k3_chat_segments",
     "resolve_jsonl_sources",

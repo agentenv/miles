@@ -1,9 +1,12 @@
 # tests/fast/prm_v6/test_host_sparse_adamw_and_streaming.py
 """Tests for Task 3: HostSparseAdamW, NVMe Checkpointing, int4_sym_g32, and uint32 streaming."""
 
+import gc
 import json
 import os
+import sys
 import tempfile
+import time
 
 import pytest
 import torch
@@ -17,7 +20,17 @@ from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import (
     export_prm_manifest_and_archive,
     quantize_int4_sym_g32,
 )
-from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW, parse_cpulist, partition_slots_proportional
+from miles_plugins.optim import host_sparse_adamw
+from miles_plugins.optim.host_sparse_adamw import (
+    HostSparseAdamW,
+    allocate_host_fp32,
+    allocate_pageable_thp,
+    get_sparse_adamw_lib,
+    parse_cpulist,
+    partition_slots_proportional,
+    plan_pool_workers,
+    pool_worker_cpus,
+)
 from miles_plugins.optim.nvme_dual_slot_ckpt import DualSlotNVMeCheckpointer
 
 
@@ -117,6 +130,210 @@ def test_sparse_adamw_zero_moments_and_async():
     assert (state["exp_avg"] == 0).all()
     assert (state["exp_avg_sq"] == 0).all()
     assert (state["step_s"] == 0).all()
+
+
+# ---------------------------------------------------------------------------
+# Asynchronous overlap: the sync point is wherever the caller needs the weights
+# ---------------------------------------------------------------------------
+
+KERNEL_DELAY_S = 0.15
+
+
+def _slow_kernel_optimizer(param: nn.Parameter) -> HostSparseAdamW:
+    """An always-asynchronous optimizer whose host update takes at least ``KERNEL_DELAY_S``."""
+    opt = HostSparseAdamW([param], lr=1e-3, num_threads=1, sync_warmup_steps=0)
+    apply_kernel = opt._apply_kernel
+
+    def delayed(update):
+        time.sleep(KERNEL_DELAY_S)
+        apply_kernel(update)
+
+    opt._apply_kernel = delayed
+    return opt
+
+
+def test_async_update_overlaps_the_work_before_wait_for_weights():
+    torch.manual_seed(3)
+    initial = torch.randn(16, 32)
+    grads = torch.randn(2, 32)
+    reference_param = nn.Parameter(initial.clone())
+    reference = HostSparseAdamW([reference_param], lr=1e-3, num_threads=1, sync_warmup_steps=10**6)
+    reference.step(active_slot_ids=[1, 5], active_grads=grads)
+    assert not reference.has_pending_async_step and reference.last_async_overlap_ms == 0.0
+
+    # the trainer's order with the sync point at the first layer that reads the table: step, then the next
+    # step's data fetch and frozen early layers, then wait_for_weights
+    param = nn.Parameter(initial.clone())
+    opt = _slow_kernel_optimizer(param)
+    opt.step(active_slot_ids=[1, 5], active_grads=grads)
+    assert opt.has_pending_async_step
+    assert torch.equal(param.data, initial)  # not written yet: nothing before the sync point may read the table
+    time.sleep(2 * KERNEL_DELAY_S)  # "L0..L26": longer than the host update
+    opt.wait_for_weights()
+    assert not opt.has_pending_async_step
+    assert torch.equal(param.data, reference_param.data)
+    overlapped = (opt.last_async_overlap_ms, opt.last_wait_ms)
+    assert overlapped[0] >= 0.9 * KERNEL_DELAY_S * 1e3  # the whole host update ran beside the caller
+    assert overlapped[1] < 0.5 * KERNEL_DELAY_S * 1e3  # so the sync point did not wait for it
+
+    opt.wait_for_weights()  # idempotent: nothing pending, the last update's timings stay
+    opt.synchronize()
+    assert (opt.last_async_overlap_ms, opt.last_wait_ms) == overlapped
+
+    # the old order, waiting right after the step: the caller pays for the whole update
+    param = nn.Parameter(initial.clone())
+    opt = _slow_kernel_optimizer(param)
+    opt.step(active_slot_ids=[1, 5], active_grads=grads)
+    opt.wait_for_weights()
+    assert torch.equal(param.data, reference_param.data)
+    assert opt.last_wait_ms >= 0.9 * KERNEL_DELAY_S * 1e3
+    assert opt.last_async_overlap_ms < 0.5 * KERNEL_DELAY_S * 1e3
+
+
+# ---------------------------------------------------------------------------
+# NUMA placement, CPU affinity and the persistent kernel pool
+# ---------------------------------------------------------------------------
+
+
+def test_pool_workers_stay_on_this_ranks_cpus_of_an_asymmetric_node():
+    # Node 0 has CPUs 0..63, node 1 has 64..104 (41 CPUs; 105..127 are offline / outside the affinity mask)
+    topology = {0: sorted(parse_cpulist("0-63")), 1: sorted(parse_cpulist("64..104"))}
+    plans = [plan_pool_workers(topology, num_threads=13, local_rank=rank, local_world_size=8) for rank in range(8)]
+    for rank, workers in enumerate(plans):
+        assert len(workers) == 13
+        by_node = {node: cpus for node, cpus in workers}
+        # this rank's share: every 8th CPU of each node, 8 of node 0 and 5 or 6 of node 1
+        assert by_node[0] == topology[0][rank::8] and by_node[1] == topology[1][rank::8]
+        assert [node for node, _ in workers] == sorted(node for node, _ in workers)  # node 0's workers first
+        on_node0 = sum(node == 0 for node, _ in workers)
+        # in proportion to the share: 8 CPUs of node 0 against 6 (rank 0) or 5 of node 1
+        assert on_node0 == round(13 * 8 / (8 + len(by_node[1]))) and on_node0 in (7, 8)
+        assert max(cpu for _, cpus in workers for cpu in cpus) <= 104  # never an offline core
+    used = [frozenset(cpu for _, cpus in workers for cpu in cpus) for workers in plans]
+    assert all(not (used[a] & used[b]) for a in range(8) for b in range(a + 1, 8))  # ranks never share a core
+
+    # the environment a launcher gives each rank is the default
+    assert plan_pool_workers({0: [4, 5, 6, 7]}, num_threads=2, local_rank=1, local_world_size=2) == [
+        (0, [5, 7]),
+        (0, [5, 7]),
+    ]
+    # fewer CPUs than ranks on the node: the ranks share them rather than getting none
+    assert plan_pool_workers({0: [2, 3]}, num_threads=1, local_rank=5, local_world_size=8) == [(0, [2, 3])]
+
+
+def _fake_two_node_sysfs(root: str) -> None:
+    for node, cpulist in ((0, "0-1"), (1, "2-3")):
+        os.makedirs(os.path.join(root, f"node{node}"))
+        with open(os.path.join(root, f"node{node}", "cpulist"), "w", encoding="utf-8") as f:
+            f.write(cpulist + "\n")
+
+
+def test_kernel_tasks_follow_the_numa_parts_of_the_host_state(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
+    _fake_two_node_sysfs(str(tmp_path))
+    num_slots, slot_dim = 256, 8
+    torch.manual_seed(11)
+    initial = torch.randn(num_slots, slot_dim)
+    param = nn.Parameter(initial.clone())
+    opt = HostSparseAdamW(
+        [param], lr=1e-3, num_threads=4, sync_warmup_steps=10**6, sysfs_root=str(tmp_path), affinity_mask={0, 1, 2, 3}
+    )
+    assert opt.numa_topology == {0: [0, 1], 1: [2, 3]}
+    assert opt.pool_workers == [(0, [0, 1]), (0, [0, 1]), (1, [2, 3]), (1, [2, 3])]
+    layout = opt._host_layouts[param]
+    assert layout.numa_parts == ((0, 0, 128), (1, 128, 256))  # node 0's workers own the first half of the rows
+
+    every_row = torch.arange(num_slots)
+    assert opt._kernel_tasks(every_row, layout) == [(0, 64, 0), (64, 128, 1), (128, 192, 2), (192, 256, 3)]
+    # rows of node 1's half only go to node 1's workers
+    assert opt._kernel_tasks(torch.arange(128, 256), layout) == [(0, 64, 2), (64, 128, 3)]
+    # rows in no order cannot be cut by node: an even split over all workers
+    assert [worker for _, _, worker in opt._kernel_tasks(every_row.flip(0), layout)] == [0, 1, 2, 3]
+    assert opt._kernel_tasks(torch.arange(8), layout) == []  # few rows: the calling thread
+
+    # the split never changes the result
+    grads = torch.randn(num_slots, slot_dim)
+    single_param = nn.Parameter(initial.clone())
+    single = HostSparseAdamW([single_param], lr=1e-3, num_threads=1, sync_warmup_steps=10**6)
+    for optimizer in (opt, single):
+        for _ in range(3):
+            optimizer.step(active_slot_ids=every_row, active_grads=grads)
+    assert torch.equal(opt.state[param]["master_weight"], single.state[single_param]["master_weight"])
+    assert torch.equal(param.data, single_param.data)
+
+
+def test_kernel_pool_is_persistent_and_pins_only_allowed_cpus():
+    lib = get_sparse_adamw_lib()
+    num_slots, slot_dim = 512, 8
+    param = nn.Parameter(torch.zeros(num_slots, slot_dim))
+    opt = HostSparseAdamW([param], lr=1e-3, num_threads=4, sync_warmup_steps=10**6)
+    assert len(opt.pool_workers) == 4 and lib.sparse_adamw_pool_size() >= 4
+
+    if hasattr(os, "sched_getaffinity"):  # Linux: every worker is pinned inside this process's affinity mask
+        allowed = set(os.sched_getaffinity(0))
+        assert opt.pinned_workers == 4
+        for worker, (_, planned_cpus) in enumerate(opt.pool_workers):
+            pinned = pool_worker_cpus(lib, worker)
+            assert pinned and set(pinned) <= allowed and set(pinned) <= set(planned_cpus)
+    else:
+        assert opt.pinned_workers == 0 and pool_worker_cpus(lib, 0) == []
+
+    grads = torch.randn(num_slots, slot_dim)
+    opt.step(active_slot_ids=torch.arange(num_slots), active_grads=grads)
+    threads_after_first_step = lib.sparse_adamw_pool_threads_created()
+    for _ in range(20):
+        opt.step(active_slot_ids=torch.arange(num_slots), active_grads=grads)
+    opt.zero_moments()
+    assert lib.sparse_adamw_pool_threads_created() == threads_after_first_step  # no thread per call
+    assert pool_worker_cpus(lib, 10**6) == []
+
+
+def test_offline_or_foreign_cpus_are_never_pinned():
+    """An affinity list naming CPUs this process may not use (offline cores, another cgroup's) pins nothing and
+    the update still runs."""
+    foreign_cpus = {100_000, 100_001}  # beyond any machine, and beyond the kernel's CPU mask
+    param = nn.Parameter(torch.zeros(256, 8))
+    opt = HostSparseAdamW([param], lr=1e-3, num_threads=2, sync_warmup_steps=10**6, affinity_mask=foreign_cpus)
+    assert opt.pinned_workers == 0
+    opt.step(active_slot_ids=torch.arange(256), active_grads=torch.ones(256, 8))
+    assert (param.data != 0).all()
+
+
+def test_host_state_uses_pageable_huge_page_mappings_on_linux(monkeypatch):
+    rows, dim = 1024, 1024  # 4 MiB: two huge pages
+    tensor = allocate_host_fp32(rows, dim, numa_parts=((0, 0, rows // 2), (0, rows // 2, rows)))
+    assert tensor.shape == (rows, dim) and tensor.dtype == torch.float32 and not tensor.any()
+    tensor[-1, -1] = 7.0
+    gc.collect()  # the mapping lives as long as the tensor
+    assert tensor[-1, -1] == 7.0 and tensor.sum() == 7.0
+
+    region = allocate_pageable_thp(4 << 20)
+    if sys.platform == "linux":
+        assert region is not None and len(region) == 4 << 20
+    else:
+        assert region is None  # callers fall back to the regular allocator
+    assert allocate_pageable_thp(0) is None
+    small = allocate_host_fp32(4, 4)
+    assert small.shape == (4, 4) and not small.any()
+
+    # an optimizer whose states live in such mappings computes what a regular one does, and snapshots restore
+    torch.manual_seed(5)
+    initial, grads = torch.randn(64, 16), torch.randn(64, 16)
+    regular_param = nn.Parameter(initial.clone())
+    regular = HostSparseAdamW([regular_param], lr=1e-3, num_threads=1, sync_warmup_steps=10**6)
+    monkeypatch.setattr(host_sparse_adamw, "THP_MIN_BYTES", 0)
+    mapped_param = nn.Parameter(initial.clone())
+    mapped = HostSparseAdamW([mapped_param], lr=1e-3, num_threads=1, sync_warmup_steps=10**6)
+    assert torch.equal(mapped.state[mapped_param]["master_weight"], initial)
+    for optimizer in (regular, mapped):
+        optimizer.step(active_slot_ids=torch.arange(64), active_grads=grads)
+    for key in ("master_weight", "exp_avg", "exp_avg_sq", "step_s"):
+        assert torch.equal(mapped.state[mapped_param][key], regular.state[regular_param][key]), key
+    restored_param = nn.Parameter(initial.clone())
+    restored = HostSparseAdamW([restored_param], lr=1e-3, num_threads=1)
+    restored.load_state_dict(mapped.state_dict())
+    assert torch.equal(restored.state[restored_param]["exp_avg_sq"], regular.state[regular_param]["exp_avg_sq"])
 
 
 def test_nvme_checkpoint_reject_workspace_and_space():

@@ -2,19 +2,28 @@
 """Tests for Task 4: Pointer-Swap Teacher, Freeze-Mem OPD, Chunked KL, and OPD Routing Replay."""
 
 import copy
+import json
 
 import pytest
 import torch
 import torch.nn as nn
 
+from miles.backends.megatron_utils import prm_whitebox_opd
 from miles.backends.megatron_utils.prm_whitebox_opd import (
     DEFAULT_MOUNTED_LAYERS,
     ChunkedVocabParallelKL,
+    DualLevelOPDReplayContext,
+    OPDReplayJSONLDataset,
+    OPDReplayOverlongResponse,
+    OPDReplayRecordError,
     PointerSwapWhiteBoxTeacher,
     apply_freeze_mem_dense_opd,
     compute_replayed_gate_weights,
+    left_truncate_opd_sample,
+    parse_opd_replay_record,
     validate_and_prepare_opd_replay,
 )
+from miles.utils.replay_base import routing_replay_manager
 from miles_plugins.optim.host_sparse_adamw import HostSparseAdamW
 
 
@@ -312,3 +321,269 @@ def test_dual_level_opd_replay_differentiable_gate():
     replayed_weights.sum().backward()
     assert gate_logits.grad is not None
     assert (gate_logits.grad.abs().sum() > 0).item()
+
+
+# ----------------------------------------------------------------------------------------------------
+# OPD replay longer than max_seq_len: keep the whole on-policy response, or skip the record
+# ----------------------------------------------------------------------------------------------------
+
+TOP_M = 4
+
+
+def _opd_record(sample_id, prompt_len, response_len, expert_rows="short", turn_spans=None, prefix=2):
+    """A replay record whose per-token fields encode the token position, so a shift is visible."""
+    total = prompt_len + response_len
+    tokens = list(range(1000, 1000 + total))
+    experts = None
+    if expert_rows is not None:
+        rows = total - 1 if expert_rows == "short" else total
+        experts = [[[pos, pos + 1]] for pos in range(rows)]  # [R, 1 MoE layer, top-2]
+    return {
+        "sample_id": sample_id,
+        "prompt_token_ids": tokens[:prompt_len],
+        "output_token_ids": tokens[prompt_len:],
+        "token_ids": tokens,
+        "prm_stage1_bank_ids": [[0] * TOP_M] * prefix + [[pos % 7] * TOP_M for pos in range(prefix, total)],
+        "prm_active_mask": [False] * prefix + [True] * (total - prefix),
+        "turn_spans": [[prefix, total]] if turn_spans is None else turn_spans,
+        "routed_experts": experts,
+        "primary_bank_id": 3,
+        "mode": "thinking",
+    }
+
+
+def test_opd_replay_within_max_seq_len_is_untouched():
+    record = _opd_record("fits", prompt_len=8, response_len=4)
+    for max_seq_len in (None, 12, 64):
+        sample = parse_opd_replay_record(record, max_seq_len=max_seq_len)
+        assert sample.token_ids.tolist() == record["token_ids"]
+        assert sample.prompt_len == sample.response_start == 8 and sample.left_truncated == 0
+        assert sample.turn_spans == [(2, 12)] and sample.routed_experts.shape == (11, 1, 2)
+        assert sample.response_mask().tolist() == [False] * 8 + [True] * 4
+    assert left_truncate_opd_sample(sample, 12) is sample
+
+
+@pytest.mark.parametrize("expert_rows", ["short", "full", None])
+def test_opd_replay_left_truncates_the_prompt_and_keeps_the_whole_response(expert_rows):
+    record = _opd_record(
+        "long-prompt", prompt_len=30, response_len=10, expert_rows=expert_rows, turn_spans=[[0, 10], [20, 30], [2, 40]]
+    )
+    sample = parse_opd_replay_record(record, max_seq_len=16)
+    shift = 24  # 40 tokens -> the last 16: 6 prompt tokens and the 10 generated ones
+    assert sample.left_truncated == shift and sample.prompt_len == sample.response_start == 6
+    assert sample.token_ids.tolist() == record["token_ids"][shift:]
+    assert sample.token_ids[sample.prompt_len :].tolist() == record["output_token_ids"]  # nothing generated is lost
+    assert sample.response_mask().sum().item() == 10
+    # every per-token field moved by the same shift
+    assert sample.prm_stage1_bank_ids.tolist() == record["prm_stage1_bank_ids"][shift:]
+    assert sample.prm_active_mask.tolist() == record["prm_active_mask"][shift:] == [True] * 16
+    assert sample.turn_spans == [(0, 6), (0, 16)]  # [0, 10) is gone, the others are clipped and shifted
+    if expert_rows is None:
+        assert sample.routed_experts is None
+    else:
+        assert sample.routed_experts.shape[0] == (15 if expert_rows == "short" else 16)
+        assert sample.routed_experts[:, 0, 0].tolist() == list(range(shift, shift + sample.routed_experts.shape[0]))
+
+    exact = parse_opd_replay_record(_opd_record("exact", prompt_len=30, response_len=16), max_seq_len=16)
+    assert exact.prompt_len == 0 and exact.left_truncated == 30  # the response alone fills the window
+    assert exact.token_ids.tolist() == list(range(1030, 1046))
+
+
+def test_opd_replay_overlong_or_missing_response_is_never_cut_to_prompt_only():
+    overlong = _opd_record("overlong-response", prompt_len=5, response_len=20)
+    with pytest.raises(OPDReplayOverlongResponse, match="cannot be kept whole"):
+        parse_opd_replay_record(overlong, max_seq_len=16)
+    no_response = _opd_record("prompt-only", prompt_len=20, response_len=0)
+    with pytest.raises(OPDReplayOverlongResponse):
+        parse_opd_replay_record(no_response, max_seq_len=16)
+    assert issubclass(OPDReplayOverlongResponse, OPDReplayRecordError)
+    # within max_seq_len neither is a truncation case
+    assert parse_opd_replay_record(overlong, max_seq_len=25).left_truncated == 0
+    assert parse_opd_replay_record(no_response, max_seq_len=20).prompt_len == 20
+
+
+def _write_replay(path, records):
+    with open(path, "w", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record) + "\n")
+    return str(path)
+
+
+def test_opd_replay_dataset_counts_left_truncated_and_skipped(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(prm_whitebox_opd.logger, "warning", lambda msg, *args: warnings.append(msg % args))
+    replay = _write_replay(
+        tmp_path / "replay.jsonl",
+        [
+            _opd_record("fits", prompt_len=8, response_len=4),
+            _opd_record("long-prompt", prompt_len=30, response_len=10),
+            _opd_record("overlong-response", prompt_len=5, response_len=20),
+            _opd_record("prompt-only", prompt_len=20, response_len=0),
+        ],
+    )
+    dataset = OPDReplayJSONLDataset(replay, max_seq_len=16)
+    samples = list(dataset)
+    assert [s.sample_id for s in samples] == ["fits", "long-prompt"]
+    assert [int(s.token_ids.numel()) for s in samples] == [12, 16] and samples[1].prompt_len == 6
+    assert (dataset.opd_left_truncated, dataset.opd_truncated_skipped) == (1, 2)
+    assert dataset.stats() == {
+        "samples_yielded": 2,
+        "consumed_tokens": 28,
+        "opd_truncated_skipped": 2,
+        "opd_left_truncated": 1,
+    }
+    assert len(warnings) == 3
+    assert sum("opd_truncated_skipped" in w for w in warnings) == 2 and "opd_left_truncated=1" in warnings[0]
+    assert all("max_seq_len=16" in w for w in warnings)
+
+    # without a limit nothing is cut or skipped
+    unlimited = OPDReplayJSONLDataset(replay)
+    assert len(list(unlimited)) == 4 and unlimited.stats()["opd_truncated_skipped"] == 0
+
+    # the counters travel with the cursor; a cursor saved before they existed loads them as 0
+    state = json.loads(json.dumps(dataset.state_dict()))
+    assert state["opd_truncated_skipped"] == 2 and state["opd_left_truncated"] == 1
+    resumed = OPDReplayJSONLDataset(replay, max_seq_len=16)
+    resumed.load_state_dict(state)
+    assert resumed.stats() == dataset.stats()
+    legacy = {key: value for key, value in state.items() if not key.startswith("opd_")}
+    resumed.load_state_dict(legacy)
+    assert (resumed.opd_left_truncated, resumed.opd_truncated_skipped) == (0, 0)
+
+    # a looping stream keeps counting over its epochs and never yields a skipped record
+    looping = OPDReplayJSONLDataset(replay, max_seq_len=16, loop=True)
+    iterator = iter(looping)
+    assert [next(iterator).sample_id for _ in range(5)] == ["fits", "long-prompt", "fits", "long-prompt", "fits"]
+    assert (looping.opd_left_truncated, looping.opd_truncated_skipped, looping.epoch) == (2, 4, 2)
+
+
+def test_opd_replay_dataset_with_only_skipped_records_fails_loudly(tmp_path):
+    replay = _write_replay(
+        tmp_path / "replay.jsonl", [_opd_record(f"overlong-{i}", prompt_len=4, response_len=40) for i in range(3)]
+    )
+    assert list(OPDReplayJSONLDataset(replay, max_seq_len=16)) == []
+    looping = OPDReplayJSONLDataset(replay, max_seq_len=16, loop=True)
+    with pytest.raises(OPDReplayRecordError, match="no usable record.*opd_truncated_skipped=3"):
+        next(iter(looping))
+
+
+# ----------------------------------------------------------------------------------------------------
+# Fail-closed MoE R3 replay hooks (never silently skip when R3 replay is requested or active)
+# ----------------------------------------------------------------------------------------------------
+
+
+class _ModelWithoutR3Hooks(nn.Module):
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.layers = nn.ModuleList([MockTransformerLayer(27, dim=dim)])
+        self.prm_enabled = True
+
+    def set_prm_enabled(self, enabled: bool) -> None:
+        self.prm_enabled = enabled
+
+
+class _ModelWithAttrOnlyR3Toggle(_ModelWithoutR3Hooks):
+    def __init__(self, dim: int = 16):
+        super().__init__(dim=dim)
+        self.moe_r3_replay_enabled = True
+
+
+class _ModelWithR3ReplayHooks(_ModelWithoutR3Hooks):
+    def __init__(self, dim: int = 16):
+        super().__init__(dim=dim)
+        self.prm_replay_calls: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+        self.moe_r3_replay_calls: list[torch.Tensor | None] = []
+        self.moe_r3_replay_enabled = True
+
+    def set_prm_replay(self, bank_ids: torch.Tensor | None, active_mask: torch.Tensor | None) -> None:
+        self.prm_replay_calls.append((bank_ids, active_mask))
+
+    def set_moe_r3_replay(self, routed_experts: torch.Tensor | None) -> None:
+        self.moe_r3_replay_calls.append(routed_experts)
+
+    def set_moe_r3_replay_enabled(self, enabled: bool) -> None:
+        self.moe_r3_replay_enabled = enabled
+
+
+def test_dual_level_opd_replay_context_fails_closed_without_r3_hook():
+    model = _ModelWithoutR3Hooks()
+    banks = torch.tensor([[0, 1], [2, 3]])
+    mask = torch.tensor([True, True])
+    routed_experts = torch.tensor([[[1, 2]], [[3, 4]]])
+
+    ctx = DualLevelOPDReplayContext(model, banks, mask, moe_routed_experts=routed_experts)
+    assert ctx.require_moe_r3_replay is True
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay"):
+        ctx.enter_student_replay()
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay"):
+        ctx.enter_teacher_autonomous()
+    with pytest.raises(RuntimeError, match="set_moe_r3_replay"):
+        with ctx.student_replay_context():
+            pass
+
+    # Explicit require_moe_r3_replay=True also fails closed even when routed_experts is None.
+    explicit_ctx = DualLevelOPDReplayContext(model, banks, mask, moe_routed_experts=None, require_moe_r3_replay=True)
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay"):
+        explicit_ctx.enter_student_replay()
+
+    # Dense model with no R3 experts requested does not fail.
+    dense_ctx = DualLevelOPDReplayContext(model, banks, mask, moe_routed_experts=None)
+    assert dense_ctx.require_moe_r3_replay is False
+    dense_ctx.enter_teacher_autonomous()
+    with dense_ctx.student_replay_context():
+        pass
+
+
+def test_dual_level_opd_replay_context_wires_and_restores_r3_hooks():
+    model = _ModelWithR3ReplayHooks()
+    banks = torch.tensor([[0, 1], [2, 3]])
+    mask = torch.tensor([True, False])
+    routed_experts = torch.tensor([[[1, 2]], [[3, 4]]])
+
+    ctx = DualLevelOPDReplayContext(model, banks, mask, moe_routed_experts=routed_experts)
+    with pytest.raises(ValueError, match="boom"):
+        with ctx.student_replay_context():
+            assert len(model.moe_r3_replay_calls) == 1
+            assert torch.equal(model.moe_r3_replay_calls[0], routed_experts)
+            assert model.prm_replay_calls[0][0] is banks and model.prm_replay_calls[0][1] is mask
+            raise ValueError("boom")
+
+    # Context exit always restores autonomous routing even after an exception.
+    assert model.moe_r3_replay_calls[-1] is None
+    assert model.prm_replay_calls[-1] == (None, None)
+
+
+def test_pointer_swap_teacher_fails_closed_when_r3_toggle_required_or_active(monkeypatch):
+    model = _ModelWithoutR3Hooks()
+    original_weight = model.layers[0].pre_attn.weight.detach().clone()
+
+    # 1. Explicit require_moe_r3_replay=True fails closed immediately in __init__.
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay_enabled"):
+        PointerSwapWhiteBoxTeacher(model, mounted_layers=[27], require_moe_r3_replay=True)
+
+    # 2. Per-call require_moe_r3_replay=True fails closed before mutating pre_attn pointers.
+    teacher = PointerSwapWhiteBoxTeacher(model, mounted_layers=[27])
+    with torch.no_grad():
+        model.layers[0].pre_attn.weight.add_(5.0)
+    student_weight = model.layers[0].pre_attn.weight.detach().clone()
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay_enabled"):
+        with teacher.teacher_context(require_moe_r3_replay=True):
+            pass
+    assert torch.equal(model.layers[0].pre_attn.weight, student_weight)
+    assert not torch.equal(student_weight, original_weight)
+    assert model.prm_enabled is True
+
+    # 3. Active global routing_replay_manager also triggers fail-closed.
+    monkeypatch.setattr(routing_replay_manager, "enabled", True)
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay_enabled"):
+        PointerSwapWhiteBoxTeacher(model, mounted_layers=[27])
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay_enabled"):
+        teacher.swap_to_teacher()
+    monkeypatch.setattr(routing_replay_manager, "enabled", False)
+
+    # 4. Attribute-only moe_r3_replay_enabled model toggles cleanly without a setter method.
+    attr_model = _ModelWithAttrOnlyR3Toggle()
+    attr_teacher = PointerSwapWhiteBoxTeacher(attr_model, mounted_layers=[27], require_moe_r3_replay=True)
+    with attr_teacher.teacher_context():
+        assert attr_model.moe_r3_replay_enabled is False
+    assert attr_model.moe_r3_replay_enabled is True

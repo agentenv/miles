@@ -180,6 +180,8 @@ def _max_abs_diff(a: torch.Tensor, b: torch.Tensor) -> float:
         (2, "bfloat16", 0.35, "sparse"),
         (6, "bfloat16", 0.35, "sparse"),  # 24-node EP=32 x DP=6 layout, DP axis simulated
         (2, "float32", 0.0, "dense"),  # forced dense all_reduce fallback
+        # BF16 dense fallback: an FP32 sum / world size rounded once, the same bits as the sparse path's reference
+        (2, "bfloat16", 0.0, "dense"),
     ],
 )
 def test_dp_sparse_sync_replicas_bit_identical(tmp_path, world_size, dtype_name, ratio, expected_mode):
@@ -341,6 +343,259 @@ def test_cuda_stream_event_async_matches_sync():
     assert torch.equal(outs[0][0], outs[10**6][0])
     assert torch.equal(outs[0][1], outs[10**6][1])
     assert torch.equal(outs[0][1], outs[0][0].to(torch.bfloat16))
+
+
+# ---------------------------------------------------------------------------
+# EDP ZeRO-1: each replica holds the host state of the slot rows it owns
+# ---------------------------------------------------------------------------
+
+ZERO1_VARIANTS = ("sync", "step_async_api")
+
+
+def _zero1_optimizer(param, rank: int, world_size: int, warmup: int, ratio: float) -> HostSparseAdamW:
+    return HostSparseAdamW(
+        [param],
+        lr=LR,
+        num_threads=1,
+        sync_warmup_steps=warmup,
+        dense_fallback_ratio=ratio,
+        edp_rank=rank,
+        edp_world_size=world_size,
+    )
+
+
+def _zero1_worker(rank: int, world_size: int, init_file: str, out_dir: str, dtype_name: str, ratio: float):
+    _init_dist(rank, world_size, init_file)
+    try:
+        edp_group = dist.new_group(list(range(world_size)))
+        dtype = getattr(torch, dtype_name)
+        results = {}
+        for variant in ZERO1_VARIANTS:
+            param = nn.Parameter(_initial_table(dtype))
+            opt = _zero1_optimizer(param, rank, world_size, 10**6 if variant == "sync" else 0, ratio)
+            pending_after_step = []
+            for step in range(STEPS):
+                _local_grad(param, rank, step)
+                if variant == "sync":
+                    opt.step(dp_group=edp_group)
+                else:
+                    opt.step_async(dp_group=edp_group)
+                pending_after_step.append(opt.has_pending_async_step)
+                param.grad = None
+                opt.wait_for_weights()  # the row exchange: a collective every replica enters
+                opt.wait_for_weights()  # idempotent
+                assert not opt.has_pending_async_step
+            saved = opt.state_dict()
+
+            # a fresh replica restores its own shard and rebuilds the whole device table from the masters
+            resumed_param = nn.Parameter(torch.zeros_like(param))
+            resumed = _zero1_optimizer(resumed_param, rank, world_size, 10**6, ratio)
+            resumed.load_state_dict(saved)
+            resumed.restore_device_weights_from_master(edp_group)
+            foreign = _zero1_optimizer(
+                nn.Parameter(_initial_table(dtype)), (rank + 1) % world_size, world_size, 10**6, ratio
+            )
+            try:
+                foreign.load_state_dict(saved)
+                foreign_error = ""
+            except ValueError as exc:
+                foreign_error = str(exc)
+
+            results[variant] = {
+                "owned_range": opt.owned_slot_range(param),
+                "master": opt.state[param]["master_weight"].clone(),
+                "exp_avg_sq": opt.state[param]["exp_avg_sq"].clone(),
+                "step_s": opt.state[param]["step_s"].clone(),
+                "device": param.data.clone(),
+                "host_state_bytes": opt.host_state_bytes(),
+                "pending_after_step": pending_after_step,
+                "ownership_saved": saved[host_sparse_adamw._EDP_OWNERSHIP_KEY],
+                "resumed_device": resumed_param.data.clone(),
+                "resumed_master": resumed.state[resumed_param]["master_weight"].clone(),
+                "foreign_error": foreign_error,
+            }
+        torch.save(results, os.path.join(out_dir, f"rank{rank}.pt"))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "world_size, dtype_name, ratio",
+    [
+        (6, "bfloat16", 0.35),  # the 24-node layout: EDP = 6
+        (2, "bfloat16", 0.35),
+        (2, "bfloat16", 0.0),  # dense-fallback gradient sync feeding the owners
+    ],
+)
+def test_edp_zero1_replicas_match_the_unsharded_optimizer(tmp_path, world_size, dtype_name, ratio):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _spawn(_zero1_worker, world_size, tmp_path, str(out_dir), dtype_name, ratio)
+    results = [torch.load(out_dir / f"rank{rank}.pt") for rank in range(world_size)]
+    dtype = getattr(torch, dtype_name)
+    ref_master, ref_device = _reference_run(world_size, dtype)
+
+    full_state_bytes = HostSparseAdamW([nn.Parameter(_initial_table(dtype))], num_threads=1).host_state_bytes()
+    for variant in ZERO1_VARIANTS:
+        ranges = [results[rank][variant]["owned_range"] for rank in range(world_size)]
+        # the replicas' rows tile the table in rank order
+        assert ranges[0][0] == 0 and ranges[-1][1] == NUM_SLOTS, ranges
+        assert all(ranges[r][1] == ranges[r + 1][0] for r in range(world_size - 1)), ranges
+        for rank in range(world_size):
+            res = results[rank][variant]
+            start, end = res["owned_range"]
+            # the replica keeps FP32 state for its own rows only: 1 / world_size of the unsharded optimizer's
+            assert res["master"].shape == (end - start, SLOT_DIM) and res["step_s"].shape == (end - start,)
+            assert res["host_state_bytes"] * world_size == full_state_bytes
+            # ... and those rows are the unsharded optimizer's, bit for bit
+            assert torch.equal(res["master"], ref_master[start:end]), (variant, rank)
+            # every replica's device table is whole and identical: owners' rows arrived by all_gather
+            assert torch.equal(res["device"], ref_device), (variant, rank)
+            assert res["ownership_saved"] == {"edp_rank": rank, "edp_world_size": world_size}
+            assert torch.equal(res["resumed_master"], res["master"]), (variant, rank)
+            assert torch.equal(res["resumed_device"], ref_device), (variant, rank)
+            assert "only restores into the replica that owns the same rows" in res["foreign_error"]
+            # an asynchronous step leaves the exchange pending until the next sync point; a synchronous one does not
+            assert res["pending_after_step"] == [variant != "sync"] * STEPS, (variant, rank)
+
+    # rows no replica's microbatch hit keep zero moments and zero step counts on their owner
+    hit = torch.zeros(NUM_SLOTS, dtype=torch.bool)
+    for step in range(STEPS):
+        for rank in range(world_size):
+            hit[_microbatch(rank, step)[0]] = True
+    for rank in range(world_size):
+        res = results[rank]["sync"]
+        start, end = res["owned_range"]
+        cold = ~hit[start:end]
+        assert (res["step_s"][cold] == 0).all() and (res["exp_avg_sq"][cold] == 0).all()
+        assert (res["step_s"][~cold] > 0).all()
+
+
+def test_edp_zero1_step_needs_the_edp_group():
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = _zero1_optimizer(param, rank=1, world_size=6, warmup=10**6, ratio=0.35)
+    assert opt.uses_edp_zero1 and opt.owned_slot_range(param) == (NUM_SLOTS // 6, 2 * NUM_SLOTS // 6)
+    _local_grad(param, 0, 0)
+    with pytest.raises(RuntimeError, match="needs the EDP"):
+        opt.step()  # without the group the rows of the other five replicas would never be updated
+    with pytest.raises(ValueError, match="Invalid EDP replica"):
+        HostSparseAdamW([param], edp_rank=6, edp_world_size=6)
+    # an unsharded snapshot does not restore into a sharded replica
+    full = HostSparseAdamW([nn.Parameter(_initial_table(torch.bfloat16))], num_threads=1)
+    with pytest.raises(ValueError, match="only restores into the replica"):
+        opt.load_state_dict(full.state_dict())
+
+
+# ---------------------------------------------------------------------------
+# 85 microbatches per step: bounded sparse gradients, FP32 accumulation
+# ---------------------------------------------------------------------------
+
+MICROBATCHES_PER_STEP = 85  # GBS 2040 / dense DP 24
+
+
+def _microbatch_backward(param: nn.Parameter, microbatch: int) -> torch.Tensor:
+    """One microbatch's sparse backward onto ``param.grad`` (accumulating); returns its dense gradient."""
+    gen = torch.Generator().manual_seed(30_000 + microbatch)
+    ids = torch.randperm(NUM_SLOTS, generator=gen)[:ROWS_PER_MICROBATCH]
+    targets = torch.randn(ROWS_PER_MICROBATCH, SLOT_DIM, generator=gen)
+    probe = nn.Parameter(param.detach().clone())
+    ((F.embedding(ids, probe).float() - targets) ** 2).mean().backward()
+    ((F.embedding(ids, param, sparse=True).float() - targets) ** 2).mean().backward()
+    return probe.grad.detach()
+
+
+def test_uncoalesced_sparse_grads_grow_with_the_microbatch_count():
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1)
+    for microbatch in range(MICROBATCHES_PER_STEP):
+        _microbatch_backward(param, microbatch)
+    # autograd adds COO gradients by joining their entries (on CUDA a plain concatenation): far more stored rows
+    # than the table has
+    assert opt.grad_buffer_rows() > 2 * NUM_SLOTS
+
+
+@pytest.mark.parametrize("coalesce_every_n", [1, 4])
+def test_coalescing_bounds_sparse_grads_over_85_microbatches(coalesce_every_n):
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    fp32_sum = torch.zeros(NUM_SLOTS, SLOT_DIM, dtype=torch.float32)
+    peak = 0
+    for microbatch in range(MICROBATCHES_PER_STEP):
+        fp32_sum += _microbatch_backward(param, microbatch).float()
+        peak = max(peak, opt.grad_buffer_rows())
+        opt.accumulate_or_coalesce_sparse_grads(coalesce_every_n=coalesce_every_n)
+        if (microbatch + 1) % coalesce_every_n == 0:
+            assert param.grad.is_coalesced() and opt.grad_buffer_rows() <= NUM_SLOTS
+    # never more than the table's rows plus the microbatches since the last merge, whatever the microbatch count
+    assert peak <= NUM_SLOTS + coalesce_every_n * ROWS_PER_MICROBATCH < MICROBATCHES_PER_STEP * ROWS_PER_MICROBATCH
+    # no microbatch is lost or counted twice; the sums are BF16 sums, so they match FP32 to BF16 rounding only
+    opt.accumulate_or_coalesce_sparse_grads(coalesce_every_n=1)
+    assert torch.allclose(param.grad.to_dense().float(), fp32_sum, rtol=2e-2, atol=4e-3)
+    with pytest.raises(ValueError, match="coalesce_every_n"):
+        opt.accumulate_or_coalesce_sparse_grads(coalesce_every_n=0)
+
+
+@pytest.mark.parametrize("dtype_name", ["bfloat16", "float32"])
+def test_bounded_fp32_buffer_matches_fp32_accumulation(dtype_name):
+    dtype = getattr(torch, dtype_name)
+    param = nn.Parameter(_initial_table(dtype))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    fp32_sum = torch.zeros(NUM_SLOTS, SLOT_DIM, dtype=torch.float32)
+    buffer_pointers = set()
+    for microbatch in range(MICROBATCHES_PER_STEP):
+        fp32_sum += _microbatch_backward(param, microbatch).float()
+        opt.accumulate_or_coalesce_sparse_grads(use_bounded_fp32_buffer=True)
+        assert param.grad is None  # folded into the buffer: nothing is left to concatenate
+        accumulator = opt._grad_accumulators[param]
+        buffer_pointers.add(accumulator.buffer.data_ptr())
+        assert accumulator.buffer.shape == (NUM_SLOTS, SLOT_DIM) and accumulator.buffer.dtype == torch.float32
+        assert opt.grad_buffer_rows() <= NUM_SLOTS
+    assert len(buffer_pointers) == 1  # one preallocated buffer for the whole step
+
+    opt.materialize_accumulated_grads()
+    assert param.grad.is_sparse and param.grad.is_coalesced() and param.grad.dtype == dtype
+    # the 85 microbatches are summed in FP32 and rounded to the table dtype once
+    assert torch.equal(param.grad.to_dense(), fp32_sum.to(dtype))
+    opt.materialize_accumulated_grads()  # nothing pending: p.grad is left alone
+    assert torch.equal(param.grad.to_dense(), fp32_sum.to(dtype))
+    assert not accumulator.buffer.any() and not accumulator.hit.any()
+
+    # stepping from the buffer is stepping from that gradient
+    expected_param = nn.Parameter(_initial_table(dtype))
+    expected = HostSparseAdamW([expected_param], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    expected_param.grad = fp32_sum.to(dtype)
+    expected.step()
+    opt.zero_grad()
+    for microbatch in range(MICROBATCHES_PER_STEP):
+        _microbatch_backward(param, microbatch)
+        opt.accumulate_or_coalesce_sparse_grads(use_bounded_fp32_buffer=True)
+    opt.step()  # materializes the pending sum itself
+    assert torch.equal(opt.state[param]["master_weight"], expected.state[expected_param]["master_weight"])
+    assert torch.equal(param.data, expected_param.data)
+
+
+def test_zero_grad_discards_a_pending_fp32_sum():
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1, sync_warmup_steps=10**6)
+    _microbatch_backward(param, 0)
+    opt.accumulate_or_coalesce_sparse_grads(use_bounded_fp32_buffer=True)
+    assert opt.grad_buffer_rows() == ROWS_PER_MICROBATCH
+    opt.zero_grad()
+    assert opt.grad_buffer_rows() == 0
+    opt.step()
+    assert param.grad is None and torch.equal(param.data, _initial_table(torch.bfloat16))
+
+
+def test_bounded_fp32_buffer_takes_dense_gradients_too():
+    param = nn.Parameter(_initial_table(torch.bfloat16))
+    opt = HostSparseAdamW([param], lr=LR, num_threads=1)
+    fp32_sum = torch.zeros(NUM_SLOTS, SLOT_DIM, dtype=torch.float32)
+    for microbatch in range(4):
+        grad, _ = _local_grad(param, 0, microbatch)
+        fp32_sum += grad.float()
+        opt.accumulate_or_coalesce_sparse_grads(use_bounded_fp32_buffer=True)
+    opt.materialize_accumulated_grads()
+    assert not param.grad.is_sparse and torch.equal(param.grad, fp32_sum.to(torch.bfloat16))
 
 
 # ---------------------------------------------------------------------------
@@ -777,16 +1032,23 @@ def test_default_num_threads_shares_the_affinity_among_the_nodes_ranks(
 
 
 class _RecordingKernel:
-    """The compiled kernel, recording the thread count of every update call."""
+    """The compiled kernel, recording how many threads every update call uses: the thread count of an inline
+    call, the number of pool tasks of a call that goes to the persistent workers."""
 
     def __init__(self, lib) -> None:
         self._lib = lib
         self.update_threads: list[int] = []
-        self.zero_moments_c = lib.zero_moments_c
+
+    def __getattr__(self, name):
+        return getattr(self._lib, name)
 
     def sparse_adamw_update(self, *args):
         self.update_threads.append(args[-1])
         return self._lib.sparse_adamw_update(*args)
+
+    def sparse_adamw_update_tasks(self, *args):
+        self.update_threads.append(args[-1])
+        return self._lib.sparse_adamw_update_tasks(*args)
 
 
 def test_a_step_with_few_active_rows_runs_on_one_thread():
@@ -807,7 +1069,11 @@ def test_a_step_with_few_active_rows_runs_on_one_thread():
                 active_slot_ids=list(range(active)), active_grads=torch.randn(active, SLOT_DIM, generator=generator)
             )
         opt.synchronize()
-        assert kernel.update_threads == [1, 1, num_threads, num_threads]
+        few_rows, many_rows, all_rows = kernel.update_threads[:2], kernel.update_threads[2], kernel.update_threads[3]
+        assert few_rows == [1, 1]
+        # sorted rows go to the workers of the NUMA node that holds them: all workers only for the whole table
+        assert 1 <= many_rows <= num_threads
+        assert all_rows == num_threads
         outs.append(opt.state[param]["master_weight"].clone())
     assert torch.equal(outs[0], outs[1])  # the thread count never changes the result
 

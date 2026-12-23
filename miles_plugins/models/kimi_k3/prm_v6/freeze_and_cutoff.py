@@ -8,9 +8,13 @@ import torch.nn.functional as F
 
 from .peer_swiglu import BlockAttnResCumulativeCap, CausalMeanCenterer, PeerSwiGLUMemoryTable, PRMV6Layer
 from .pkm_lookahead import PKMLookaheadReader
+from .quant_int4_g32 import normalize_sealed_dense_sha256  # noqa: F401  (re-exported: the seal's one normalizer)
 
 OPD_STAGES = frozenset({"wave1_opd", "wave2_4_opd"})
 PRE_ATTN_UNFROZEN_STAGES = frozenset({"wave1_polish", "wave1_opd"})
+# The dense Reader (q_proj / q_ln / k1 / k2 / gamma) trains and the CausalMeanCenterer EMA moves only while
+# Wave 1 fills and polishes. Wave 1 OPD and every later wave run on the sealed Reader and EMA.
+READER_EMA_TRAINABLE_STAGES = frozenset({"fill", "wave1_polish"})
 VALID_STAGES = frozenset({"fill", "wave1_polish", "wave2_4_cpt"}) | OPD_STAGES
 
 # Transformer layer module path: real Megatron GPTModel ("decoder.layers.{l}") under any number of
@@ -22,6 +26,9 @@ _LAYER_MODULE_RE = re.compile(r"^(?:module\.)*(?:decoder\.)?layers\.(\d+)$")
 _WRAPPER_PREFIX_RE = re.compile(r"^(?:module\.)+")
 # Direct children of a layer that make up pre_attn. "self_attention_res_*" (BlockAttnRes) is not pre_attn.
 _PRE_ATTN_CHILDREN = ("self_attention", "input_layernorm", "pre_attn")
+# The DSA Indexer lives under self_attention ("self_attention.indexer.*") but is not pre_attn: it is never
+# unfrozen, never given to an optimizer and never part of a seal.
+_DSA_INDEXER_NAME_FRAGMENT = "indexer"
 
 
 def compute_param_sha256(param: torch.Tensor) -> str:
@@ -108,19 +115,65 @@ def _resolve_required_prm_mounted_layers(
     return mounted
 
 
+def is_dsa_indexer_param_name(name: str) -> bool:
+    """Whether a dotted parameter name has a path segment that names the DSA Indexer."""
+    return any(_DSA_INDEXER_NAME_FRAGMENT in segment.lower() for segment in name.split("."))
+
+
 def _pre_attn_named_parameters(layer_path: str, layer: nn.Module) -> list[tuple[str, nn.Parameter]]:
+    """The pre_attn parameters of one layer, without the DSA Indexer.
+
+    This is the one owner of "which parameters are pre_attn": the stage freeze, the optimizer groups and the
+    seals all read it, so the Indexer is excluded from all of them at once.
+    """
     named: list[tuple[str, nn.Parameter]] = []
     for child_name in _PRE_ATTN_CHILDREN:
         child = getattr(
             layer, child_name, None
         )  # config-access-exempt: layer implementations expose optional pre_attn submodules
         if isinstance(child, nn.Module):
-            named.extend((f"{layer_path}.{child_name}.{name}", param) for name, param in child.named_parameters())
+            named.extend(
+                (f"{layer_path}.{child_name}.{name}", param)
+                for name, param in child.named_parameters()
+                if not is_dsa_indexer_param_name(f"{child_name}.{name}")
+            )
     return named
+
+
+def _reader_and_ema_named_tensors(layer_path: str, layer: nn.Module) -> list[tuple[str, torch.Tensor]]:
+    """The dense Reader parameters and the CausalMeanCenterer ``ema_mean`` buffer of one mounted layer."""
+    prm_module = layer.prm_module
+    named: list[tuple[str, torch.Tensor]] = []
+    has_reader = has_centerer = False
+    for sub_path, module in prm_module.named_modules():
+        module_path = f"{layer_path}.prm_module.{sub_path}" if sub_path else f"{layer_path}.prm_module"
+        if isinstance(module, PKMLookaheadReader):
+            has_reader = True
+            named.extend((f"{module_path}.{name}", param) for name, param in module.named_parameters())
+        elif isinstance(module, CausalMeanCenterer):
+            has_centerer = True
+            named.append((f"{module_path}.ema_mean", module.ema_mean))
+    if not (has_reader and has_centerer):
+        raise ValueError(
+            f"Mounted layer '{layer_path}' has no PKMLookaheadReader or no CausalMeanCenterer under prm_module: "
+            "its dense state cannot be sealed"
+        )
+    return named
+
+
+def _add_canonical_digests(hashes: dict[str, str], named: list[tuple[str, torch.Tensor]]) -> None:
+    for name, tensor in named:
+        canonical_name = _WRAPPER_PREFIX_RE.sub("", name)
+        if canonical_name in hashes:
+            raise ValueError(f"sealed parameter '{canonical_name}' is reachable through two wrapper paths")
+        hashes[canonical_name] = compute_param_sha256(tensor)
 
 
 def compute_pre_attn_sha256(model: nn.Module, mount_layers: Sequence[int] | None = None) -> dict[str, str]:
     """SHA-256 digests of the pre_attn (self_attention + input_layernorm) parameters on mounted layers.
+
+    The DSA Indexer (``self_attention.indexer.*``) is not pre_attn and is left out. This is the pre_attn part
+    of :func:`compute_sealed_dense_sha256`, which is the seal Waves 2-4 and the Stage 5 merge check.
 
     Keys are the ``named_parameters`` paths without leading ``module.`` wrapper prefixes, e.g.
     ``decoder.layers.27.self_attention.q_a_proj.weight`` on a real Megatron GPTModel (bare, DDP-wrapped
@@ -132,12 +185,26 @@ def compute_pre_attn_sha256(model: nn.Module, mount_layers: Sequence[int] | None
     """
     hashes: dict[str, str] = {}
     for _, layer_path, layer in _resolve_required_prm_mounted_layers(model, mount_layers):
-        for name, param in _pre_attn_named_parameters(layer_path, layer):
-            canonical_name = _WRAPPER_PREFIX_RE.sub("", name)
-            if canonical_name in hashes:
-                raise ValueError(f"pre_attn parameter '{canonical_name}' is reachable through two wrapper paths")
-            hashes[canonical_name] = compute_param_sha256(param)
+        _add_canonical_digests(hashes, _pre_attn_named_parameters(layer_path, layer))
     return hashes
+
+
+def compute_sealed_dense_sha256(model: nn.Module, mount_layers: Sequence[int] | None = None) -> dict[str, str]:
+    """Per-parameter SHA-256 digests of the whole dense state Wave 1 seals, sorted by canonical name.
+
+    Covers, on every mounted layer: pre_attn (without the DSA Indexer), every PKMLookaheadReader parameter
+    (``q_proj`` / ``q_ln`` / ``k1`` / ``k2`` / ``gamma``) and the CausalMeanCenterer ``ema_mean`` buffer. Keys
+    follow :func:`compute_pre_attn_sha256` (no leading ``module.`` wrapper prefixes), e.g.
+    ``decoder.layers.27.prm_module.reader.k1`` and ``decoder.layers.27.prm_module.centerer.ema_mean``.
+    ``normalize_sealed_dense_sha256`` turns the map into the one digest a manifest comparison uses.
+
+    Raises ValueError when no layer is mounted or a mounted layer has no Reader or no centerer.
+    """
+    hashes: dict[str, str] = {}
+    for _, layer_path, layer in _resolve_required_prm_mounted_layers(model, mount_layers):
+        _add_canonical_digests(hashes, _pre_attn_named_parameters(layer_path, layer))
+        _add_canonical_digests(hashes, _reader_and_ema_named_tensors(layer_path, layer))
+    return dict(sorted(hashes.items()))
 
 
 def _to_bank_set(active_banks: Sequence[int] | torch.Tensor | None) -> set[int] | None:
@@ -157,31 +224,26 @@ def apply_prm_stage_freeze(
 ) -> None:
     """Configure trainable parameter subsets for PRM-V6 training stages.
 
-    Supported stages:
-        'fill':
-            Only active wave banks + dense PRM Reader trainable.
-            100% of backbone frozen.
+    Supported stages (the active wave banks are trainable in all of them; everything not listed is frozen):
+        'fill' (Wave 1 Fill):
+            + dense PRM Reader, CausalMeanCenterer EMA moves. pre_attn and 100% of the backbone frozen.
         'wave1_polish':
-            Active wave banks + dense PRM Reader trainable.
-            pre_attn (attention + input layernorm) unfreezes ONLY on mounted PRM layers.
+            + dense PRM Reader, EMA moves, pre_attn (attention + input layernorm) on mounted PRM layers only.
             All other MoE, KDA, other MLA, BlockAttnRes projections, and head frozen.
-        'wave2_4_cpt':
-            Permanently freezes pre_attn and non-wave banks.
-            Only active wave banks + dense PRM Reader trainable.
         'wave1_opd':
-            Mounted PRM pre_attn trainable, active wave banks trainable.
-            Dense reader trainable unless freeze_mem_dense_opd is True.
-        'wave2_4_opd':
-            pre_attn frozen, active wave banks trainable.
-            Dense reader trainable unless freeze_mem_dense_opd is True.
+            + pre_attn on mounted PRM layers. Dense Reader and EMA frozen.
+        'wave2_4_cpt', 'wave2_4_opd':
+            Nothing else: pre_attn, the dense Reader (q_proj / q_ln / k1 / k2 / gamma) and the EMA are the
+            sealed Wave-1 state (see compute_sealed_dense_sha256) and stay frozen for good.
 
-    Both OPD stages also set ``freeze_ema = True`` on every CausalMeanCenterer so the EMA
-    statistics cannot drift during distillation. Other stages leave ``freeze_ema`` untouched.
+    The DSA Indexer (``self_attention.indexer.*``) is not pre_attn and is frozen in every stage.
+    ``freeze_ema`` is set on every CausalMeanCenterer in every stage: False where the EMA moves, True elsewhere.
 
     Args:
         mount_layers: global 0-based mounted layer indices; None means every layer with a prm_module
             (ValueError when there is none, checked before any requires_grad is touched).
         active_banks: bank IDs trained in the current wave; None means all banks.
+        freeze_mem_dense_opd: no effect, kept for existing callers: the Reader is frozen in both OPD stages.
     """
     if stage not in VALID_STAGES:
         raise ValueError(f"Unknown PRM-V6 training stage '{stage}'. Expected one of {sorted(VALID_STAGES)}")
@@ -194,12 +256,11 @@ def apply_prm_stage_freeze(
         param.requires_grad = False
 
     # 2. Configure PRM-V6 modules
-    is_opd = stage in OPD_STAGES
-    dense_reader_trainable = not (is_opd and freeze_mem_dense_opd)
+    reader_ema_trainable = stage in READER_EMA_TRAINABLE_STAGES
 
     for module in model.modules():
         if isinstance(module, PKMLookaheadReader):
-            if dense_reader_trainable:
+            if reader_ema_trainable:
                 for param in module.parameters():
                     param.requires_grad = True
         elif isinstance(module, PeerSwiGLUMemoryTable):
@@ -215,8 +276,8 @@ def apply_prm_stage_freeze(
                 is_active = active_set is None or (bank_id in active_set)
                 bank_table.u.requires_grad = is_active
                 bank_table.v.requires_grad = is_active
-        elif isinstance(module, CausalMeanCenterer) and is_opd:
-            module.freeze_ema = True
+        elif isinstance(module, CausalMeanCenterer):
+            module.freeze_ema = not reader_ema_trainable
 
     # 3. Unfreeze pre_attn ONLY on mounted PRM layers for wave1_polish and wave1_opd
     if stage in PRE_ATTN_UNFROZEN_STAGES:

@@ -1,4 +1,9 @@
+import json
+import os
+
+import pytest
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from miles_plugins.models.kimi_k3.prm_v6 import (
@@ -11,10 +16,21 @@ from miles_plugins.models.kimi_k3.prm_v6 import (
     PRMV6Layer,
     apply_single_layer_softcap,
     compute_model_frozen_params_sha256,
+    compute_pre_attn_sha256,
+    compute_sealed_dense_sha256,
     configure_prm_v6_trainable_stage,
+    export_prm_manifest_and_archive,
+    freeze_and_cutoff,
     get_edp_host_ownership,
+    merge_wave_int4_archives,
+    merge_waves,
+    normalize_sealed_dense_sha256,
+    quant_int4_g32,
     snake_pair_banks,
 )
+
+ALL_STAGES = ("fill", "wave1_polish", "wave1_opd", "wave2_4_cpt", "wave2_4_opd")
+READER_PARAMS = ("q_proj.weight", "q_ln.weight", "k1", "k2", "gamma")
 
 
 class TestRouterHyb13:
@@ -486,3 +502,431 @@ class TestSharding:
         assert len(owned_edp1) == 8
         assert sorted(owned_edp0 + owned_edp1) == list(range(16))
         assert set(owned_edp0).isdisjoint(set(owned_edp1))
+
+
+def _model_with_dsa_indexer() -> IsomorphicKimiK31BlockAttnResModel:
+    """The isomorphic model with a DSA Indexer under self_attention on every layer, as on the real MLA."""
+    model = IsomorphicKimiK31BlockAttnResModel(
+        hidden_size=32, num_layers=4, cutoff_layer=2, prm_mount_layers=(2, 3), total_banks=4
+    )
+    for layer in model.layers:
+        layer.self_attention.indexer = nn.Linear(32, 4)
+    return model
+
+
+def _trainable(model: nn.Module) -> set[str]:
+    return {name for name, param in model.named_parameters() if param.requires_grad}
+
+
+def _centerers(model: nn.Module) -> list[CausalMeanCenterer]:
+    return [module for module in model.modules() if isinstance(module, CausalMeanCenterer)]
+
+
+class TestSealedDenseFreezeContract:
+    """Scheme A: Wave 1 seals pre_attn + Reader + EMA; Waves 2-4 train banks only; the DSA Indexer never trains."""
+
+    def test_dsa_indexer_is_never_unfrozen_nor_sealed(self) -> None:
+        model = _model_with_dsa_indexer()
+        for stage in ALL_STAGES:
+            configure_prm_v6_trainable_stage(model, stage, active_bank_ids=[0, 2])
+            assert not any("indexer" in name for name in _trainable(model)), stage
+        # the control: in Polish the rest of self_attention does unfreeze on the mounted layers
+        configure_prm_v6_trainable_stage(model, "wave1_polish", active_bank_ids=[0, 2])
+        assert "layers.2.self_attention.weight" in _trainable(model)
+        assert not model.layers[2].self_attention.indexer.weight.requires_grad
+
+        pre_attn = compute_pre_attn_sha256(model)
+        sealed = compute_sealed_dense_sha256(model)
+        assert "layers.2.self_attention.weight" in pre_attn
+        assert not any("indexer" in name for name in (*pre_attn, *sealed))
+        # the Indexer is outside the seal: changing it does not break the seal
+        with torch.no_grad():
+            model.layers[2].self_attention.indexer.weight.add_(1.0)
+        assert compute_sealed_dense_sha256(model) == sealed
+
+        assert freeze_and_cutoff.is_dsa_indexer_param_name("self_attention.indexer.proj.weight")
+        assert not freeze_and_cutoff.is_dsa_indexer_param_name("self_attention.q_a_proj.weight")
+
+    def test_stage_matrix_of_reader_ema_and_pre_attn(self) -> None:
+        model = _model_with_dsa_indexer()
+        expected = {  # stage -> (Reader trainable and EMA moving, pre_attn trainable)
+            "fill": (True, False),
+            "wave1_polish": (True, True),
+            "wave1_opd": (False, True),
+            "wave2_4_cpt": (False, False),
+            "wave2_4_opd": (False, False),
+        }
+        assert set(expected) == set(ALL_STAGES)
+        for stage, (reader_ema, pre_attn) in expected.items():
+            # start from the opposite EMA state: the stage must set it, not inherit it
+            for centerer in _centerers(model):
+                centerer.freeze_ema = reader_ema
+            configure_prm_v6_trainable_stage(model, stage, active_bank_ids=[0, 2])
+            trainable = _trainable(model)
+            for layer_idx in (2, 3):
+                for param in READER_PARAMS:
+                    assert (f"layers.{layer_idx}.prm_module.reader.{param}" in trainable) == reader_ema, stage
+                assert (f"layers.{layer_idx}.self_attention.weight" in trainable) == pre_attn, stage
+                assert (f"layers.{layer_idx}.input_layernorm.weight" in trainable) == pre_attn, stage
+            assert all(centerer.freeze_ema == (not reader_ema) for centerer in _centerers(model)), stage
+            assert {name for name in trainable if ".banks." in name} == {
+                f"shared_memory_table.banks.{bank_id}.{part}" for bank_id in (0, 2) for part in "uv"
+            }, stage
+            assert "layers.0.self_attention.weight" not in trainable
+
+        # the legacy flag changes nothing: the Reader is frozen in OPD either way
+        for flag in (False, True):
+            configure_prm_v6_trainable_stage(model, "wave1_opd", active_bank_ids=[0], freeze_mem_dense_opd=flag)
+            assert not any(".reader." in name for name in _trainable(model))
+
+    @pytest.mark.parametrize("stage", ["wave2_4_cpt", "wave2_4_opd"])
+    def test_wave2_4_training_step_leaves_the_sealed_dense_state_bit_exact(self, stage: str) -> None:
+        torch.manual_seed(7)
+        model = _model_with_dsa_indexer()
+        model.train()
+        for bank in model.shared_memory_table.banks:
+            bank.v.data.normal_(0.0, 1.0)
+        sealed = compute_sealed_dense_sha256(model)
+
+        configure_prm_v6_trainable_stage(model, stage, active_bank_ids=[0])
+        bank_before = model.shared_memory_table.banks[0].v.detach().clone()
+        optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=0.1)
+        active_banks = torch.zeros(2, 2, dtype=torch.long)
+        mask = torch.tensor([True, True])
+        out = model(torch.randn(2, 32), active_banks, mask, use_cutoff=True)
+        (out**2).sum().backward()
+        optimizer.step()
+        for centerer in _centerers(model):
+            centerer.step_ema(torch.randn(5, 32), torch.ones(5, dtype=torch.bool))
+
+        assert not torch.equal(model.shared_memory_table.banks[0].v, bank_before)  # the wave's bank did train
+        assert compute_sealed_dense_sha256(model) == sealed
+
+    def test_fill_moves_the_ema_so_the_seal_is_not_vacuous(self) -> None:
+        model = _model_with_dsa_indexer()
+        model.train()
+        sealed = compute_sealed_dense_sha256(model)
+        configure_prm_v6_trainable_stage(model, "fill", active_bank_ids=[0])
+        model.layers[2].prm_module.centerer.step_ema(torch.ones(5, 32), torch.ones(5, dtype=torch.bool))
+        drifted = compute_sealed_dense_sha256(model)
+        assert {name for name in sealed if sealed[name] != drifted[name]} == {"layers.2.prm_module.centerer.ema_mean"}
+
+    def test_sealed_dense_sha256_covers_pre_attn_reader_and_ema(self) -> None:
+        model = _model_with_dsa_indexer()
+        sealed = compute_sealed_dense_sha256(model)
+        expected_names = set()
+        for layer_idx in (2, 3):
+            expected_names |= {f"layers.{layer_idx}.{child}.weight" for child in ("self_attention", "input_layernorm")}
+            expected_names |= {f"layers.{layer_idx}.prm_module.reader.{param}" for param in READER_PARAMS}
+            expected_names.add(f"layers.{layer_idx}.prm_module.centerer.ema_mean")
+        assert set(sealed) == expected_names
+        assert list(sealed) == sorted(sealed)
+        assert all(len(digest) == 64 for digest in sealed.values())
+        pre_attn = compute_pre_attn_sha256(model)
+        assert {name: sealed[name] for name in pre_attn} == pre_attn
+        assert compute_sealed_dense_sha256(model, mount_layers=[3]).keys() == {n for n in sealed if ".3." in n}
+
+        # every sealed tensor is really hashed: tampering with one changes exactly its digest
+        reader, centerer = model.layers[3].prm_module.reader, model.layers[3].prm_module.centerer
+        tampered = {
+            "layers.3.prm_module.reader.k1": reader.k1,
+            "layers.3.prm_module.reader.gamma": reader.gamma,
+            "layers.3.prm_module.reader.q_ln.weight": reader.q_ln.weight,
+            "layers.3.prm_module.centerer.ema_mean": centerer.ema_mean,
+            "layers.3.self_attention.weight": model.layers[3].self_attention.weight,
+        }
+        for name, tensor in tampered.items():
+            original = tensor.detach().clone()
+            with torch.no_grad():
+                tensor.add_(0.5)
+            current = compute_sealed_dense_sha256(model)
+            assert {key for key in sealed if sealed[key] != current[key]} == {name}
+            with torch.no_grad():
+                tensor.copy_(original)
+        assert compute_sealed_dense_sha256(model) == sealed
+
+        # one normalizer, shared with the manifest side: a map and its digest are the same seal
+        assert freeze_and_cutoff.normalize_sealed_dense_sha256 is quant_int4_g32.normalize_sealed_dense_sha256
+        digest = normalize_sealed_dense_sha256(sealed)
+        assert digest == normalize_sealed_dense_sha256(dict(reversed(sealed.items())))
+        assert digest == normalize_sealed_dense_sha256(digest.upper())
+        assert normalize_sealed_dense_sha256(None) is None and normalize_sealed_dense_sha256({}) is None
+        with pytest.raises(ValueError, match="sealed_dense_sha256"):
+            normalize_sealed_dense_sha256("not-a-digest")
+
+    def test_sealing_a_model_without_mounted_layers_is_an_error(self) -> None:
+        model = IsomorphicKimiK31BlockAttnResModel(hidden_size=32, num_layers=2, cutoff_layer=1, prm_mount_layers=())
+        with pytest.raises(ValueError, match="No PRM-mounted transformer layer"):
+            compute_sealed_dense_sha256(model)
+
+
+EXPORT_HIDDEN = 32
+EXPORT_SLOTS = 6
+EXPORT_LAYERS = [27, 31]
+SEAL_A = {"layers.27.prm_module.reader.k1": "ab" * 32, "layers.27.prm_module.centerer.ema_mean": "cd" * 32}
+SEAL_B = {"layers.27.prm_module.reader.k1": "ab" * 32, "layers.27.prm_module.centerer.ema_mean": "ef" * 32}
+
+
+def _well_conditioned_weights(seed: int) -> torch.Tensor:
+    """Uniform weights: about 23 dB after int4_sym_g32, well above the 19.5 dB gate. Slots 0 and 1 are untrained."""
+    generator = torch.Generator().manual_seed(seed)
+    weights = torch.rand(EXPORT_SLOTS, 2 * EXPORT_HIDDEN, generator=generator) * 2.0 - 1.0
+    weights[:2] = 0.0
+    return weights
+
+
+def _outlier_weights() -> torch.Tensor:
+    """One 8.0 per 32-wide group forces a scale of 8/7, so every 0.5 around it rounds to 0: about 10 dB."""
+    weights = torch.full((EXPORT_SLOTS, 2 * EXPORT_HIDDEN), 0.5)
+    weights[:, ::32] = 8.0
+    return weights
+
+
+def _export(output_dir, wave_id: int, bank_ids: list[int], weights=None, **kwargs):
+    if weights is None:
+        weights = {
+            (layer_idx, bank_id): _well_conditioned_weights(1000 * wave_id + 10 * layer_idx + bank_id)
+            for layer_idx in EXPORT_LAYERS
+            for bank_id in bank_ids
+        }
+    return export_prm_manifest_and_archive(
+        output_dir=str(output_dir),
+        wave_id=wave_id,
+        hidden_size=EXPORT_HIDDEN,
+        bank_weights=weights,
+        active_bank_ids=bank_ids,
+        mount_layers=EXPORT_LAYERS,
+        pkm_grid_size=2,
+        pkm_heads=2,
+        total_banks=8,
+        **kwargs,
+    )
+
+
+def _read_json(path) -> dict:
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _edit_manifest(wave_dir, edit) -> None:
+    path = os.path.join(str(wave_dir), "prm_manifest.json")
+    manifest = _read_json(path)
+    edit(manifest)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+
+
+class TestExportSqnrGate:
+    """Task 6.1: the export refuses to sign a manifest below SQNR 19.5 dB and records the seal it was trained on."""
+
+    def test_passing_export_records_sqnr_and_sealed_dense_seal(self, tmp_path) -> None:
+        manifest_path, manifest = _export(tmp_path / "wave1", 1, [0, 1], sealed_dense_sha256=SEAL_A)
+        assert _read_json(manifest_path) == manifest
+        assert manifest["sealed_dense_sha256"] == SEAL_A and manifest["pre_attn_sha256"] is None
+
+        summary = manifest["sqnr_summary"]
+        assert summary["min_sqnr_db_threshold"] == 19.5 and summary["verified"] is True
+        assert set(summary["per_layer_sqnr_db"]) == {"27", "31"}
+        assert all(sqnr_db >= 19.5 for sqnr_db in summary["per_layer_sqnr_db"].values())
+        assert summary["min_layer_sqnr_db"] == min(summary["per_layer_sqnr_db"].values())
+        assert summary["global_mean_sqnr_db"] >= 19.5
+        # the two all-zero slots of every shard are left out
+        trained_slots = EXPORT_SLOTS - 2
+        assert summary["per_layer_nonzero_slots"] == {"27": 2 * trained_slots, "31": 2 * trained_slots}
+        assert summary["nonzero_slots"] == 4 * trained_slots
+        for shard in manifest["shards"]:
+            assert shard["nonzero_slots"] == trained_slots and shard["sqnr_db"] >= 19.5
+
+    def test_all_zero_export_has_no_sqnr_and_passes(self, tmp_path) -> None:
+        weights = {(layer_idx, 0): torch.zeros(EXPORT_SLOTS, 2 * EXPORT_HIDDEN) for layer_idx in EXPORT_LAYERS}
+        _, manifest = _export(tmp_path / "zero", 1, [0], weights=weights)
+        summary = manifest["sqnr_summary"]
+        assert summary["nonzero_slots"] == 0
+        assert summary["global_mean_sqnr_db"] is None and summary["min_layer_sqnr_db"] is None
+        assert summary["per_layer_sqnr_db"] == {"27": None, "31": None}
+        assert all(shard["sqnr_db"] is None and shard["nonzero_slots"] == 0 for shard in manifest["shards"])
+
+    def test_outlier_layer_below_gate_writes_no_manifest(self, tmp_path) -> None:
+        wave_dir = tmp_path / "wave1"
+        manifest_path, _ = _export(wave_dir, 1, [0])  # an earlier, valid export of the same directory
+        assert os.path.isfile(manifest_path)
+
+        # layer 27 stays well conditioned; only layer 31 carries the outliers
+        weights = {(27, 0): _well_conditioned_weights(1), (31, 0): _outlier_weights()}
+        with pytest.raises(ValueError, match=r"below the SQNR gate of 19.5 dB.*'31'"):
+            _export(wave_dir, 1, [0], weights=weights)
+        assert not os.path.exists(manifest_path)  # the stale manifest is gone too: the directory is no archive
+        assert not os.path.exists(manifest_path + ".partial")
+
+        # the gate is configurable, and can be turned off without losing the record
+        _, manifest = _export(wave_dir, 1, [0], weights=weights, min_sqnr_db=5.0)
+        assert manifest["sqnr_summary"]["min_sqnr_db_threshold"] == 5.0
+        assert 5.0 <= manifest["sqnr_summary"]["per_layer_sqnr_db"]["31"] < 19.5
+        assert manifest["sqnr_summary"]["min_layer_sqnr_db"] == manifest["sqnr_summary"]["per_layer_sqnr_db"]["31"]
+        _, manifest = _export(wave_dir, 1, [0], weights=weights, verify_sqnr=False)
+        assert manifest["sqnr_summary"]["verified"] is False
+        assert manifest["sqnr_summary"]["per_layer_sqnr_db"]["31"] < 19.5
+
+    def test_pre_attn_only_seal_is_mapped_and_both_seals_are_validated(self, tmp_path) -> None:
+        _, manifest = _export(tmp_path / "old_style", 1, [0], pre_attn_sha256=SEAL_A)
+        assert manifest["pre_attn_sha256"] == SEAL_A and manifest["sealed_dense_sha256"] == SEAL_A
+        _, manifest = _export(tmp_path / "both", 1, [0], pre_attn_sha256="12" * 32, sealed_dense_sha256=SEAL_A)
+        assert manifest["pre_attn_sha256"] == "12" * 32 and manifest["sealed_dense_sha256"] == SEAL_A
+        _, manifest = _export(tmp_path / "unsealed", 1, [0])
+        assert manifest["pre_attn_sha256"] is None and manifest["sealed_dense_sha256"] is None
+
+        for bad in ({"pre_attn_sha256": "xyz"}, {"sealed_dense_sha256": {"name": "xyz"}}):
+            with pytest.raises(ValueError, match="not a SHA-256 hex digest"):
+                _export(tmp_path / "malformed", 1, [0], **bad)
+        assert not os.path.exists(tmp_path / "malformed")
+
+
+def _export_four_waves(root, seals=(SEAL_A, SEAL_A, SEAL_A, SEAL_A)) -> list[str]:
+    wave_dirs = []
+    for wave_id, seal in zip((1, 2, 3, 4), seals, strict=True):
+        wave_dir = root / f"wave{wave_id}"
+        _export(wave_dir, wave_id, [2 * (wave_id - 1), 2 * (wave_id - 1) + 1], sealed_dense_sha256=seal)
+        wave_dirs.append(str(wave_dir))
+    return wave_dirs
+
+
+class TestStage5MergeAuthority:
+    """Task 7.1: merge_wave_int4_archives and its CLI are the one Stage 5 merge, strict on the sealed dense state."""
+
+    def test_merge_checks_sealed_dense_seal_before_copying(self, tmp_path) -> None:
+        wave_dirs = _export_four_waves(tmp_path)
+        out_dir = tmp_path / "merged"
+        manifest_path, merged = merge_wave_int4_archives(wave_dirs, str(out_dir), expected_sealed_dense_sha256=SEAL_A)
+        assert _read_json(manifest_path) == merged
+        assert merged["sealed_dense_sha256"] == SEAL_A and merged["covers_all_banks"] is True
+        assert len(merged["shards"]) == 16 and all(len(shard["sha256"]) == 64 for shard in merged["shards"])
+        summary = merged["sqnr_summary"]
+        assert summary["verified"] is True and summary["waves_without_sqnr"] == []
+        assert set(summary["per_wave"]) == {"1", "2", "3", "4"}
+        assert summary["min_layer_sqnr_db"] == min(wave["min_layer_sqnr_db"] for wave in summary["per_wave"].values())
+        assert summary["nonzero_slots"] == 16 * (EXPORT_SLOTS - 2) and summary["global_mean_sqnr_db"] >= 19.5
+
+        # the digest of the map, or no expectation at all, is the same seal
+        digest = normalize_sealed_dense_sha256(SEAL_A)
+        _, by_digest = merge_wave_int4_archives(
+            wave_dirs, str(tmp_path / "by_digest"), expected_sealed_dense_sha256=digest
+        )
+        assert by_digest["sealed_dense_sha256"] == digest
+        _, implied = merge_wave_int4_archives(wave_dirs, str(tmp_path / "implied"))
+        assert implied["sealed_dense_sha256"] == SEAL_A
+
+        with pytest.raises(ValueError, match="different sealed dense state"):
+            merge_wave_int4_archives(wave_dirs, str(tmp_path / "wrong"), expected_sealed_dense_sha256=SEAL_B)
+        assert not os.path.exists(tmp_path / "wrong")
+
+    def test_merge_rejects_a_drifted_or_unsealed_wave(self, tmp_path) -> None:
+        drifted = _export_four_waves(tmp_path / "drifted", seals=(SEAL_A, SEAL_A, SEAL_B, SEAL_A))
+        for expected in (None, SEAL_A):
+            with pytest.raises(ValueError, match="different sealed dense state"):
+                merge_wave_int4_archives(drifted, str(tmp_path / "out"), expected_sealed_dense_sha256=expected)
+        with pytest.raises(ValueError, match="different sealed dense state"):
+            merge_wave_int4_archives(drifted, str(tmp_path / "out"), require_pre_attn_seal=False)
+
+        unsealed = _export_four_waves(tmp_path / "unsealed", seals=(SEAL_A, None, SEAL_A, SEAL_A))
+        with pytest.raises(ValueError, match="records no sealed dense state"):
+            merge_wave_int4_archives(unsealed, str(tmp_path / "out"))
+        with pytest.raises(ValueError, match="records no sealed dense state"):
+            merge_wave_int4_archives(
+                unsealed, str(tmp_path / "out"), expected_sealed_dense_sha256=SEAL_A, require_pre_attn_seal=False
+            )
+        assert not os.path.exists(tmp_path / "out")
+        _, merged = merge_wave_int4_archives(unsealed, str(tmp_path / "opt_out"), require_pre_attn_seal=False)
+        assert merged["sealed_dense_sha256"] == SEAL_A
+
+    def test_merge_accepts_a_manifest_from_before_the_sealed_dense_key(self, tmp_path) -> None:
+        wave_dirs = _export_four_waves(tmp_path)
+
+        def to_old_manifest(manifest: dict) -> None:
+            manifest["pre_attn_sha256"] = manifest.pop("sealed_dense_sha256")
+            del manifest["sqnr_summary"]
+
+        _edit_manifest(wave_dirs[1], to_old_manifest)
+        # mixed: wave 2 names a pre_attn seal, the others do not -> the pre_attn seal cannot be shown to be shared
+        with pytest.raises(ValueError, match="records no sealed pre_attn"):
+            merge_wave_int4_archives(wave_dirs, str(tmp_path / "mixed"), expected_sealed_dense_sha256=SEAL_A)
+        for wave_dir in (wave_dirs[0], wave_dirs[2], wave_dirs[3]):
+            _edit_manifest(wave_dir, to_old_manifest)
+        _, merged = merge_wave_int4_archives(wave_dirs, str(tmp_path / "old"), expected_sealed_dense_sha256=SEAL_A)
+        assert merged["sealed_dense_sha256"] == SEAL_A and merged["pre_attn_sha256"] == SEAL_A
+        assert merged["sqnr_summary"]["waves_without_sqnr"] == [1, 2, 3, 4]
+        assert merged["sqnr_summary"]["verified"] is False and merged["sqnr_summary"]["min_layer_sqnr_db"] is None
+
+    def test_cli_merges_and_prints_the_report(self, tmp_path, capsys) -> None:
+        wave_dirs = _export_four_waves(tmp_path)
+        seal_file = tmp_path / "sealed_pre_attn_sha256.json"
+        seal_file.write_text(json.dumps({"wave_id": 1, "sha256": SEAL_A}), encoding="utf-8")
+        report_path = tmp_path / "reports" / "merge.json"
+
+        exit_code = merge_waves.main(
+            [
+                "--wave-dirs",
+                *reversed(wave_dirs),
+                "--output-dir",
+                str(tmp_path / "merged"),
+                "--sealed-dense-sha256",
+                str(seal_file),
+                "--json-report",
+                str(report_path),
+            ]
+        )
+        assert exit_code == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report == _read_json(report_path)
+        assert report["status"] == "merged" and report["wave_ids"] == [1, 2, 3, 4]
+        assert report["num_shards"] == 16 and report["covers_all_banks"] is True
+        assert report["sealed_dense_sha256"] == normalize_sealed_dense_sha256(SEAL_A)
+        assert report["sqnr_summary"]["min_layer_sqnr_db"] >= 19.5 and "per_wave" not in report["sqnr_summary"]
+        manifest_path = tmp_path / "merged" / "prm_manifest.json"
+        assert report["manifest_path"] == str(manifest_path)
+        assert report["manifest_sha256"] == quant_int4_g32._sha256_file(str(manifest_path))
+
+        # a bare map file and a hex digest name the same seal
+        seal_file.write_text(json.dumps(SEAL_A), encoding="utf-8")
+        for index, seal_arg in enumerate((str(seal_file), normalize_sealed_dense_sha256(SEAL_A).upper())):
+            args = ["--wave-dirs", *wave_dirs, "--output-dir", str(tmp_path / f"again{index}")]
+            assert merge_waves.main([*args, "--sealed-dense-sha256", seal_arg]) == 0
+        capsys.readouterr()
+
+    def test_cli_rejects_mismatch_and_missing_seal_with_nonzero_exit(self, tmp_path, capsys) -> None:
+        wave_dirs = _export_four_waves(tmp_path / "ok")
+        out_dir = tmp_path / "out"
+        report_path = tmp_path / "rejected.json"
+        base = ["--wave-dirs", *wave_dirs, "--output-dir", str(out_dir), "--json-report", str(report_path)]
+
+        assert merge_waves.main([*base, "--sealed-dense-sha256", normalize_sealed_dense_sha256(SEAL_B)]) == 1
+        captured = capsys.readouterr()
+        assert captured.out == "" and "different sealed dense state" in captured.err
+        assert _read_json(report_path)["status"] == "rejected"
+        assert "different sealed dense state" in _read_json(report_path)["error"]
+        assert not out_dir.exists()
+
+        assert merge_waves.main([*base, "--sealed-dense-sha256", str(tmp_path / "no_such_seal.json")]) == 1
+        assert "neither a SHA-256 hex digest nor an existing file" in capsys.readouterr().err
+        empty_seal = tmp_path / "empty_seal.json"
+        empty_seal.write_text(json.dumps({"wave_id": 1, "sha256": {}}), encoding="utf-8")
+        assert merge_waves.main([*base, "--sealed-dense-sha256", str(empty_seal)]) == 1
+        assert "empty seal" in capsys.readouterr().err
+
+        # one wave drifted, one wave unsealed, one wave directory missing: all rejected, nothing merged
+        drifted = _export_four_waves(tmp_path / "drifted", seals=(SEAL_A, SEAL_B, SEAL_A, SEAL_A))
+        unsealed = _export_four_waves(tmp_path / "unsealed", seals=(SEAL_A, SEAL_A, SEAL_A, None))
+        for dirs, reason in (
+            (drifted, "different sealed dense state"),
+            (unsealed, "records no sealed dense state"),
+            ([*wave_dirs[:3], str(tmp_path / "wave9")], "Wave manifest not found"),
+        ):
+            assert merge_waves.main(["--wave-dirs", *dirs, "--output-dir", str(out_dir)]) == 1
+            assert reason in capsys.readouterr().err
+        assert not out_dir.exists()
+
+        # --allow-unsealed lets the unsealed wave through, never the drifted one
+        assert merge_waves.main(["--wave-dirs", *unsealed, "--output-dir", str(out_dir), "--allow-unsealed"]) == 0
+        assert json.loads(capsys.readouterr().out)["sealed_dense_sha256"] == normalize_sealed_dense_sha256(SEAL_A)
+        drift_args = ["--wave-dirs", *drifted, "--output-dir", str(tmp_path / "drift_out"), "--allow-unsealed"]
+        assert merge_waves.main(drift_args) == 1
+        capsys.readouterr()

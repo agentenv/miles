@@ -67,34 +67,92 @@ def snake_pair_banks(
     return node_banks
 
 
+# Host FP32 tensors HostSparseAdamW keeps per slot row: master weight, exp_avg, exp_avg_sq.
+HOST_FP32_TENSORS_PER_SLOT = 3
+_FP32_BYTES = 4
+_STEP_COUNTER_BYTES = 4  # int32 step_s, one per slot row
+# u and v: every bank of a mounted layer holds two [slots, hidden] tables.
+TABLES_PER_BANK = 2
+
+
+def edp_host_slot_range(num_items: int, edp_rank: int, edp_world_size: int) -> tuple[int, int]:
+    """``[start, end)`` of the ``num_items`` consecutive items EDP replica ``edp_rank`` owns.
+
+    The ``edp_world_size`` ranges are disjoint, cover ``[0, num_items)`` in rank order and differ in length by at
+    most one, for any ``edp_world_size`` (2, 6, ...) whether or not it divides ``num_items``. This is the one
+    ownership rule of the EDP ZeRO-1 host state: HostSparseAdamW applies it to the rows of every local table
+    shard ``[local_slots, hidden]``, so a replica keeps the FP32 master / exp_avg / exp_avg_sq of its range only.
+    """
+    if edp_world_size < 1 or not 0 <= edp_rank < edp_world_size:
+        raise ValueError(f"Invalid EDP replica: edp_rank={edp_rank}, edp_world_size={edp_world_size}")
+    if num_items < 0:
+        raise ValueError(f"num_items must be >= 0, got {num_items}")
+    return num_items * edp_rank // edp_world_size, num_items * (edp_rank + 1) // edp_world_size
+
+
 def get_edp_host_ownership(
     node_id: int,
     edp_rank: int,
     node_banks: Sequence[int],
     num_edp_replicas: int = 2,
 ) -> list[int]:
-    """EDP=2 Host SparseAdamW half-ownership partition.
+    """The banks of ``node_banks`` whose host optimizer state EDP replica ``edp_rank`` owns, when ownership is
+    split by whole banks.
 
-    Paired nodes across the 2 EDP replicas each own half (e.g. 8 of the 16 banks) of
-    the FP32 optimizer states, bounding DDR5 usage to 0.829 TB/node.
+    Any replica count works: the banks are split by ``edp_host_slot_range``, so 16 banks over 2 replicas give
+    8 + 8 and over 6 replicas 2 + 3 + 3 + 2 + 3 + 3. HostSparseAdamW does not split by bank: it applies the same
+    rule to the slot rows of every table shard, which balances the replicas to within one row per table.
 
     Args:
-        node_id: physical node index (0..3).
-        edp_rank: EDP replica index (0..1).
-        node_banks: list of banks assigned to this node (e.g. 16 banks).
+        node_id: physical node index; the split is the same on every node.
+        edp_rank: EDP replica index in ``[0, num_edp_replicas)``.
+        node_banks: banks assigned to this node (e.g. 16 banks).
         num_edp_replicas: number of EDP replicas (default 2).
-
-    Returns:
-        owned_banks: list of banks whose optimizer states are maintained by this node.
     """
     del node_id
-    total_banks = len(node_banks)
-    if total_banks % num_edp_replicas != 0:
-        raise ValueError(f"Total node banks ({total_banks}) must be divisible by EDP replicas ({num_edp_replicas})")
-    banks_per_replica = total_banks // num_edp_replicas
-    start_idx = edp_rank * banks_per_replica
-    end_idx = start_idx + banks_per_replica
+    start_idx, end_idx = edp_host_slot_range(len(node_banks), edp_rank, num_edp_replicas)
     return list(node_banks[start_idx:end_idx])
+
+
+def estimate_host_optimizer_bytes(
+    *,
+    banks_per_node: int,
+    slots_per_bank: int,
+    hidden_size: int,
+    num_mount_layers: int,
+    edp_world_size: int = 1,
+    edp_rank: int | None = None,
+    stripe_width: int = 8,
+    include_step_counters: bool = True,
+) -> int:
+    """Exact bytes of HostSparseAdamW host state on one node under EDP ZeRO-1 slot ownership.
+
+    A node holds ``banks_per_node`` banks per mounted layer, each bank two tables (``u``, ``v``) striped over
+    ``stripe_width`` GPUs. Every rank's optimizer keeps, for the slot rows of each local table that its EDP
+    replica owns (``edp_host_slot_range``), three FP32 tensors of ``hidden_size`` and one int32 step counter.
+
+    ``edp_rank=None`` bills the replica that owns the most rows, the figure a preflight has to fit. The 24-node
+    layout (``EP=32``: 16 banks per node, 194 * 194 slots, hidden 7168, 16 mounted layers) costs 1.66 TB per node
+    with ``edp_world_size=1``, 0.83 TB with 2 and 0.28 TB with 6.
+    """
+    if min(banks_per_node, slots_per_bank, hidden_size, num_mount_layers, stripe_width) < 1:
+        raise ValueError("banks_per_node, slots_per_bank, hidden_size, num_mount_layers, stripe_width must be >= 1")
+    edp_ranks = range(edp_world_size) if edp_rank is None else (edp_rank,)
+    bytes_per_row = HOST_FP32_TENSORS_PER_SLOT * hidden_size * _FP32_BYTES
+    if include_step_counters:
+        bytes_per_row += _STEP_COUNTER_BYTES
+
+    def owned_rows_per_table_set(rank: int) -> int:
+        """Rows replica ``rank`` owns, summed over the ``stripe_width`` shards of one table."""
+        owned = 0
+        for stripe_rank in range(stripe_width):
+            local_slots = len(range(stripe_rank, slots_per_bank, stripe_width))
+            start, end = edp_host_slot_range(local_slots, rank, edp_world_size)
+            owned += end - start
+        return owned
+
+    worst_rows = max(owned_rows_per_table_set(rank) for rank in edp_ranks)
+    return worst_rows * bytes_per_row * TABLES_PER_BANK * banks_per_node * num_mount_layers
 
 
 class ShardedRankMemorySlice(nn.Module):

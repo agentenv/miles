@@ -36,11 +36,14 @@ from megatron.core.transformer.transformer_layer import TransformerLayerSubmodul
 
 from miles.backends.megatron_utils import prm_cpt_trainer  # noqa: E402
 from miles.backends.megatron_utils.prm_cpt_trainer import (  # noqa: E402
+    EXIT_LONG_CONTEXT_GATE_FAILED,
+    EXIT_OPD_GATE_FAILED,
     PRMCPTConfig,
     PRMCPTTrainer,
     PRMTokenModelAdapter,
     build_arg_parser,
     compute_pre_attn_sha256,
+    compute_sealed_dense_sha256,
     masked_lm_cross_entropy,
     microbatch_from_packed_sample,
 )
@@ -59,9 +62,10 @@ from miles_plugins.models.kimi_k3.prm_v6 import (  # noqa: E402
     compute_param_sha256,
     dequantize_int4_sym_g32,
 )
-from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer  # noqa: E402
+from miles_plugins.models.kimi_k3.prm_v6.peer_swiglu import CausalMeanCenterer, PRMV6Layer  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6.quant_int4_g32 import compute_sqnr  # noqa: E402
 from miles_plugins.models.kimi_k3.prm_v6.runtime_context import causal_anchor_end, prm_bypass_disabled  # noqa: E402
+from miles_plugins.models.kimi_k3.prm_v6.sharding import edp_host_slot_range  # noqa: E402
 from miles_plugins.optim.nvme_dual_slot_ckpt import (  # noqa: E402
     DATA_FILE,
     LATEST_FILE,
@@ -241,24 +245,38 @@ def _dataset(corpus: str, dp_rank: int = 0, dp_world_size: int = 1) -> JSONLCPTS
     )
 
 
-def _write_opd_replay(path: Path, num_records: int = 6, seq_len: int = 40, prefix: int = 6) -> str:
-    """Replay records in the rollout runner's 10-field contract; ``routed_experts`` in all three encodings."""
+def _write_opd_replay(
+    path: Path,
+    num_records: int = 6,
+    seq_len: int = 40,
+    prefix: int = 6,
+    *,
+    include_routed_experts: bool = False,
+) -> str:
+    """Replay records in the rollout runner's 10-field contract.
+
+    ``include_routed_experts=True`` writes ``routed_experts`` in all three encodings (nested list,
+    ``b64_le_int32``, ``None``); the default uses ``None`` for tests driving the dense CPU ``_K3Stack`` stand-in,
+    which has no MoE R3 replay hook and fails closed on non-empty ``routed_experts``.
+    """
     generator = torch.Generator().manual_seed(11)
     with open(path, "w", encoding="utf-8") as handle:
         for idx in range(num_records):
             tokens = torch.randint(2, VOCAB, (seq_len,), generator=generator).tolist()
             banks = sorted(torch.randperm(len(WAVE_BANKS), generator=generator)[:TOP_M].tolist())
             prompt_len = seq_len // 2
-            experts = np.zeros((seq_len - 1, 3, 2), dtype=np.int32)
-            routed = [
-                experts.tolist(),
-                {
-                    "encoding": "b64_le_int32",
-                    "shape": list(experts.shape),
-                    "data": base64.b64encode(experts.astype("<i4").tobytes()).decode("ascii"),
-                },
-                None,
-            ][idx % 3]
+            routed = None
+            if include_routed_experts:
+                experts = np.zeros((seq_len - 1, 3, 2), dtype=np.int32)
+                routed = [
+                    experts.tolist(),
+                    {
+                        "encoding": "b64_le_int32",
+                        "shape": list(experts.shape),
+                        "data": base64.b64encode(experts.astype("<i4").tobytes()).decode("ascii"),
+                    },
+                    None,
+                ][idx % 3]
             record = {
                 "sample_id": f"p{idx}#0",
                 "prompt_token_ids": tokens[:prompt_len],
@@ -468,7 +486,8 @@ def test_cpt_only_does_not_seal_pre_attn_and_opd_resumes_from_its_checkpoint(tmp
     cpt_manifest = _verify_manifest(str(tmp_path / "export"))
     # the CPT archive says what it is: Stage 5 must not merge it for a wave that goes on to OPD
     assert cpt_manifest["phase"] == "cpt_done" and cpt_manifest["opd_steps"] == 0
-    assert cpt_manifest["pre_attn_sha256"] is None  # Wave 1 is not sealed before OPD
+    # Wave 1 is not sealed before OPD
+    assert cpt_manifest["pre_attn_sha256"] is None and cpt_manifest["sealed_dense_sha256"] is None
     rank_dir = tmp_path / "ckpt" / "rank_0000"
     assert 12 in intact_steps(str(rank_dir))
     state = _latest_trainer_state(rank_dir)
@@ -495,15 +514,21 @@ def test_cpt_only_does_not_seal_pre_attn_and_opd_resumes_from_its_checkpoint(tmp
     assert compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS) == cpt_pre_attn
 
     opd_trainer.train_wave()
-    assert opd_trainer.phase == "completed" and opd_trainer.global_step == 16
+    assert opd_trainer.phase == "completed" and opd_trainer.global_step == 16 and opd_trainer.exit_code == 0
     sealed = json.loads(sealed_path.read_text())  # sealed only now, after OPD
-    assert sealed["wave_id"] == 1 and sealed["sha256"] == compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS)
-    assert sealed["sha256"] != cpt_pre_attn  # OPD trained pre_attn after the CPT snapshot
+    # the seal is the whole dense state the later waves inherit: pre_attn + Reader + EMA
+    assert sealed["wave_id"] == 1
+    assert sealed["sha256"] == sealed["sealed_dense_sha256"] == compute_sealed_dense_sha256(fresh_model, MOUNT_LAYERS)
+    assert sealed["pre_attn_sha256"] == compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS)
+    assert sealed["pre_attn_sha256"] != cpt_pre_attn  # OPD trained pre_attn after the CPT snapshot
 
     # OPD trained the banks on: the archive was exported again, and it is that one Stage 5 merges
     opd_manifest = _verify_manifest(str(tmp_path / "export"))
     assert opd_manifest["phase"] == "opd_done" and opd_manifest["opd_steps"] == 4
-    assert opd_manifest["pre_attn_sha256"] == sealed["sha256"]  # exported after the seal, and carrying it
+    # exported after the seal, and carrying it under both keys
+    assert opd_manifest["sealed_dense_sha256"] == sealed["sha256"]
+    assert opd_manifest["pre_attn_sha256"] == sealed["pre_attn_sha256"]
+    assert opd_manifest["sqnr_summary"]["verified"] and opd_manifest["sqnr_summary"]["min_layer_sqnr_db"] >= 19.5
     stale = {shard["file"]: shard["sha256"] for shard in cpt_manifest["shards"]}
     fresh = {shard["file"]: shard["sha256"] for shard in opd_manifest["shards"]}
     assert stale.keys() == fresh.keys()
@@ -511,11 +536,11 @@ def test_cpt_only_does_not_seal_pre_attn_and_opd_resumes_from_its_checkpoint(tmp
     assert {
         key: value
         for key, value in opd_manifest.items()
-        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256")
+        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256", "sealed_dense_sha256", "sqnr_summary")
     } == {
         key: value
         for key, value in cpt_manifest.items()
-        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256")
+        if key not in ("phase", "opd_steps", "shards", "pre_attn_sha256", "sealed_dense_sha256", "sqnr_summary")
     }
     # its bytes are the banks as OPD left them: exporting the model's current banks again gives the same files
     weights, _ = opd_trainer._local_bank_weights()
@@ -544,6 +569,48 @@ def test_opd_that_fails_the_kl_threshold_leaves_pre_attn_unsealed(tmp_path):
     )
     assert trainer.opd_kl_report["p95_kl"] > 1e-12 and trainer.opd_kl_report["failing_banks"]
     assert not os.path.exists(config.sealed_sha256_path) and trainer.sealed_sha256 == {}
+    # ... and never becomes "completed": the wave is checkpointed as failed, with a non-zero exit code
+    assert trainer.phase == "opd_failed" and trainer.exit_code == EXIT_OPD_GATE_FAILED
+    assert trainer.opd_kl_report["opd_passed"] is False
+    assert trainer.opd_kl_report["opd_failure_reason"] == "kl_above_threshold"
+    assert _latest_trainer_state(tmp_path / "ckpt" / "rank_0000")["phase"] == "opd_failed"
+    # the archive is still the pre-OPD one: a failed OPD is not exported again
+    assert json.loads((tmp_path / "export" / "prm_manifest.json").read_text())["phase"] == "cpt_done"
+
+
+def test_opd_gate_applies_to_wave2_and_a_dry_replay_fails_it(tmp_path):
+    """Waves 2-4 are held to the same OPD gate as Wave 1, and a replay that runs dry is a failed OPD."""
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    replay = _write_opd_replay(tmp_path / "opd_rollouts.jsonl", num_records=2)
+    model, adapter = _build()
+    sealed_sha = tmp_path / "sealed.json"
+    sealed_sha.write_text(json.dumps({"wave_id": 1, "sha256": compute_sealed_dense_sha256(model, MOUNT_LAYERS)}))
+    wave2 = dict(wave_id=2, wave_banks=[4, 5, 6, 7], fill_steps=4, grad_accum_steps=1, check_step0_identity=False)
+
+    def run(name: str, **overrides) -> PRMCPTTrainer:
+        _, run_adapter = _build()
+        config = _config(tmp_path / name, sealed_sha256_path=str(sealed_sha), **wave2, **overrides)
+        trainer = PRMCPTTrainer(model=None, adapter=run_adapter, config=config)
+        records = [json.loads(line) for line in Path(replay).read_text().splitlines()]
+        for record in records:  # the replay of a Wave 2 run addresses Wave 2's banks
+            record["prm_stage1_bank_ids"] = [[bank + 4 for bank in row] for row in record["prm_stage1_bank_ids"]]
+            record["primary_bank_id"] += 4
+        (tmp_path / f"{name}_replay.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        opd_data = OPDReplayJSONLDataset(str(tmp_path / f"{name}_replay.jsonl"), wave_banks=[4, 5, 6, 7])
+        trainer.train_wave(cpt_data=_dataset(corpus), opd_data=opd_data)
+        return trainer
+
+    above = run("above", opd_steps=2, kl_acceptance_threshold=1e-12)
+    assert (above.phase, above.exit_code) == ("opd_failed", EXIT_OPD_GATE_FAILED)
+    assert above.opd_kl_report["opd_failure_reason"] == "kl_above_threshold"
+
+    dry = run("dry", opd_steps=4)  # 2 records, no loop: the replay ends after 2 of 4 steps
+    assert (dry.phase, dry.exit_code, dry.phase_step) == ("opd_failed", EXIT_OPD_GATE_FAILED, 2)
+    assert dry.opd_kl_report["opd_failure_reason"] == "replay_exhausted"
+    assert dry.opd_kl_report["replay_stats"]["samples_yielded"] == 2
+
+    passed = run("passed", opd_steps=2)
+    assert (passed.phase, passed.exit_code) == ("completed", 0) and passed.opd_kl_report["opd_passed"] is True
 
 
 # ---- 3. two gloo ranks: per-rank NVMe shards, interruption, --resume ---------------------------------------------
@@ -973,7 +1040,7 @@ def test_per_bank_kl_state_is_tensors_and_older_numpy_states_still_load():
 
 
 def test_opd_replay_dataset_reads_the_contract_shards_by_rank_and_resumes(tmp_path):
-    replay = _write_opd_replay(tmp_path / "opd_rollouts.jsonl", num_records=7)
+    replay = _write_opd_replay(tmp_path / "opd_rollouts.jsonl", num_records=7, include_routed_experts=True)
     samples = list(OPDReplayJSONLDataset(replay, wave_banks=WAVE_BANKS))
     assert [s.sample_id for s in samples] == [f"p{i}#0" for i in range(7)]
     first = samples[0]
@@ -995,8 +1062,16 @@ def test_opd_replay_dataset_reads_the_contract_shards_by_rank_and_resumes(tmp_pa
     resumed.load_state_dict(state)
     assert next(iter(resumed)).sample_id == next(iterator).sample_id
 
-    truncated = next(iter(OPDReplayJSONLDataset(replay, max_seq_len=16)))
-    assert truncated.token_ids.shape == (16,) and truncated.routed_experts.shape[0] == 16
+    # too long: the start of the prompt goes, the whole on-policy response (20 tokens) stays
+    cut_dataset = OPDReplayJSONLDataset(replay, max_seq_len=30)
+    truncated = next(iter(cut_dataset))
+    assert truncated.token_ids.shape == (30,) and torch.equal(truncated.token_ids, first.token_ids[10:])
+    assert (truncated.prompt_len, truncated.left_truncated, truncated.turn_spans) == (10, 10, [(0, 30)])
+    assert truncated.routed_experts.shape[0] == 29 and truncated.prm_stage1_bank_ids.shape == (30, TOP_M)
+    assert cut_dataset.stats()["opd_left_truncated"] == 1 and cut_dataset.stats()["opd_truncated_skipped"] == 0
+    # a response that does not fit is never cut: the record is skipped and counted
+    too_short = OPDReplayJSONLDataset(replay, max_seq_len=16)
+    assert list(too_short) == [] and too_short.stats()["opd_truncated_skipped"] == 7
 
     with pytest.raises(OPDReplayRecordError, match="outside the wave"):
         list(OPDReplayJSONLDataset(replay, wave_banks=[4, 5, 6, 7]))
@@ -1098,9 +1173,62 @@ def test_opd_from_replay_jsonl_trains_banks_freezes_reader_and_reports_per_bank_
         finally:
             sys.path.remove(str(YETO_WORKTREE))
 
-    # Wave 1 seals pre_attn only here, after OPD
+    # the gate passed with every requested step run, and the replay counters are in the report
+    assert report["opd_passed"] is True and report["opd_failure_reason"] is None
+    assert (report["opd_steps_run"], report["opd_steps_requested"]) == (6, 6)
+    assert report["replay_stats"]["samples_yielded"] == 12
+    assert report["replay_stats"]["opd_truncated_skipped"] == report["replay_stats"]["opd_left_truncated"] == 0
+
+    # Wave 1 seals only here, after OPD: pre_attn + Reader + EMA
     with open(config.sealed_sha256_path, encoding="utf-8") as handle:
-        assert json.load(handle)["sha256"] == compute_pre_attn_sha256(model, MOUNT_LAYERS)
+        sealed = json.load(handle)
+    assert sealed["sha256"] == compute_sealed_dense_sha256(model, MOUNT_LAYERS)
+    assert sealed["pre_attn_sha256"] == compute_pre_attn_sha256(model, MOUNT_LAYERS)
+
+
+def test_opd_trainer_fails_closed_on_routed_experts_without_r3_hooks_and_wires_when_present(tmp_path):
+    """OPD samples carrying ``routed_experts`` must never silently skip R3 replay."""
+    replay = _write_opd_replay(tmp_path / "opd_r3.jsonl", num_records=3, include_routed_experts=True)
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+
+    # 1. Model without set_moe_r3_replay / set_moe_r3_replay_enabled fails closed on first R3 sample.
+    _, adapter = _build()
+    config = _config(tmp_path / "no_hook", fill_steps=1, polish_steps=0, opd_steps=1, opd_grad_accum_steps=1)
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=config)
+    trainer.attach_data(
+        cpt_data=_dataset(corpus), opd_data=OPDReplayJSONLDataset(replay, wave_banks=WAVE_BANKS, loop=True)
+    )
+    trainer.preflight_wave_start()
+    trainer.run_fill_phase()
+    with pytest.raises(NotImplementedError, match="set_moe_r3_replay"):
+        trainer.run_opd_phase()
+
+    # 2. Model implementing set_moe_r3_replay and set_moe_r3_replay_enabled receives exact teacher/student sequence.
+    model, adapter_r3 = _build()
+    r3_replay_events: list[tuple[str, object]] = []
+    model.set_moe_r3_replay = lambda experts: r3_replay_events.append(
+        ("set_moe_r3_replay", None if experts is None else tuple(experts.shape))
+    )
+    model.set_moe_r3_replay_enabled = lambda enabled: r3_replay_events.append(
+        ("set_moe_r3_replay_enabled", bool(enabled))
+    )
+
+    config_r3 = _config(tmp_path / "with_hook", fill_steps=1, polish_steps=0, opd_steps=1, opd_grad_accum_steps=1)
+    trainer_r3 = PRMCPTTrainer(model=None, adapter=adapter_r3, config=config_r3)
+    trainer_r3.attach_data(
+        cpt_data=_dataset(corpus), opd_data=OPDReplayJSONLDataset(replay, wave_banks=WAVE_BANKS, loop=True)
+    )
+    trainer_r3.preflight_wave_start()
+    trainer_r3.run_fill_phase()
+    r3_replay_events.clear()
+    trainer_r3.run_opd_phase()
+    assert r3_replay_events == [
+        ("set_moe_r3_replay", None),  # teacher autonomous
+        ("set_moe_r3_replay_enabled", False),  # teacher context enter
+        ("set_moe_r3_replay_enabled", True),  # teacher context exit
+        ("set_moe_r3_replay", (39, 3, 2)),  # student replay enter
+        ("set_moe_r3_replay", None),  # student replay exit
+    ]
 
 
 def test_per_bank_kl_reservoir_is_bounded_and_keeps_the_p95(tmp_path):
@@ -1174,14 +1302,15 @@ def test_wave2_in_a_new_process_loads_the_sealed_dense_state_and_trains(tmp_path
     )
     assert wave1.phase == "completed" and os.path.isfile(sealed_sha) and os.path.isfile(sealed_dense)
     sealed = torch.load(sealed_dense)
-    assert sealed["pre_attn_sha256"] == wave1.sealed_sha256 == compute_pre_attn_sha256(model, MOUNT_LAYERS)
+    assert sealed["sealed_dense_sha256"] == wave1.sealed_sha256 == compute_sealed_dense_sha256(model, MOUNT_LAYERS)
+    assert sealed["pre_attn_sha256"] == compute_pre_attn_sha256(model, MOUNT_LAYERS)
     assert any(".prm_module.reader." in name for name in sealed["state"])
     assert any(name.endswith(".centerer.ema_mean") for name in sealed["state"])
     assert any(_is_mounted_pre_attn(name) for name in sealed["state"])
     wave1_dense = {name: tensor.clone() for name, tensor in model.state_dict().items() if name in sealed["state"]}
 
     wave2_banks = [4, 5, 6, 7]
-    wave2_config = dict(wave_id=2, wave_banks=wave2_banks, fill_steps=2, cpt_only=True, grad_accum_steps=1)
+    wave2_config = dict(wave_id=2, wave_banks=wave2_banks, fill_steps=4, cpt_only=True, grad_accum_steps=1)
 
     # a new process builds the base checkpoint again: without the dense state its pre_attn is not the sealed one
     _, stale_adapter = _build()
@@ -1193,8 +1322,24 @@ def test_wave2_in_a_new_process_loads_the_sealed_dense_state_and_trains(tmp_path
     with pytest.raises(RuntimeError, match="pre_attn SHA-256 drift or tampering"):
         stale.train_wave(cpt_data=_dataset(corpus))
 
+    # a configured dense-state file that is not there stops the wave before anything trains
+    _, missing_adapter = _build()
+    missing = PRMCPTTrainer(
+        model=None,
+        adapter=missing_adapter,
+        config=_config(
+            tmp_path / "w2_missing",
+            sealed_sha256_path=sealed_sha,
+            sealed_dense_state_path=str(tmp_path / "waves" / "not_there.pt"),
+            **wave2_config,
+        ),
+    )
+    with pytest.raises(FileNotFoundError, match="sealed dense state not found"):
+        missing.train_wave(cpt_data=_dataset(corpus))
+    assert missing.global_step == 0 and missing.sparse_optimizer is None
+
     fresh_model, fresh_adapter = _build()
-    assert compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS) != wave1.sealed_sha256
+    assert compute_sealed_dense_sha256(fresh_model, MOUNT_LAYERS) != wave1.sealed_sha256
     wave2 = PRMCPTTrainer(model=None, adapter=fresh_adapter, config=_config(tmp_path / "w2", **shared, **wave2_config))
     reader_grads_seen = []
     step = wave2._train_step_cpt
@@ -1221,27 +1366,33 @@ def test_wave2_in_a_new_process_loads_the_sealed_dense_state_and_trains(tmp_path
     with pytest.raises(RuntimeError, match="zero-perturbation violated"):
         at_start._assert_step0_zero_perturbation(probe)
 
-    assert wave2.phase == "export_done" and wave2.global_step == 2 and len(wave2.loss_history) == 2
+    assert wave2.phase == "export_done" and wave2.global_step == 4 and len(wave2.loss_history) == 4
     assert fresh_adapter.last_context.missing_layers() == set()
-    # the sealed pre_attn was loaded and never moved; the SHA check ran at preflight, each checkpoint and the end
+    # the sealed dense state was loaded and never moved: pre_attn, the Reader and the EMA, bit for bit. The SHA
+    # check ran at preflight, each checkpoint and the end
     assert wave2.sealed_sha256 == wave1.sealed_sha256
-    assert compute_pre_attn_sha256(fresh_model, MOUNT_LAYERS) == wave1.sealed_sha256
+    assert compute_sealed_dense_sha256(fresh_model, MOUNT_LAYERS) == wave1.sealed_sha256
     loaded = fresh_model.state_dict()
-    assert all(torch.equal(loaded[name], tensor) for name, tensor in wave1_dense.items() if _is_mounted_pre_attn(name))
-    # Wave 2 trains its own banks and keeps training the inherited Reader; Wave 1's banks stay untouched here
+    assert all(torch.equal(loaded[name], tensor) for name, tensor in wave1_dense.items())
+    assert all(c.freeze_ema for c in fresh_model.modules() if isinstance(c, CausalMeanCenterer))
+    # Wave 2 trains its own banks only: the inherited Reader is frozen and gets no gradient; Wave 1's banks stay
+    # untouched here
     table = fresh_model.config.prm_shared_memory_table
     assert any(float(table.banks[bank].v.detach().abs().sum()) > 0 for bank in wave2_banks)
     assert all(float(table.banks[bank].v.detach().abs().sum()) == 0 for bank in WAVE_BANKS)
-    assert len(reader_grads_seen) == 2 and reader_grads_seen[-1] > 0
+    assert reader_grads_seen == [0.0] * 4 and wave2.dense_optimizer is None
+    assert not any(p.requires_grad for name, p in fresh_model.named_parameters() if ".prm_module.reader." in name)
     # the Wave 2 archive records the seal it was trained against
     manifest = json.loads((tmp_path / "w2" / "export" / "prm_manifest.json").read_text())
-    assert manifest["pre_attn_sha256"] == wave1.sealed_sha256 and manifest["active_bank_ids"] == wave2_banks
+    assert manifest["sealed_dense_sha256"] == wave1.sealed_sha256 and manifest["active_bank_ids"] == wave2_banks
+    assert manifest["pre_attn_sha256"] == sealed["pre_attn_sha256"]
     assert manifest["phase"] == "cpt_done" and manifest["opd_steps"] == 0  # this Wave 2 run is cpt-only
     # Wave 1's archive is the one exported after OPD and after the seal: it carries the same seal, so Stage 5's
     # merge finds one pre_attn digest on every wave
     wave1_manifest = json.loads((tmp_path / "w1" / "export" / "prm_manifest.json").read_text())
     assert wave1_manifest["phase"] == "opd_done" and wave1_manifest["opd_steps"] == 4
-    assert wave1_manifest["pre_attn_sha256"] == wave1.sealed_sha256 == manifest["pre_attn_sha256"]
+    assert wave1_manifest["sealed_dense_sha256"] == wave1.sealed_sha256 == manifest["sealed_dense_sha256"]
+    assert wave1_manifest["pre_attn_sha256"] == manifest["pre_attn_sha256"]
 
 
 # ---- 4c. real-cluster startup details ------------------------------------------------------------------------------
@@ -1387,7 +1538,22 @@ def test_striped_rank_parts_assemble_into_the_unsharded_archive(tmp_path):
 
     merged = _verify_manifest(trainer.config.export_dir)
     reference = _verify_manifest(reference_dir)
-    assert merged == reference
+    assert {k: v for k, v in merged.items() if k not in ("shards", "sqnr_summary")} == {
+        k: v for k, v in reference.items() if k not in ("shards", "sqnr_summary")
+    }
+    assert merged["sqnr_summary"]["nonzero_slots"] == reference["sqnr_summary"]["nonzero_slots"]
+    assert merged["sqnr_summary"]["per_layer_nonzero_slots"] == reference["sqnr_summary"]["per_layer_nonzero_slots"]
+    assert merged["sqnr_summary"]["global_mean_sqnr_db"] == pytest.approx(
+        reference["sqnr_summary"]["global_mean_sqnr_db"], rel=1e-6
+    )
+    assert merged["sqnr_summary"]["min_layer_sqnr_db"] == pytest.approx(
+        reference["sqnr_summary"]["min_layer_sqnr_db"], rel=1e-6
+    )
+    assert len(merged["shards"]) == len(reference["shards"])
+    for m_shard, r_shard in zip(merged["shards"], reference["shards"], strict=True):
+        for key in ("layer_idx", "bank_id", "file", "byte_offset", "num_slots", "byte_size", "sha256", "nonzero_slots"):
+            assert m_shard[key] == r_shard[key]
+        assert m_shard["sqnr_db"] == pytest.approx(r_shard["sqnr_db"], rel=1e-6)
     with pytest.raises(RuntimeError, match="incomplete"):
         partial = copy.deepcopy(parts)
         partial[0]["manifest"]["shards"] = partial[0]["manifest"]["shards"][:-1]
@@ -1658,6 +1824,340 @@ def test_env_guards_refuse_prm_v6_experts_without_the_grouped_kernel_path(_clean
     assert prm_cpt_trainer._apply_prm_env_guards(_guard_args()) == 0  # without the switch the path is not needed
 
 
+# ---- 6. audit fixes: seal coverage, SQNR gate, host optimizer wiring, long-context gate, telemetry ------------------
+
+
+def test_wave2_refuses_a_seal_that_does_not_cover_the_reader_and_ema(tmp_path):
+    """A Wave 2 start checks the whole sealed dense state. A pre_attn-only seal (written before the Reader and
+    the EMA were sealed) is refused instead of leaving them unchecked."""
+    model, adapter = _build()
+    sealed_sha = tmp_path / "sealed.json"
+    config = _config(tmp_path, wave_id=2, wave_banks=[4, 5, 6, 7], sealed_sha256_path=str(sealed_sha))
+
+    sealed_sha.write_text(json.dumps({"wave_id": 1, "sha256": compute_pre_attn_sha256(model, MOUNT_LAYERS)}))
+    with pytest.raises(RuntimeError, match=r"predates the pre_attn \+ Reader \+ EMA seal"):
+        PRMCPTTrainer(model=None, adapter=adapter, config=config).preflight_wave_start()
+
+    full = compute_sealed_dense_sha256(model, MOUNT_LAYERS)
+    assert any(name.endswith("prm_module.centerer.ema_mean") for name in full)
+    assert any(".prm_module.reader." in name for name in full) and set(compute_pre_attn_sha256(model)) < set(full)
+    sealed_sha.write_text(json.dumps({"wave_id": 1, "sha256": full}))
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=config)
+    trainer.preflight_wave_start()
+    assert trainer.sealed_sha256 == full
+    assert trainer._manifest_seals == (compute_pre_attn_sha256(model, MOUNT_LAYERS), full)
+
+    # the EMA and the Reader are under the breaker now, not only pre_attn
+    centerer = next(m for m in model.modules() if isinstance(m, CausalMeanCenterer))
+    with torch.no_grad():
+        centerer.ema_mean[0] += 0.5
+    with pytest.raises(RuntimeError, match="sealed Reader / EMA SHA-256 drift or tampering"):
+        trainer.save_checkpoint()
+
+
+def test_export_refuses_an_archive_below_the_sqnr_floor(tmp_path):
+    model, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, cpt_only=True, fill_steps=2))
+    trainer.train_wave(cpt_data=_dataset(_write_corpus(tmp_path / "corpus.jsonl")))
+    manifest_path = Path(trainer.config.export_dir) / "prm_manifest.json"
+    summary = json.loads(manifest_path.read_text())["sqnr_summary"]
+    assert summary["verified"] and summary["min_sqnr_db_threshold"] == 19.5 and summary["min_layer_sqnr_db"] >= 19.5
+
+    # one outlier per slot takes the whole int4 range of its group: the other 31 weights round to zero
+    table = model.config.prm_shared_memory_table
+    with torch.no_grad():
+        for bank in WAVE_BANKS:
+            table.banks[bank].u[:, 0] = 30.0 * table.banks[bank].u.std()
+    trainer._sync_sparse()
+    with pytest.raises(ValueError, match="below the SQNR gate of 19.5 dB"):
+        trainer.run_export_phase()
+    assert not manifest_path.exists()  # a refused export leaves no manifest: the directory is not an archive
+
+    trainer.config.skip_sqnr_check = True  # --prm-skip-sqnr-check records the numbers without enforcing them
+    _, manifest = trainer.run_export_phase()
+    assert manifest["sqnr_summary"]["verified"] is False and manifest["sqnr_summary"]["min_layer_sqnr_db"] < 19.5
+
+    trainer.config.skip_sqnr_check, trainer.config.min_sqnr_db = False, 5.0  # --prm-min-sqnr-db
+    _, manifest = trainer.run_export_phase()
+    assert manifest["sqnr_summary"]["verified"] and manifest["sqnr_summary"]["min_sqnr_db_threshold"] == 5.0
+
+
+def test_microbatch_gradients_are_bounded_and_the_weight_wait_moves_to_the_first_mounted_layer(tmp_path):
+    """One step of 5 microbatches: the sparse gradients are coalesced after every backward, the pending FP32 sum
+    is materialized before the step, and the previous step's write-back is awaited on entering the first mounted
+    layer, after the frozen early layers ran, not when the step begins."""
+    model, adapter = _build()
+    config = _config(tmp_path, grad_accum_steps=5, check_step0_identity=False)
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=config)
+    trainer.attach_data(cpt_data=_dataset(_write_corpus(tmp_path / "corpus.jsonl")))
+    trainer.preflight_wave_start()
+    trainer._enter_phase("fill")
+    optimizer = trainer.sparse_optimizer
+    assert (optimizer.edp_rank, optimizer.edp_world_size, optimizer.uses_edp_zero1) == (0, 1, False)
+    assert adapter.before_first_mount_cb == trainer._wait_for_sparse_weights
+
+    events: list = []
+    for layer_idx, layer in enumerate(model.layers):
+        layer.register_forward_pre_hook(lambda module, args, kwargs, idx=layer_idx: events.append(idx), with_kwargs=True)
+
+    def spy(name):
+        method = getattr(optimizer, name)
+
+        def recorded(*args, **kwargs):
+            events.append((name, kwargs))
+            return method(*args, **kwargs)
+
+        setattr(optimizer, name, recorded)
+
+    for name in ("wait_for_weights", "accumulate_or_coalesce_sparse_grads", "materialize_accumulated_grads", "step"):
+        spy(name)
+
+    trainer._train_step_cpt(trainer._fetch_step_batches("cpt", 5))
+
+    names = [event[0] if isinstance(event, tuple) else event for event in events]
+    first_mount = MOUNT_LAYERS[0]
+    # the step starts with the early layers; the wait comes when the forward enters the first mounted layer
+    assert names[: first_mount + 2] == [*range(first_mount + 1), "wait_for_weights"]
+    assert adapter._layers_call_first_mount_hook is True
+    assert names.count("accumulate_or_coalesce_sparse_grads") == 5
+    assert all(
+        kwargs == {"coalesce_every_n": 1, "use_bounded_fp32_buffer": False}
+        for name, kwargs in (event for event in events if isinstance(event, tuple))
+        if name == "accumulate_or_coalesce_sparse_grads"
+    )
+    # every microbatch forward waits once (a no-op after the first), each time after its early layers
+    assert [names[i - 1] for i, name in enumerate(names) if name == "wait_for_weights"][:5] == [first_mount] * 5
+    assert names.count("materialize_accumulated_grads") >= 1 and names.count("step") == 1
+    assert names.index("materialize_accumulated_grads") < names.index("step")
+    assert names.index("step") > max(i for i, name in enumerate(names) if name == "accumulate_or_coalesce_sparse_grads")
+    assert next(kwargs for name, kwargs in (e for e in events if isinstance(e, tuple)) if name == "step") == {
+        "dp_group": None
+    }
+    # coalesced after every microbatch: the COO gradient holds each hit row once
+    for param in trainer._sparse_params():
+        if param.grad is not None and param.grad.is_sparse:
+            assert param.grad.is_coalesced()
+
+
+def test_six_expert_dp_replicas_get_zero1_host_state_of_their_own_rows(tmp_path, monkeypatch):
+    """With an expert-DP group of 6 the trainer builds the sparse optimizer as its replica of an EDP ZeRO-1 group:
+    host state for one sixth of every table's rows, and a checkpoint shard sized for that."""
+    edp_group = object()
+    monkeypatch.setattr(prm_cpt_trainer, "_group_size", lambda group: 6 if group is edp_group else 1)
+    monkeypatch.setattr(prm_cpt_trainer.dist, "get_group_rank", lambda group, rank: 4)
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path), edp_group=edp_group)
+    assert trainer._edp_replica() == (4, 6) and trainer._edp_step_group() is edp_group
+    trainer._set_stage("fill")
+    trainer._setup_optimizers("fill")
+    optimizer = trainer.sparse_optimizer
+    assert (optimizer.edp_rank, optimizer.edp_world_size, optimizer.uses_edp_zero1) == (4, 6, True)
+    slots = PKM_GRID * PKM_GRID
+    for param in trainer._sparse_params():
+        assert optimizer.owned_slot_range(param) == edp_host_slot_range(slots, 4, 6) == (24, 30)
+        assert optimizer.state[param]["master_weight"].shape[0] == 6
+    full_rows_bytes = sum(slots * (3 * HIDDEN * 4 + 4) for _ in trainer._sparse_params())
+    assert optimizer.host_state_bytes() == full_rows_bytes // 6
+
+    _, solo_adapter = _build()
+    solo = PRMCPTTrainer(model=None, adapter=solo_adapter, config=_config(tmp_path / "solo"))
+    solo._set_stage("fill")
+    solo._setup_optimizers("fill")
+    assert solo._edp_replica() == (0, 1) and solo._edp_step_group() is None
+    assert solo._estimated_shard_bytes() - trainer._estimated_shard_bytes() == full_rows_bytes - full_rows_bytes // 6
+
+
+def test_long_context_gate_blocks_the_wave1_seal_until_the_report_passes(tmp_path):
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    replay = _write_opd_replay(tmp_path / "opd_rollouts.jsonl")
+    gate = tmp_path / "long_context_gate.json"
+    sealed_sha = tmp_path / "waves" / "sealed.json"
+    sealed_dense = tmp_path / "waves" / "sealed_dense.pt"
+    overrides = dict(
+        long_context_gate_report=str(gate), sealed_sha256_path=str(sealed_sha), sealed_dense_state_path=str(sealed_dense)
+    )
+
+    def report(score_256k: float) -> dict:
+        return {
+            "schema": prm_cpt_trainer.LONG_CONTEXT_GATE_SCHEMA,
+            "passed": True,
+            "max_drop": 0.02,
+            "contexts": {
+                "64k": {"passed": True, "baseline_score": 0.90, "score": 0.895},
+                "256k": {"passed": True, "baseline_score": 0.80, "score": score_256k},
+            },
+        }
+
+    assert prm_cpt_trainer.long_context_gate_problems(str(gate)) == [f"long-context gate report not found: {gate}"]
+    gate.write_text(json.dumps(report(0.70)))  # 256k retrieval lost 0.10, more than the allowed 0.02
+    problems = prm_cpt_trainer.long_context_gate_problems(str(gate))
+    assert len(problems) == 1 and "long context 256k dropped 0.10000" in problems[0]
+    missing_context = report(0.80)
+    del missing_context["contexts"]["64k"]
+    gate.write_text(json.dumps(missing_context))
+    assert "no result for context 64k" in prm_cpt_trainer.long_context_gate_problems(str(gate))[0]
+    gate.write_text(json.dumps({**report(0.80), "passed": False}))
+    assert "does not say passed: true" in prm_cpt_trainer.long_context_gate_problems(str(gate))[0]
+
+    gate.write_text(json.dumps(report(0.70)))
+    _, adapter = _build()
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=_config(tmp_path, **overrides))
+    # 40-token records under max_seq_len 30: every replayed sequence loses 10 prompt tokens, none is skipped
+    opd_data = OPDReplayJSONLDataset(replay, wave_banks=WAVE_BANKS, loop=True, max_seq_len=30)
+    trainer.train_wave(cpt_data=_dataset(corpus), opd_data=opd_data)
+
+    # OPD itself passed; the seal is blocked, nothing is exported again and the wave is not completed
+    assert trainer.opd_kl_report["opd_passed"] is True
+    assert trainer.opd_kl_report["replay_stats"]["opd_left_truncated"] == 4
+    assert trainer.opd_kl_report["replay_stats"]["opd_truncated_skipped"] == 0
+    assert (trainer.phase, trainer.exit_code) == ("seal_blocked", EXIT_LONG_CONTEXT_GATE_FAILED)
+    assert trainer.seal_block_reasons == problems and trainer.sealed_sha256 == {}
+    assert not sealed_sha.exists() and not sealed_dense.exists()
+    assert Path(f"{sealed_dense}.candidate").is_file()  # what the long-context evaluation loads
+    assert json.loads((tmp_path / "export" / "prm_manifest.json").read_text())["phase"] == "cpt_done"
+    rank_dir = tmp_path / "ckpt" / "rank_0000"
+    assert _latest_trainer_state(rank_dir)["phase"] == "seal_blocked"
+
+    # a relaunch with the same failing report stays blocked
+    _, blocked_adapter = _build()
+    blocked = PRMCPTTrainer(model=None, adapter=blocked_adapter, config=_config(tmp_path, **overrides))
+    assert blocked.resume_from_checkpoint() == (16, "seal_blocked")
+    blocked.train_wave()
+    assert (blocked.phase, blocked.exit_code) == ("seal_blocked", EXIT_LONG_CONTEXT_GATE_FAILED)
+    assert not sealed_sha.exists()
+
+    # the report passes: the relaunch seals, exports the post-OPD archive and completes without training again
+    gate.write_text(json.dumps(report(0.79)))
+    fresh_model, fresh_adapter = _build()
+    resumed = PRMCPTTrainer(model=None, adapter=fresh_adapter, config=_config(tmp_path, **overrides))
+    assert resumed.resume_from_checkpoint() == (16, "seal_blocked")
+    resumed.train_wave()
+    assert (resumed.phase, resumed.exit_code, resumed.global_step) == ("completed", 0, 16)
+    sealed = json.loads(sealed_sha.read_text())
+    assert sealed["sha256"] == compute_sealed_dense_sha256(fresh_model, MOUNT_LAYERS) and sealed_dense.is_file()
+    candidate = torch.load(f"{sealed_dense}.candidate")
+    assert candidate["sealed_dense_sha256"] == sealed["sha256"]  # the state that was evaluated is the one sealed
+    manifest = _verify_manifest(str(tmp_path / "export"))
+    assert manifest["phase"] == "opd_done" and manifest["opd_steps"] == 4
+    assert manifest["sealed_dense_sha256"] == sealed["sha256"]
+    assert _latest_trainer_state(rank_dir)["phase"] == "completed"
+
+
+def test_slot_utilization_is_logged_periodically_and_a_collapse_raises_a_structured_warning(
+    tmp_path, monkeypatch, caplog
+):
+    _, adapter = _build()
+    config = _config(tmp_path, fill_steps=4, cpt_only=True, slot_stats_interval=2, check_step0_identity=False)
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=config)
+    trainer.attach_data(cpt_data=_dataset(_write_corpus(tmp_path / "corpus.jsonl")))
+    trainer.preflight_wave_start()
+    seen = []
+    step = trainer._train_step_cpt
+
+    def recording_step(batch):
+        loss = step(batch)
+        seen.append(trainer.last_metrics.get("slot_utilization"))
+        return loss
+
+    trainer._train_step_cpt = recording_step
+    trainer.run_fill_phase()
+    assert [stats is not None for stats in seen] == [False, True, False, True]
+    for stats in (seen[1], seen[3]):
+        assert set(stats) == {str(layer) for layer in MOUNT_LAYERS}
+        for entry in stats.values():
+            assert entry["tracked_slots"] > 0 and 0 < entry["active_slots"] <= entry["tracked_slots"]
+            assert entry["total_hits"] > 0
+            assert entry["active_slot_ratio"] + entry["dead_slot_ratio"] == pytest.approx(1.0)
+    json.dumps(trainer.last_metrics)  # the step log line stays serializable
+
+    collapsed = {
+        "tracked_slots": 144,
+        "active_slots": 3,
+        "total_hits": 5000,
+        "top1pct_hit_share": 0.93,
+        "collapse_warning": True,
+    }
+    monkeypatch.setattr(PRMV6Layer, "get_slot_utilization_stats", lambda self, reset=False: dict(collapsed))
+    with caplog.at_level("WARNING", logger=prm_cpt_trainer.logger.name):
+        report = trainer._collect_slot_utilization()
+    assert all(entry["collapse_warning"] for entry in report.values())
+    assert report[str(MOUNT_LAYERS[0])]["dead_slot_ratio"] == pytest.approx(1 - 3 / 144)
+    messages = [record.getMessage() for record in caplog.records]
+    alerts = [json.loads(message.split(" ", 1)[1]) for message in messages if message.startswith("PRM_SLOT_COLLAPSE")]
+    assert {alert["layer"] for alert in alerts} == set(MOUNT_LAYERS)
+    assert all(alert["max_rank_top1pct_hit_share"] == 0.93 and alert["phase"] == "fill_done" for alert in alerts)
+
+
+def test_router_whitening_dim_is_read_from_the_fitted_state(tmp_path):
+    """A router fitted with another whitening dimension loads without a --whitening-dim: the rows of its
+    ``softwhite_proj`` say what it is."""
+    generator = torch.Generator().manual_seed(21)
+    fitted = Hyb13Router(hidden_size=HIDDEN, total_banks=TOTAL_BANKS, top_m=TOP_M, turn_window=64, whitening_dim=8)
+    fitted.softwhite_proj.copy_(torch.randn(8, HIDDEN, generator=generator))
+    fitted.softwhite_mean.copy_(0.1 * torch.randn(HIDDEN, generator=generator))
+    fitted.centroids.copy_(torch.nn.functional.normalize(torch.randn(TOTAL_BANKS, 8, generator=generator), dim=-1))
+    fitted.balance_bias.copy_(0.05 * torch.randn(TOTAL_BANKS, generator=generator))
+    path = str(tmp_path / "router_hyb13.pt")
+    torch.save(fitted.state_dict(), path)
+    assert prm_cpt_trainer.stage1_router_whitening_dim(torch.load(path), HIDDEN) == 8
+
+    default = Hyb13Router(hidden_size=HIDDEN, total_banks=TOTAL_BANKS, top_m=TOP_M, turn_window=64)
+    assert default.softwhite_proj.shape == (HIDDEN, HIDDEN)  # min(256, hidden): not what was fitted
+    prm_cpt_trainer.load_stage1_router_state(default, path)
+    args = SimpleNamespace(
+        prm_router_path=path, random_init_for_smoke=False, fill_steps=1, polish_steps=0, stage2_benchmark_steps=0
+    )
+    model_config = SimpleNamespace(
+        hidden_size=HIDDEN, prm_total_banks=TOTAL_BANKS, prm_top_m=TOP_M, prm_turn_window=64
+    )
+    built = prm_cpt_trainer._build_stage1_router(args, model_config, torch.device("cpu"))
+    hidden = torch.randn(24, HIDDEN, generator=generator)
+    reference = fitted.route_turns(hidden, [(0, 12), (12, 24)])
+    for router in (default, built):
+        assert (router.whitening_dim, router.eff_dim) == (8, 8)
+        assert router.softwhite_proj.shape == (8, HIDDEN) and router.centroids.shape == (TOTAL_BANKS, 8)
+        assert all(torch.equal(tensor, fitted.state_dict()[name]) for name, tensor in router.state_dict().items())
+        assert all(torch.equal(a, b) for a, b in zip(router.route_turns(hidden, [(0, 12), (12, 24)]), reference, strict=True))
+
+    with pytest.raises(ValueError, match="fitted on hidden size 32, this model has 64"):
+        prm_cpt_trainer.stage1_router_whitening_dim(torch.load(path), 64)
+
+
+def test_polish_tail_reads_the_long_sequence_stream(tmp_path):
+    """The last ``polish_long_seq_ratio`` of the Polish steps take their microbatches from the long stream, with
+    its own microbatch count; Fill and the first Polish steps do not."""
+    corpus = _write_corpus(tmp_path / "corpus.jsonl")
+    long_stream = JSONLCPTStreamDataset(
+        corpus, tokenizer=_encode, seq_len=2 * SEQ_LEN, eos_token_id=EOS, pad_token_id=PAD, vocab_size=VOCAB
+    )
+    _, adapter = _build()
+    config = _config(
+        tmp_path,
+        cpt_only=True,
+        fill_steps=2,
+        polish_steps=4,
+        polish_long_seq_len=2 * SEQ_LEN,
+        polish_long_seq_ratio=0.5,
+        polish_long_grad_accum_steps=1,
+        check_step0_identity=False,
+    )
+    trainer = PRMCPTTrainer(model=None, adapter=adapter, config=config)
+    lengths = []
+    step = trainer._train_step_cpt
+
+    def recording_step(batch):
+        lengths.append((trainer.phase, [int(item.input_ids.numel()) for item in batch]))
+        return step(batch)
+
+    trainer._train_step_cpt = recording_step
+    trainer.train_wave(cpt_data=_dataset(corpus), polish_long_data=long_stream)
+    assert trainer.phase == "export_done" and trainer.global_step == 6
+    assert lengths == [("fill", [SEQ_LEN] * 2)] * 2 + [("wave1_polish", [SEQ_LEN] * 2)] * 2 + [
+        ("wave1_polish", [2 * SEQ_LEN])
+    ] * 2
+    assert "polish_long" in trainer._data_states()  # the long stream's cursor is checkpointed with the others
+
+
 # ---- CLI contract -------------------------------------------------------------------------------------------------
 
 LAUNCHER_ARGV = [
@@ -1689,6 +2189,34 @@ def test_cli_accepts_the_full_launcher_argv_and_defaults_to_the_real_model():
     assert args.lr_pre_attn == 5e-5 and args.opd_kl_report_path.endswith("wave_1_opd_kl_report.json")
     defaults = build_arg_parser().parse_args([])
     assert defaults.distributed_backend == "nccl" and defaults.opd_kl_mode == "forward_kl"
+    # pre_attn never falls back to the Reader's 1e-4; the gates and the anchor options are off or at their floors
+    assert defaults.lr_pre_attn == 1.5e-5 and defaults.lr_reader == 1e-4 and defaults.opd_kl_threshold == 0.030
+    assert defaults.prm_min_sqnr_db == 19.5 and not defaults.prm_skip_sqnr_check
+    assert (defaults.polish_long_seq_len, defaults.polish_long_seq_ratio, defaults.long_context_gate_report) == (
+        0,
+        0.0,
+        None,
+    )
+    assert not defaults.prm_prepend_doc_metadata_header
+    assert (defaults.prm_carry_prev_anchor_tokens, defaults.prm_chunk_reroute_tokens) == (0, 0)
+    extra, unknown = build_arg_parser().parse_known_args(
+        [
+            "--prm-prepend-doc-metadata-header", "--prm-carry-prev-anchor-tokens", "2048",
+            "--prm-chunk-reroute-tokens", "2048", "--polish-long-seq-len", "65536", "--polish-long-seq-ratio", "0.1",
+            "--long-context-gate-report", "/workspace/prm_waves/long_context_gate.json",
+            "--prm-min-sqnr-db", "21", "--prm-skip-sqnr-check",
+        ]
+    )  # fmt: skip
+    assert unknown == [] and extra.prm_prepend_doc_metadata_header and extra.prm_skip_sqnr_check
+    extra_config = prm_cpt_trainer._config_from_args(extra)
+    assert (extra_config.prm_chunk_reroute_tokens, extra_config.polish_long_seq_len) == (2048, 65536)
+    assert (extra_config.polish_long_seq_ratio, extra_config.min_sqnr_db, extra_config.skip_sqnr_check) == (
+        0.1,
+        21.0,
+        True,
+    )
+    assert extra_config.long_context_gate_report.endswith("long_context_gate.json")
+    assert extra_config.lr_pre_attn == 1.5e-5 and extra_config.kl_acceptance_threshold == 0.030
     assert defaults.num_layers == 93 and not defaults.synthetic_smoke
 
     # 24 x 8 B200: dense DP 24, expert DP 6; a batch that only divides by the expert DP is rejected, not rounded
@@ -1716,12 +2244,14 @@ def test_cli_synthetic_smoke_runs_cpt_only_then_opd_from_the_checkpoint(tmp_path
         "--checkpoint-dir", str(tmp_path / "ckpt"), "--export-dir", str(tmp_path / "export"),
         "--checkpoint-interval", "2", "--opd-kl-threshold", "1e9",
     ]  # fmt: skip
-    prm_cpt_trainer.main([*common, "--fill-steps", "4", "--polish-steps", "2", "--opd-steps", "0", "--cpt-only"])
+    cpt_argv = [*common, "--fill-steps", "4", "--polish-steps", "2", "--opd-steps", "0", "--cpt-only"]
+    assert prm_cpt_trainer.main(cpt_argv) == 0
     sealed = tmp_path / "export" / "sealed_pre_attn_sha256.json"
     assert (tmp_path / "export" / "prm_manifest.json").is_file() and not sealed.exists()
     assert _latest_trainer_state(tmp_path / "ckpt" / "rank_0000")["phase"] == "export_done"
 
-    prm_cpt_trainer.main([*common, "--fill-steps", "0", "--polish-steps", "0", "--opd-steps", "3", "--resume"])
+    opd_argv = [*common, "--fill-steps", "0", "--polish-steps", "0", "--opd-steps", "3", "--resume"]
+    assert prm_cpt_trainer.main(opd_argv) == 0
     assert sealed.is_file()
     report = json.loads((tmp_path / "export" / "opd_kl_report.json").read_text())
     assert report["mode"] == "forward_kl" and report["opd_steps"] == 3 and report["per_bank_p95_kl"]
