@@ -1,4 +1,5 @@
 import copy
+import functools
 import os
 
 import einops
@@ -698,6 +699,7 @@ def _install_patches(config):
 
     original_forward = GPTModel.forward
 
+    @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         rt = get_runtime(self.config)
         rt.reset()
