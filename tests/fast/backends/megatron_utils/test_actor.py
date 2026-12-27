@@ -417,6 +417,7 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     actor.model = actor.optimizer = actor.opt_param_scheduler = actor.adapter_slots = None
     actor._schedule_first_rollout = None
     actor._async_save_root = actor._unsynced_save = None
+    monkeypatch.setattr(actor_module, "clear_memory", lambda *, clear_host_memory: events.append("clear"))
     monkeypatch.setattr(actor_module, "save", lambda *args, **kwargs: events.append("save"))
     monkeypatch.setattr(actor_module, "is_lora_model", lambda model: True)
     monkeypatch.setattr(actor_module, "is_empty_async_queue", lambda: True)
@@ -428,7 +429,28 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
 
     actor.save_model(rollout_id=3)
 
-    assert events == ["finalize", "save", "finalize", *(["hook"] if rank == 0 else [])]
+    assert events == ["finalize", "clear", "save", "finalize", *(["hook"] if rank == 0 else []), "clear"]
+
+
+def test_host_offload_drain_only_uses_an_already_loaded_model(actor_module, monkeypatch):
+    name = "miles_plugins.models.deepseek_v4_1.deepseek_v4_1"
+    events = []
+
+    def clear_memory(*, clear_host_memory):
+        assert clear_host_memory
+        events.append("clear")
+
+    monkeypatch.setattr(actor_module, "clear_memory", clear_memory)
+    monkeypatch.delitem(sys.modules, name, raising=False)
+    actor_module._drain_dsv41_host_offload_and_clear_memory()
+    assert name not in sys.modules
+
+    plugin = ModuleType(name)
+    monkeypatch.setitem(sys.modules, name, plugin)
+    actor_module._drain_dsv41_host_offload_and_clear_memory()
+    plugin.drain_cpu_offload_pool = lambda: events.append("drain")
+    actor_module._drain_dsv41_host_offload_and_clear_memory()
+    assert events == ["clear", "clear", "drain", "clear"]
 
 
 class TestUpdateWeightsWhenAnEngineFailsToJoin:

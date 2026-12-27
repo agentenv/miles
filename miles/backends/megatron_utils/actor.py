@@ -3,6 +3,7 @@ import gc
 import logging
 import os
 import shutil
+import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
@@ -117,6 +118,14 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typed_ragged")}
+
+
+def _drain_dsv41_host_offload_and_clear_memory() -> None:
+    mod = sys.modules.get("miles_plugins.models.deepseek_v4_1.deepseek_v4_1")
+    drain = getattr(mod, "drain_cpu_offload_pool", None) if mod is not None else None
+    if callable(drain):
+        drain()
+    clear_memory(clear_host_memory=True)
 
 
 def _setup_disk_offload_reclaim(disk_dir: str) -> None:
@@ -950,20 +959,29 @@ class MegatronTrainRayActor(TrainRayActor):
             # Train
             num_rollouts = get_num_rollouts(self.args, rollout_data, num_optimizer_steps)
             self._set_replay_stage("replay_backward")
+            # Reset peak HBM counters immediately before actor_train and log per-rank peak
+            # after backward+optimizer completion (and on OOM/exception).
+            print_memory("before actor_train", reset_peak=True)
             with timer("actor_train"):
                 self._log_first_train_config()
-                train_step_outcome = train(
-                    self.args,
-                    rollout_id,
-                    self.model,
-                    self.optimizer,
-                    self.opt_param_scheduler,
-                    data_iterator,
-                    num_microbatches,
-                    num_rollouts,
-                    witness_info=witness_info,
-                    attempt=attempt,
-                )
+                try:
+                    train_step_outcome = train(
+                        self.args,
+                        rollout_id,
+                        self.model,
+                        self.optimizer,
+                        self.opt_param_scheduler,
+                        data_iterator,
+                        num_microbatches,
+                        num_rollouts,
+                        witness_info=witness_info,
+                        attempt=attempt,
+                    )
+                except BaseException:
+                    print_memory("on actor_train exception", reset_peak=True)
+                    raise
+            print_memory("after actor_train", reset_peak=True)
+            _drain_dsv41_host_offload_and_clear_memory()
 
             self.prof.step(rollout_id=rollout_id)
 
@@ -1028,6 +1046,7 @@ class MegatronTrainRayActor(TrainRayActor):
             return
 
         self._finalize_pending_async_save()
+        _drain_dsv41_host_offload_and_clear_memory()
 
         save_root = self._async_save_root = self._save_root(save_subdir)
         with _megatron_saving_into(self.args.backend, save_root):
@@ -1073,6 +1092,7 @@ class MegatronTrainRayActor(TrainRayActor):
             post_save_hook = load_function(x)
             fn_args = compute_custom_function_config(self.args, x)
             post_save_hook(fn_args, rollout_id, checkpoint_dir, hf_checkpoint_dir)
+        _drain_dsv41_host_offload_and_clear_memory()
 
     @with_logs
     @timer

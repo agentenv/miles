@@ -732,6 +732,188 @@ def _install_patches(config):
 
     TransformerBlock.__init__ = block_init
 
+    if getattr(TransformerBlock._checkpointed_forward, "_dsv41_cpu_offload_wrapped", False):
+        return
+    original_checkpointed_forward = TransformerBlock._checkpointed_forward
+
+    import ctypes as _ctypes
+    import gc as _gc
+    import threading as _threading
+
+    class _ReusableCpuOffloadPool:
+        """Per-rank reusable power-of-2 pinned CPU slab pool with generation-safe drain."""
+
+        _MIN_BUCKET_BYTES = 16 * 1024 * 1024  # 16 MiB minimum pow2 slab
+
+        def __init__(self):
+            self._lock = _threading.Lock()
+            self._free: dict[int, list[tuple[torch.Tensor, object]]] = {}
+            self._total_bytes = 0
+            self._generation = 0
+
+        @classmethod
+        def _pow2_bucket(cls, nbytes: int) -> int:
+            n = max(int(nbytes), cls._MIN_BUCKET_BYTES)
+            return 1 << (n - 1).bit_length()
+
+        def acquire(self, nbytes: int, pin_mem: bool, max_pool_bytes: int) -> tuple[torch.Tensor, int, bool, int]:
+            bucket = self._pow2_bucket(nbytes)
+            ev = None
+            buf = None
+            pooled = False
+            gen = 0
+            with self._lock:
+                gen = self._generation
+                lst = self._free.get(bucket)
+                if lst:
+                    buf, ev = lst.pop()
+                    pooled = True
+                elif pin_mem and (self._total_bytes + bucket) <= max_pool_bytes:
+                    self._total_bytes += bucket
+                    pooled = True
+            if buf is not None:
+                if ev is not None:
+                    ev.synchronize()
+                return buf, bucket, True, gen
+            if pooled:
+                try:
+                    buf = torch.empty(bucket, dtype=torch.uint8, device="cpu", pin_memory=True)
+                    return buf, bucket, True, gen
+                except Exception:
+                    with self._lock:
+                        if gen == self._generation:
+                            self._total_bytes = max(0, self._total_bytes - bucket)
+                    pooled = False
+            # Overflow or unpinned: allocate exact nbytes (NOT pow2) so non-pinned RAM never bloats 2x
+            buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=False)
+            return buf, nbytes, False, gen
+
+        def release(self, buf: torch.Tensor, bucket: int, ev: object, gen: int) -> None:
+            stale = False
+            with self._lock:
+                if gen != self._generation:
+                    stale = True
+                else:
+                    self._free.setdefault(bucket, []).append((buf, ev))
+            if stale and ev is not None:
+                try:
+                    ev.synchronize()
+                except Exception:
+                    pass
+
+        def drain(self) -> int:
+            with self._lock:
+                drained_bytes = self._total_bytes
+                entries = [item for lst in self._free.values() for item in lst]
+                self._free.clear()
+                self._total_bytes = 0
+                self._generation += 1
+            for _buf, ev in entries:
+                if ev is not None:
+                    try:
+                        ev.synchronize()
+                    except Exception:
+                        pass
+            entries.clear()
+            if torch.cuda.is_available():
+                try:
+                    torch.cuda.synchronize()
+                except Exception:
+                    pass
+            _gc.collect()
+            if hasattr(torch._C, "_host_emptyCache"):
+                try:
+                    torch._C._host_emptyCache()
+                except Exception:
+                    pass
+            try:
+                _ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+            return drained_bytes
+
+    _cpu_offload_pool = _ReusableCpuOffloadPool()
+    globals()["_DSV41_CPU_OFFLOAD_POOL"] = _cpu_offload_pool
+
+    class _OffloadedSavedTensor:
+        __slots__ = ("buf", "bucket", "pooled", "gen", "nbytes", "shape", "dtype", "device", "pinned", "last_ev")
+
+        def __init__(self, t: torch.Tensor, pin_mem: bool, max_pool_bytes: int):
+            self.nbytes = t.numel() * t.element_size()
+            self.shape = t.shape
+            self.dtype = t.dtype
+            self.device = t.device
+            self.buf, self.bucket, self.pooled, self.gen = _cpu_offload_pool.acquire(
+                self.nbytes, pin_mem, max_pool_bytes
+            )
+            self.pinned = self.buf.is_pinned()
+            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
+            cpu_view.copy_(t, non_blocking=self.pinned)
+            if self.pinned:
+                ev = torch.cuda.Event()
+                ev.record(torch.cuda.current_stream(self.device))
+                self.last_ev = ev
+            else:
+                self.last_ev = None
+
+        def restore(self) -> torch.Tensor:
+            stream = torch.cuda.current_stream(self.device)
+            if self.last_ev is not None:
+                stream.wait_event(self.last_ev)
+            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
+            gpu_t = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+            gpu_t.copy_(cpu_view, non_blocking=self.pinned)
+            if self.pinned:
+                ev = torch.cuda.Event()
+                ev.record(stream)
+                self.last_ev = ev
+            return gpu_t
+
+        def __del__(self):
+            if self.buf is not None:
+                if self.pooled:
+                    try:
+                        _cpu_offload_pool.release(self.buf, self.bucket, self.last_ev, self.gen)
+                    except Exception:
+                        pass
+                elif self.pinned and self.last_ev is not None:
+                    try:
+                        self.last_ev.synchronize()
+                    except Exception:
+                        pass
+                self.buf = None
+
+    @functools.wraps(original_checkpointed_forward)
+    def _checkpointed_forward_with_cpu_offload(self, *args, **kwargs):
+        if os.environ.get("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", "0") != "1":
+            return original_checkpointed_forward(self, *args, **kwargs)
+        min_bytes = int(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MIN_BYTES", str(4 * 1024 * 1024)))
+        pin_mem = os.environ.get("MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY", "1") == "1"
+        trigger_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", "76.0")) * (1024**3))
+        max_pool_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB", "24.0")) * (1024**3))
+
+        def _pack(t):
+            if (
+                isinstance(t, torch.Tensor)
+                and not isinstance(t, nn.Parameter)
+                and t.is_cuda
+                and t.numel() * t.element_size() >= min_bytes
+                and (trigger_bytes <= 0 or torch.cuda.memory_allocated(t.device) >= trigger_bytes)
+            ):
+                return _OffloadedSavedTensor(t, pin_mem, max_pool_bytes)
+            return t
+
+        def _unpack(packed):
+            if isinstance(packed, _OffloadedSavedTensor):
+                return packed.restore()
+            return packed
+
+        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+            return original_checkpointed_forward(self, *args, **kwargs)
+
+    _checkpointed_forward_with_cpu_offload._dsv41_cpu_offload_wrapped = True
+    TransformerBlock._checkpointed_forward = _checkpointed_forward_with_cpu_offload
+
 
 def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
     assert args.dsv4_impl == "miles", "DeepSeek-V4.1 is only supported with --dsv4-impl miles"
@@ -768,3 +950,10 @@ def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
             ), "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
             submodules.router = DeepSeekV41Router
     return block_spec
+
+
+def drain_cpu_offload_pool() -> int:
+    pool = globals().get("_DSV41_CPU_OFFLOAD_POOL")
+    if pool is not None:
+        return pool.drain()
+    return 0
