@@ -175,13 +175,8 @@ def validate_args(args):
         "which miles does not launch; use --sglang-attn-dp-size for attention DP"
     )
 
-    # An explicit engine load-balancing policy must receive requests without a router-selected DP rank.
-    if (
-        sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size)
-        and args.sglang_load_balance_method == "auto"
-    ):
-        args.router_dp_aware = True
-
+    # Attention DP still reports dp_size=1. Leave router_dp_aware at the user's setting
+    # so the engine can distribute requests across attention ranks by default.
     if args.sglang_router_policy is None and args.use_session_server:
         args.sglang_router_policy = "manual"
         if args.router_assignment_mode == "random":

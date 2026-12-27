@@ -27,8 +27,8 @@ def _args(argv):
     return args
 
 
-def test_dp_attention_turns_on_router_dp_aware():
-    assert _args(["--sglang-attn-dp-size", "4"]).router_dp_aware is True
+def test_attn_dp_size_leaves_the_dp_groups_to_the_engine():
+    assert _args(["--sglang-attn-dp-size", "4"]).router_dp_aware is False
 
 
 def test_data_parallel_replicas_inside_an_engine_are_rejected():
