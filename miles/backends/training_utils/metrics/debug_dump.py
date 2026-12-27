@@ -1,3 +1,4 @@
+import os
 from argparse import Namespace
 from pathlib import Path
 
@@ -27,6 +28,20 @@ def maybe_dump_policy_loss_debug(
         return
     # TP peers compute the loss on identical data; CP ranks hold distinct token slices
     if get_parallel_state().tp.rank != 0:
+        return
+
+    finite = {
+        "ppo_kl": torch.isfinite(ppo_kl).all().item(),
+        "pg_loss": torch.isfinite(pg_loss).all().item(),
+        "train_log_probs": all(torch.isfinite(t).all().item() for t in train_log_probs),
+        "old_log_probs": all(torch.isfinite(t).all().item() for t in old_log_probs),
+        "advantages": all(torch.isfinite(t).all().item() for t in advantages),
+    }
+    if (
+        os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1"
+        and os.environ.get("MILES_DUMP_POLICY_LOSS_DEBUG", "0") != "1"
+        and all(finite.values())
+    ):
         return
 
     global _POLICY_LOSS_DUMP_COUNTER
@@ -64,13 +79,7 @@ def maybe_dump_policy_loss_debug(
             "samples": samples,
             "ppo_kl": to_cpu(ppo_kl),
             "pg_loss": to_cpu(pg_loss),
-            "finite": {
-                "ppo_kl": torch.isfinite(ppo_kl).all().item(),
-                "pg_loss": torch.isfinite(pg_loss).all().item(),
-                "train_log_probs": all(torch.isfinite(t).all().item() for t in train_log_probs),
-                "old_log_probs": all(torch.isfinite(t).all().item() for t in old_log_probs),
-                "advantages": all(torch.isfinite(t).all().item() for t in advantages),
-            },
+            "finite": finite,
         },
         path,
     )

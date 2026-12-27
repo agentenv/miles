@@ -1,4 +1,5 @@
 import logging
+import os
 from pathlib import Path
 
 import torch
@@ -38,8 +39,10 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
             dict(
                 rollout_id=rollout_id,
                 rank=rank,
-                rollout_data=(
-                    _dumpable_fields(rollout_data) if args.multimodal_token_space_processing else rollout_data
+                rollout_data=_dumpable_fields(
+                    rollout_data,
+                    omit_multimodal=bool(getattr(args, "multimodal_token_space_processing", False)),
+                    omit_replay=os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1",
                 ),
                 cp_rank=cp_rank,
                 cp_size=cp_size,
@@ -53,7 +56,13 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
 # keep per step;
 # `multimodal_inputs` in the rollout dump is what they are rebuilt from.
 _UNDUMPABLE_KEYS = ("multimodal_train_inputs", "mrope_position_ids")
+_OMITTED_REPLAY_KEYS = ("rollout_routed_experts", "rollout_indexer_topk")
 
 
-def _dumpable_fields(rollout_data):
-    return {key: value for key, value in rollout_data.items() if key not in _UNDUMPABLE_KEYS}
+def _dumpable_fields(rollout_data, *, omit_multimodal: bool = True, omit_replay: bool = False):
+    excluded = set(_UNDUMPABLE_KEYS) if omit_multimodal else set()
+    if omit_replay:
+        excluded.update(_OMITTED_REPLAY_KEYS)
+    if not excluded:
+        return rollout_data
+    return {key: value for key, value in rollout_data.items() if key not in excluded}

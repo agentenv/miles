@@ -1,4 +1,5 @@
 import math
+import os
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -114,7 +115,11 @@ def attach_replay_data(
     # (after CP padding, before packing) of every block in turn, what replay consumed on this rank;
     # None for a sample no micro batch holds, which a fixed schedule leaves when the batch does not
     # divide evenly, and for every sample on a rank that registers no stream.
-    keep_column = manager.kept_in_train_dump and args.save_debug_train_data is not None
+    keep_column = (
+        manager.kept_in_train_dump
+        and args.save_debug_train_data is not None
+        and os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") != "1"
+    )
     kept_rows = {}
 
     parallel_state = get_parallel_state()

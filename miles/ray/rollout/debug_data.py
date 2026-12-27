@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from collections import defaultdict
 from pathlib import Path
 from string import Formatter
@@ -109,7 +110,15 @@ def save_debug_rollout_data(
         save_debug_trajectory_data(args, samples, rollout_id, evaluation, trainer_model_id=trainer_model_id)
 
         # TODO may improve the format
-        dump_data = dict(samples=[sample.to_dict() for sample in samples])
+        omit_replay = os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1"
+        if omit_replay:
+            omitted_keys = ("rollout_routed_experts", "rollout_indexer_topk")
+            dumped_samples = [
+                {k: v for k, v in sample.to_dict().items() if k not in omitted_keys} for sample in samples
+            ]
+        else:
+            dumped_samples = [sample.to_dict() for sample in samples]
+        dump_data = dict(samples=dumped_samples)
         torch.save(dict(rollout_id=rollout_id, metadata=metadata or {}, **dump_data), path)
 
 
