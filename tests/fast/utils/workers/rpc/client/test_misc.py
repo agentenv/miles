@@ -12,9 +12,27 @@ from miles.utils.workers.rpc.client.misc import (
     RetryableResponseError,
     RpcProtocolError,
     RpcTransport,
+    RpcWorkerCallError,
     ServerRestartedError,
+    is_external_failure,
 )
 from miles.utils.workers.rpc.common.protocol import BOOT_UUID_HEADER, EXPECTED_BOOT_UUID_HEADER, HealthResponse
+from miles.utils.workers.worker_handle import ExternalFailureError
+
+
+def test_external_failure_survives_wrapping_and_cycles() -> None:
+    wrapper = RuntimeError()
+    wrapper.__cause__ = RpcWorkerCallError("failed", error_type="other.NotExternalFailureError")
+    wrapper.__cause__.__context__ = wrapper
+    assert not is_external_failure(wrapper)
+
+    wrapper.__context__ = ExternalFailureError()
+    assert is_external_failure(wrapper)
+    wrapper.__context__ = None
+    wrapper.__cause__ = RpcWorkerCallError(
+        "failed", error_type="miles.utils.workers.worker_handle.ExternalFailureError"
+    )
+    assert is_external_failure(wrapper)
 
 
 def _response(*, status_code: int = 200, boot_uuid: str | None = None) -> httpx.Response:

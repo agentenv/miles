@@ -42,6 +42,7 @@ from miles.utils.test_utils.fault_injector.controller import _FaultHookControlle
 from miles.utils.test_utils.fault_injector.models import FaultHookName, FaultHookRequest
 from miles.utils.test_utils.fault_injector.static_source import render_fault_hooks
 from miles.utils.workers.naming import compute_cell_id
+from miles.utils.workers.rpc.client.misc import RpcWorkerCallError
 
 register_cpu_ci(est_time=700, suite="stage-b-cpu", labels=["algorithm", "megatron"])
 
@@ -866,6 +867,25 @@ class TestUpdateWeightsExternalFailure:
     """An engine that dies during a publish fails the trainer's connect. That is not a trainer failure: the cell
     must stay alive, the group must not retry against the same engines, and the next train step and publication
     must run on the same cell."""
+
+    async def test_rpc_engine_join_failure_preserves_every_trainer_rank(self, monkeypatch):
+        controller = await _make_alive_controller(num_cells=1, actor_count_per_cell=2)
+        cell = _cell(controller, 0)
+        ranks = get_raw_actor_handles(cell)
+        for worker in cell._get_worker_handles():
+            error = RpcWorkerCallError(
+                "engine died",
+                error_type="miles.backends.training_utils.weight_update.protocols.broadcast.RolloutEngineJoinError",
+            )
+            monkeypatch.setattr(worker, "update_weights", AsyncMock(side_effect=error))
+
+        with pytest.raises(NonRetryableError, match="rollout engine side.*engine died"):
+            await controller.update_weights(info=_make_engines(1), rollout_id=1)
+
+        assert cell.is_alive and not cell.is_errored
+        for worker in cell._get_worker_handles():
+            worker.update_weights.assert_awaited_once()
+        assert all(ray.get(rank.get_calls.remote()) for rank in ranks)
 
     async def test_an_engine_side_failure_keeps_the_cell_and_is_not_retried(self):
         group = await _make_alive_controller(num_cells=1)
@@ -1993,6 +2013,16 @@ class TestUpdateWeightsGivesUpOnADeadTrainersTargets:
 
 
 class TestBlameTheSenderThatReachedNoneOfItsTargets:
+    async def test_an_explicit_external_failure_keeps_the_sender_even_if_all_its_targets_failed(self):
+        sender = _FakeTrainerCell(cell_index=0)
+        sender.execute = AsyncMock(side_effect=RpcWorkerCallError("engines down", error_type="ExternalFailureError"))
+        controller = _make_partial_target_controller([sender, _FakeTrainerCell(cell_index=1, output=_output(4))])
+
+        output = await controller.update_weights(info=_make_engines(4))
+
+        assert _outcome_of(output) == _outcome_of(_output(4, "rollout-0", "rollout-1"))
+        assert sender.is_alive and not sender.killed
+
     async def test_a_sender_that_missed_all_of_its_several_targets_is_killed(self):
         """A trainer with a dead link would otherwise be handed a fresh share on every update until none are left."""
         cells = [

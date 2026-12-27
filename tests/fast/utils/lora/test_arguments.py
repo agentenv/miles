@@ -104,8 +104,9 @@ class _LayoutlessConfig(PretrainedConfig):
         {"save_hf": "/hf/{rollout_id}"},
         {"eval_hf_dir": "/eval", "eval_uses_snapshots": True},
         {"lora_adapter_path": "/adapter"},
+        {"yeto_ext": {"schema": "yeto-ext-v1"}},
     ],
-    ids=["save", "save_hf", "eval_snapshots", "lora_adapter_path"],
+    ids=["save", "save_hf", "eval_snapshots", "lora_adapter_path", "yeto_sampler_export"],
 )
 def test_adapter_slots_need_the_families_hf_lora_layout(monkeypatch, overrides) -> None:
     """Native trains qwen3_6, which has no HF LoRA layout; saving or loading its adapter would crash building the

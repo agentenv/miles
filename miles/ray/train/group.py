@@ -47,8 +47,8 @@ from miles.utils.test_utils.fault_injector.controller import fault_hook_controll
 from miles.utils.test_utils.fault_injector.models import FaultHookName, FaultHookOwner
 from miles.utils.tracking_utils.structured_log import log_structured
 from miles.utils.workers.cell_operations.base import BaseCellOperations
+from miles.utils.workers.rpc.client.misc import is_external_failure
 from miles.utils.workers.types import DeploymentIdentity
-from miles.utils.workers.worker_handle import ExternalFailureError
 from miles.utils.workers.worker_provider.base import BaseWorkerProvider, CellInfo, StopWatchFn
 from miles.utils.workers.worker_provider.utils import apply_cell_observation
 
@@ -568,7 +568,9 @@ class TrainerController:
                     # a retry runs on another cell; the failed one may still be writing into export_dir
                     export_dir=export_dir if cell is exporting_cell else None,
                 )
-            except ExternalFailureError as e:
+            except Exception as e:
+                if not is_external_failure(e):
+                    raise
                 # Changing senders would retry the same failed engines.
                 raise NonRetryableError(f"update_weights failed on the rollout engine side: {e}") from e
 
@@ -618,7 +620,10 @@ class TrainerController:
             )
             for (_, s), outcome in zip(cells_and_splitted_infos, outcomes, strict=True)
         ]
-        for (c, s), output in zip(cells_and_splitted_infos, outputs, strict=True):
+        for (c, s), outcome, output in zip(cells_and_splitted_infos, outcomes, outputs, strict=True):
+            if isinstance(outcome, BaseException) and is_external_failure(outcome):
+                # The worker identified an engine failure even if it affected the sender's entire share.
+                continue
             if len(s.engine_cell_ids) >= 2 and set(output.failed_cell_ids) == set(s.engine_cell_ids):
                 logger.error(f"trainer cell {c.cell_id} reached none of its {len(s.engine_cell_ids)} targets")
                 await c.mark_errored_and_kill()

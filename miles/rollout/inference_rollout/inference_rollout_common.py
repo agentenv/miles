@@ -45,9 +45,11 @@ class GenerateState:
         )
         self.processor = load_processor(args.hf_checkpoint, trust_remote_code=True)
 
-        self.generate_fn_semaphore = DynamicLimitSemaphore(
-            lambda: args.sglang_server_concurrency * max(args.inference_runtime_mut_state.engine_count, 1)
-        )
+        def generation_limit() -> int:
+            return args.sglang_server_concurrency * max(args.inference_runtime_mut_state.engine_count, 1)
+
+        self.generate_fn_semaphore = DynamicLimitSemaphore(generation_limit)
+        self.suspended_eval_semaphore = DynamicLimitSemaphore(generation_limit)
         self.sampling_params: dict[str, Any] = compute_sampling_params(
             args,
             temperature=args.rollout_temperature,
@@ -118,7 +120,11 @@ async def generate_and_rm(
     log_prefix = f"[sample={sample.index}]"
     logger.debug(f"{log_prefix} Waiting for semaphore...")
     try:
-        async with state.generate_fn_semaphore:
+        # Agents parked inside generate_function can hold every training permit until after inline eval.
+        semaphore = state.generate_fn_semaphore
+        if evaluation and state.new_samples_released is not None:
+            semaphore = state.suspended_eval_semaphore
+        async with semaphore:
             if (held := state.new_samples_released) is not None and not evaluation:
                 await held.wait()
             if state.aborted:

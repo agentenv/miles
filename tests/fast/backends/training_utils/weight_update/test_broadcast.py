@@ -74,6 +74,29 @@ class _RecordingHandle:
 
 
 class TestConnectRolloutEnginesFromDistributed:
+    def test_join_thread_binds_the_sending_ranks_device_before_rendezvous(self, monkeypatch):
+        caller = threading.current_thread()
+        bound = threading.local()
+
+        def current_device():
+            assert threading.current_thread() is caller
+            return 3
+
+        def join(**kwargs):
+            assert threading.current_thread() is not caller
+            assert bound.device == torch.device("cuda:3")
+
+        monkeypatch.setattr(torch.accelerator, "is_available", lambda: True)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", current_device)
+        monkeypatch.setattr(torch.cuda, "set_device", lambda device: setattr(bound, "device", torch.device(device)))
+        with (
+            patch(f"{_BROADCAST_MODULE}.ray") as ray_mock,
+            patch(f"{_BROADCAST_MODULE}.init_process_group", side_effect=join) as init,
+        ):
+            ray_mock._private.services.get_node_ip_address.return_value = "127.0.0.1"
+            connect_rollout_engines_from_distributed("miles-pp_0", [_AcceptingEngine()], engine_gpu_counts=[1])
+        init.assert_called_once()
+
     def test_group_init_starts_all_engines_before_local_join_with_heterogeneous_offsets(self) -> None:
         """Every engine is asked to join, at its own rank offset, before rank zero blocks on the handshake."""
         started = threading.Semaphore(0)

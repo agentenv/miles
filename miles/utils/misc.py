@@ -3,6 +3,7 @@ import logging
 import os
 import socket
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
@@ -188,16 +189,17 @@ def get_free_port(start_port=10000, consecutive=1, *, port_range: tuple[int, int
 _HELD_PORTS: dict[int, socket.socket] = {}
 
 
-def hold_port(port: int) -> None:
+def hold_port(port: int) -> bool:
     """Keep ``port`` bound (not listening) in this process so nothing else takes it.
 
     The probe in :func:`get_free_port` closes its socket, so between the probe and the
     real bind another process can take the port with an explicit bind. A held socket
     blocks that. It sets SO_REUSEADDR and never listens, so a later SO_REUSEADDR
     listener on the same port (torch's TCPStore) still binds while the hold is open.
+    Return whether this call created the hold.
     """
     if port in _HELD_PORTS:
-        return
+        return False
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -206,6 +208,7 @@ def hold_port(port: int) -> None:
         sock.close()
         raise
     _HELD_PORTS[port] = sock
+    return True
 
 
 def release_held_port(port: int) -> bool:
@@ -268,8 +271,11 @@ class NodeProbeMixin:
             start_port = low
         port = get_free_port(start_port=start_port, consecutive=count, port_range=(low, high))
         if hold:
-            for offset in range(count):
-                hold_port(port + offset)
+            with ExitStack() as rollback:
+                for candidate in range(port, port + count):
+                    if hold_port(candidate):
+                        rollback.callback(release_held_port, candidate)
+                rollback.pop_all()
         return port
 
     @staticmethod

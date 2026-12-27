@@ -12,6 +12,7 @@ from miles.utils.workers.rpc.common.protocol import (
     BOOT_UUID_MISMATCH_STATUS,
     EXPECTED_BOOT_UUID_HEADER,
 )
+from miles.utils.workers.worker_handle import ExternalFailureError
 
 _ResponseT = TypeVar("_ResponseT", bound=BaseModel)
 
@@ -37,6 +38,25 @@ class RpcWorkerCallError(Exception):
     def __init__(self, message: str, *, error_type: str | None = None) -> None:
         super().__init__(message)
         self.error_type = error_type
+
+
+def is_external_failure(exc: BaseException) -> bool:
+    """Recognize an external failure even when a transport or caller wrapped it."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, ExternalFailureError):
+            return True
+        # RPC carries the qualified class name without its inheritance hierarchy.
+        if isinstance(error, RpcWorkerCallError) and error.error_type:
+            if error.error_type.rpartition(".")[2] in {ExternalFailureError.__name__, "RolloutEngineJoinError"}:
+                return True
+        pending.extend(e for e in (error.__cause__, error.__context__) if e is not None)
+    return False
 
 
 class RetryableResponseError(Exception):

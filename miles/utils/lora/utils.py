@@ -33,11 +33,13 @@ def exports_hf_snapshots(args: Namespace) -> bool:
 
 
 def reads_adapter_slots(args: Namespace, save: str | None) -> bool:
-    """HF exports, multi-LoRA sampler exports or a single-LoRA adapter dir (save, --lora-adapter-path) read slots."""
+    """Sampler exports can read slots even when no checkpoint or HF snapshot is requested."""
+    # Yeto's trainer plugin exports the adapter directly, independently of the checkpoint schedule.
+    yeto_ext = getattr(args, "yeto_ext", None)  # config-access-exempt: absent on raw argparse without a Yeto hook
     return (
         exports_hf_snapshots(args)
         or is_multi_lora_enabled(args)
-        or (is_lora_enabled(args) and (save is not None or args.lora_adapter_path is not None))
+        or (is_lora_enabled(args) and (save is not None or args.lora_adapter_path is not None or bool(yeto_ext)))
     )
 
 

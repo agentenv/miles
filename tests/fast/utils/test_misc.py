@@ -607,6 +607,23 @@ class TestSplitEvenly:
 class TestHoldPort:
     """A probed-free port was taken by another process before its user bound it (EADDRINUSE)."""
 
+    def test_a_failed_block_releases_only_its_new_holds(self, monkeypatch):
+        first = NodeProbeMixin._get_free_port_block(start_port=None, count=3)
+        monkeypatch.setattr(misc, "get_free_port", lambda **kwargs: first)
+        misc.hold_port(first)
+        try:
+            with socket.socket() as intruder:
+                intruder.bind(("", first + 2))
+                with pytest.raises(OSError):
+                    NodeProbeMixin._get_free_port_block(start_port=first, count=3, hold=True)
+            assert first in misc._HELD_PORTS
+            assert first + 1 not in misc._HELD_PORTS
+            with socket.socket() as user:
+                user.bind(("", first + 1))
+        finally:
+            for port in range(first, first + 3):
+                misc.release_held_port(port)
+
     def test_a_held_block_refuses_other_binders_until_released(self) -> None:
         """Between the probe and the trainer's bind no other socket may take the master port."""
         first_port = NodeProbeMixin._get_free_port_block(start_port=None, count=2, hold=True)

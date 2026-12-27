@@ -432,6 +432,36 @@ def test_post_save_hook_finalizes_async_save_on_every_rank(
     assert events == ["finalize", "clear", "save", "finalize", *(["hook"] if rank == 0 else []), "clear"]
 
 
+def test_yeto_trainer_builds_native_adapter_slots_without_a_checkpoint(actor_module, monkeypatch):
+    from miles.backends.megatron_utils.lora import checkpoint
+
+    actor = object.__new__(actor_module.MegatronTrainRayActor)
+    actor.args = make_trainer_config(
+        megatron_to_hf_mode="raw",
+        debug_train_only=True,
+        lora_rank=8,
+        lora_adapter_path=None,
+        save=None,
+        save_hf=None,
+        yeto_ext={"schema": "yeto-ext-v1"},
+    )
+    actor.adapter_slots = None
+    actor.model = [Mock()]
+    actor.hf_config = Mock()
+    iterator, targets = Mock(), Mock()
+    native_slots = Mock()
+    monkeypatch.setattr(actor_module, "converter_model_name", lambda *_: "deepseek_v4_1")
+    monkeypatch.setattr(actor_module, "get_hf_weight_iterator", Mock(return_value=iterator))
+    monkeypatch.setattr(actor_module, "get_hf_lora_targets", Mock(return_value=targets))
+    monkeypatch.setattr(checkpoint, "NativeAdapterSlots", native_slots)
+
+    actor._init_training_state()
+
+    assert actor.weight_updater is None and actor.snapshot_publisher is None
+    native_slots.assert_called_once_with(actor.model, iterator, targets, multi_lora=False)
+    assert actor.adapter_slots is native_slots.return_value
+
+
 def test_host_offload_drain_only_uses_an_already_loaded_model(actor_module, monkeypatch):
     name = "miles_plugins.models.deepseek_v4_1.deepseek_v4_1"
     events = []

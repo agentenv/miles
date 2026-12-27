@@ -9,8 +9,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from tests.fast.fixtures.hook_consumer_fixtures import _hook as typed_hook
+from tests.fast.rollout.inference_rollout.conftest import make_eval_args, make_eval_prompt_dataset_cache
+from tests.fast.rollout.test_sglang_rollout import _make_generate_args
 
 from miles.rollout import rollout_runtime_stats
+from miles.rollout.base_types import GenerateFnOutput, RolloutFnConstructorInput, RolloutFnEvalInput
 from miles.rollout.inference_rollout import inference_rollout_common, inference_rollout_train
 from miles.utils.args.custom_view import ImmutableNamespace
 from miles.utils.function_registry import function_registry
@@ -175,6 +178,43 @@ async def test_cutoff_during_a_tool_call_waits_for_the_result_then_parks(monkeyp
     group = await asyncio.wait_for(task, 1.0)
     assert agent.events[-2:] == ["resume_hook", "turn2"]
     assert group[0].response == "done"
+
+
+async def test_inline_eval_completes_while_a_suspended_agent_holds_the_only_permit(monkeypatch, engine):
+    agent = FakeAgent()
+    _hook(monkeypatch, agent, [], engine)
+    args = _make_generate_args()
+    vars(args).update(make_eval_args())
+    args.agentic_suspend_between_turns = True
+    args.sglang_server_concurrency = 1
+    args.inference_runtime_mut_state = SimpleNamespace(engine_count=1)
+    monkeypatch.setattr(inference_rollout_common, "load_tokenizer", lambda *a, **kw: None)
+    monkeypatch.setattr(inference_rollout_common, "load_processor", lambda *a, **kw: None)
+    fn = inference_rollout_common.InferenceRolloutFn(RolloutFnConstructorInput(args=args, data_source=None))
+    fn.eval_prompt_dataset_cache.update(make_eval_prompt_dataset_cache(args))
+
+    async def generate(input):
+        if not input.evaluation:
+            await agent.run()
+        input.sample.reward = 1.0
+        input.sample.status = inference_rollout_common.Sample.Status.COMPLETED
+        return GenerateFnOutput(samples=input.sample)
+
+    fn.state.generate_function = generate
+    sample = inference_rollout_common.Sample(index=0, prompt="train")
+    task = asyncio.create_task(inference_rollout_common.generate_and_rm_group(fn.state, [sample], {}))
+    try:
+        await asyncio.wait_for(agent.tool_started.wait(), timeout=1)
+        await inference_rollout_train.suspend(fn.state, {task}, rollout_id=0)
+        agent.finish_tool.set()
+        result = await asyncio.wait_for(fn(RolloutFnEvalInput(rollout_id=0, invocation_id="inline")), timeout=1)
+        assert result.data["fake_ds"]["rewards"] == [1.0, 1.0]
+        assert not task.done() and agent.events[-1] == "parked_before_turn2"
+    finally:
+        await inference_rollout_train.resume(fn.state)
+        agent.finish_tool.set()
+        await asyncio.wait_for(task, timeout=1)
+    assert agent.events[-1] == "turn2"
 
 
 async def test_a_group_past_the_round_window_is_cancelled_and_counted(monkeypatch, engine) -> None:

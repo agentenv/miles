@@ -122,7 +122,7 @@ CRITIC_VALUES_VALUE_SPEC: dict[str, ValueSpec] = {"values": ValueSpec(codec="typ
 
 def _drain_dsv41_host_offload_and_clear_memory() -> None:
     mod = sys.modules.get("miles_plugins.models.deepseek_v4_1.deepseek_v4_1")
-    drain = getattr(mod, "drain_cpu_offload_pool", None) if mod is not None else None
+    drain = getattr(mod, "drain_cpu_offload_pool", None)  # config-access-exempt: optional V4.1 offload hook
     if callable(drain):
         drain()
     clear_memory(clear_host_memory=True)
@@ -978,7 +978,15 @@ class MegatronTrainRayActor(TrainRayActor):
                         attempt=attempt,
                     )
                 except BaseException:
-                    print_memory("on actor_train exception", reset_peak=True)
+                    # Either operation can hit the same failed accelerator. Preserve the training traceback.
+                    try:
+                        print_memory("on actor_train exception", reset_peak=True)
+                    except Exception:
+                        logger.warning("Failed to report memory after actor_train failed", exc_info=True)
+                    try:
+                        _drain_dsv41_host_offload_and_clear_memory()
+                    except Exception:
+                        logger.warning("Failed to clear memory after actor_train failed", exc_info=True)
                     raise
             print_memory("after actor_train", reset_peak=True)
             _drain_dsv41_host_offload_and_clear_memory()

@@ -41,7 +41,7 @@ def save_debug_train_data_for_rank(args, *, rollout_id, rollout_data, rank, cp_r
                 rank=rank,
                 rollout_data=_dumpable_fields(
                     rollout_data,
-                    omit_multimodal=bool(getattr(args, "multimodal_token_space_processing", False)),
+                    omit_multimodal=args.multimodal_token_space_processing,
                     omit_replay=os.environ.get("MILES_DUMP_OMIT_REPLAY_TENSORS", "0") == "1",
                 ),
                 cp_rank=cp_rank,

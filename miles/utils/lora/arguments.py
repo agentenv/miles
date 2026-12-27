@@ -258,7 +258,7 @@ def _assert_adapter_layout_defined(args) -> None:
     if reads_adapter_slots(args, args.save):
         hf_config = load_hf_config(args.hf_checkpoint)
         assert has_hf_lora_targets(hf_config.to_dict()), (
-            f"LoRA --save, --save-hf, eval snapshots and --lora-adapter-path need the HF LoRA target layout of "
+            f"LoRA checkpoints, HF snapshots and sampler exports need the HF LoRA target layout of "
             f"model_type={hf_config.model_type!r}, which miles does not define (miles/utils/lora/hf_lora_targets.py); "
             "run without them or define the layout"
         )

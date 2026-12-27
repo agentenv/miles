@@ -597,6 +597,24 @@ def test_actor_logprob_forward_is_explicit_single_step_opt_in(
     }
 
 
+def test_actor_train_error_survives_failed_memory_reporting_and_cleanup(actor_module, monkeypatch):
+    worker = _actor_reuse_worker(actor_module)
+    _patch_actor_reuse_dependencies(actor_module, monkeypatch, num_microbatches=[1])
+    failure = RuntimeError("training failed")
+    actor_module.train.side_effect = failure
+    report = Mock(side_effect=[None, RuntimeError("cannot query memory")])
+    drain = Mock(side_effect=RuntimeError("cannot synchronize"))
+    monkeypatch.setattr(actor_module, "print_memory", report)
+    monkeypatch.setattr(actor_module, "_drain_dsv41_host_offload_and_clear_memory", drain)
+
+    with pytest.raises(RuntimeError) as exc:
+        worker._train_actor(7, {"num_rollouts": [1], "total_lengths": [1]}, witness_info=None, attempt=0)
+
+    assert exc.value is failure
+    report.assert_called_with("on actor_train exception", reset_peak=True)
+    drain.assert_called_once_with()
+
+
 def test_skip_actor_forward_only_preserves_reference_teacher_and_training_forwards(actor_module, monkeypatch):
     worker = _actor_reuse_worker(actor_module, skip_actor_forward_only=True)
     worker.weights_backuper.backup_tags = {"ref", "teacher"}

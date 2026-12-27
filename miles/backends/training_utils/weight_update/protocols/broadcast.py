@@ -127,6 +127,8 @@ def connect_rollout_engines_from_distributed(
         sock.bind(("", 0))
         master_port = sock.getsockname()[1]
     world_size = sum(engine_gpu_counts) + 1
+    # Device selection is thread-local. Capture this rank's device before starting the rendezvous.
+    device = torch.accelerator.current_device_index() if torch.accelerator.is_available() else None
 
     futures = []
     rank_cursor = 1
@@ -152,6 +154,8 @@ def connect_rollout_engines_from_distributed(
 
     def _join() -> None:
         try:
+            if device is not None:
+                current_platform.bind_device_before_process_group(device)
             join.set_result(
                 init_process_group(
                     backend=current_platform.dist_backend,

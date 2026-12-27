@@ -88,7 +88,7 @@ class DPAwareRollout(InferenceRolloutFn):
     async def __call__(self, input: RolloutFnInput) -> RolloutFnOutput:
         args = self.state.args
         assert args.router == RouterKind.SGLANG and args.sglang_router_policy == "round_robin"
-        assert args.router_args["dp_aware"] is True, "Attention DP must automatically enable DP-aware routing"
+        assert args.router_args["dp_aware"] is True, "--router-dp-aware must enable DP-aware routing"
         router = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
         payload, status = compute_request_payload(
             args,
@@ -117,7 +117,7 @@ if __name__ == "__main__":
             f"--debug-rollout-only --num-gpus-per-node {num_gpus} --actor-num-gpus-per-node {num_gpus} "
             f"--rollout-num-gpus {num_gpus} --rollout-num-gpus-per-engine {num_gpus} "
             "--sglang-pp-size 1 --sglang-attn-dp-size 2 "
-            "--router sglang --sglang-router-policy round_robin --router-disable-retries "
+            "--router sglang --sglang-router-policy round_robin --router-dp-aware --router-disable-retries "
             "--rollout-function-path tests.e2e.sglang.test_dp_aware_routing.DPAwareRollout "
             f"--prompt-data {data}/gsm8k/train.parquet --input-key messages --label-key label "
             "--apply-chat-template --rm-type math --num-rollout 1 "

@@ -220,9 +220,9 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
             add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
     header = torch.zeros(_CARRY_HEADER_INTS, dtype=torch.int32, device=hidden.device)
     header[0] = len(meta)
-    assert 1 + 5 * len(meta) <= _CARRY_HEADER_INTS, (
-        f"V4.1 carry header overflow: {len(meta)} entries need {1 + 5 * len(meta)} > {_CARRY_HEADER_INTS} ints"
-    )
+    assert (
+        1 + 5 * len(meta) <= _CARRY_HEADER_INTS
+    ), f"V4.1 carry header overflow: {len(meta)} entries need {1 + 5 * len(meta)} > {_CARRY_HEADER_INTS} ints"
     flat_meta = [v for m in meta for v in m]
     header[1 : 1 + len(flat_meta)] = torch.tensor(flat_meta, dtype=torch.int32, device=hidden.device)
     parts.insert(0, header.view(torch.bfloat16))
@@ -241,9 +241,9 @@ def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
     carry = hidden[..., base_cols:].contiguous().flatten()
     hidden = hidden[..., :base_cols].contiguous()
     header = carry[: 2 * _CARRY_HEADER_INTS].detach().view(torch.int32).tolist()
-    assert 1 + 5 * header[0] <= _CARRY_HEADER_INTS, (
-        f"V4.1 carry header count {header[0]} overflows {_CARRY_HEADER_INTS} ints"
-    )
+    assert (
+        1 + 5 * header[0] <= _CARRY_HEADER_INTS
+    ), f"V4.1 carry header count {header[0]} overflows {_CARRY_HEADER_INTS} ints"
     off = 2 * _CARRY_HEADER_INTS
     for i in range(header[0]):
         kind, key, d0, d1, d2 = header[1 + 5 * i : 6 + 5 * i]
@@ -732,7 +732,9 @@ def _install_patches(config):
 
     TransformerBlock.__init__ = block_init
 
-    if getattr(TransformerBlock._checkpointed_forward, "_dsv41_cpu_offload_wrapped", False):
+    if getattr(
+        TransformerBlock._checkpointed_forward, "_dsv41_cpu_offload_wrapped", False
+    ):  # config-access-exempt: only the patched Megatron forward carries the offload wrapper marker
         return
     original_checkpointed_forward = TransformerBlock._checkpointed_forward
 
@@ -821,7 +823,7 @@ def _install_patches(config):
                 except Exception:
                     pass
             _gc.collect()
-            if hasattr(torch._C, "_host_emptyCache"):
+            if hasattr(torch._C, "_host_emptyCache"):  # config-access-exempt: optional PyTorch pinned host cache API
                 try:
                     torch._C._host_emptyCache()
                 except Exception:

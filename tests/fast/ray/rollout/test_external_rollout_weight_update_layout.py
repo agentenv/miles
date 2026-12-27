@@ -29,9 +29,9 @@ class _RecordingEngine:
     def __init__(self, calls: list[dict]) -> None:
         self._calls = calls
 
-    def init_weights_update_group(self, master_address, master_port, rank, world_size, group_name, backend):
+    async def init_weights_update_group(self, master_address, master_port, rank, world_size, group_name, backend):
         self._calls.append(dict(rank=rank, world_size=world_size))
-        return None
+        return {"success": True}
 
 
 async def _discovered_server(
@@ -71,11 +71,9 @@ async def _discovered_server(
 def _connect(*, engine_gpu_counts: list[int]) -> list[dict]:
     calls: list[dict] = []
     engines = [_RecordingEngine(calls) for _ in engine_gpu_counts]
-    async_utils = SimpleNamespace(submit=lambda coro: coro, wait_futures=lambda futures: None)
 
     with (
         patch(f"{_BROADCAST_MODULE}.ray"),
-        patch(f"{_BROADCAST_MODULE}.async_utils", async_utils),
         patch(f"{_BROADCAST_MODULE}.init_process_group"),
     ):
         connect_rollout_engines_from_distributed(
