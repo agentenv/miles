@@ -897,7 +897,9 @@ class MegatronTrainRayActor(TrainRayActor):
                     )
                 self._switch_model("old_actor" if self.args.keep_old_actor else "actor")
                 if not skip_actor_forward_only and (
-                    not self.args.use_rollout_logprobs or self.args.get_mismatch_metrics
+                    not self.args.use_rollout_logprobs
+                    or self.args.get_mismatch_metrics
+                    or self.args.use_rollout_entropy
                 ):
                     for m in all_replay_managers:
                         if m.enabled:
