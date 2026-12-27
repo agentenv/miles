@@ -18,21 +18,68 @@ from miles_plugins.models.deepseek_v4.ops.norm import RMSNorm
 from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout
 
 
-def select_candidate_blocks(
+def select_candidate_block_mask(
     logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int, topk_fn=torch_dsa_topk
 ) -> torch.Tensor:
+    """Return block-level candidate mask ``[..., ceil(width / block_size)]`` bool without O(S^2) expansion."""
     width = logits.size(-1)
-    scores = F.pad(logits, (0, -width % block_size), value=-torch.inf)
+    pad = (-width) % block_size
+    scores = F.pad(logits, (0, pad), value=-torch.inf) if pad > 0 else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
     num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
     top = topk_fn(scores, min(topk_blocks, num_blocks))
-    keep = torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
-    return keep.repeat_interleave(block_size, dim=-1)[..., :width]
+    return torch.zeros_like(scores, dtype=torch.bool).scatter_add_(-1, top.clamp_min(0), top >= 0)
 
 
-INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "8192"))
+def select_candidate_blocks(
+    logits: torch.Tensor, compress_lens: torch.Tensor, topk_blocks: int, block_size: int, topk_fn=torch_dsa_topk
+) -> torch.Tensor:
+    keep = select_candidate_block_mask(logits, compress_lens, topk_blocks, block_size, topk_fn=topk_fn)
+    return keep.repeat_interleave(block_size, dim=-1)[..., : logits.size(-1)]
+
+
+def _packed_candidate_bytes(n_kv: int, block_size: int) -> int:
+    num_blocks = -(-n_kv // block_size)
+    return (num_blocks + 7) // 8
+
+
+def _pack_block_mask(keep_blocks: torch.Tensor) -> torch.Tensor:
+    """Bit-pack ``[..., num_blocks]`` bool into ``[..., ceil(num_blocks / 8)]`` uint8 (64x smaller than expanded)."""
+    num_blocks = keep_blocks.size(-1)
+    pad = (-num_blocks) % 8
+    if pad:
+        keep_blocks = F.pad(keep_blocks, (0, pad), value=False)
+    bits = keep_blocks.unflatten(-1, (-1, 8)).to(torch.uint8)
+    weights = torch.tensor((1, 2, 4, 8, 16, 32, 64, 128), dtype=torch.uint8, device=keep_blocks.device)
+    return (bits * weights).sum(dim=-1, dtype=torch.uint8)
+
+
+def _unpack_block_mask(packed: torch.Tensor, num_blocks: int) -> torch.Tensor:
+    """Unpack ``[..., ceil(num_blocks / 8)]`` uint8 bit-packed mask into ``[..., num_blocks]`` bool."""
+    shifts = torch.arange(8, dtype=torch.uint8, device=packed.device)
+    return ((packed.unsqueeze(-1) >> shifts) & 1).ne(0).flatten(-2)[..., :num_blocks]
+
+
+def _apply_compact_candidate_mask_(scores_kv: torch.Tensor, packed_chunk: torch.Tensor, block_size: int) -> None:
+    """Mask ``scores_kv`` [B, Q_chunk, n_kv] in-place from bit-packed block mask without expanding to [B, Q, n_kv]."""
+    n_kv = scores_kv.size(-1)
+    num_blocks = -(-n_kv // block_size)
+    keep_blocks = _unpack_block_mask(packed_chunk, num_blocks)
+    full_blocks = n_kv // block_size
+    full_width = full_blocks * block_size
+    if full_blocks:
+        # unflatten(-1, ...) only splits the contiguous last dimension, so padded outer strides stay zero-copy
+        scores_kv[..., :full_width].unflatten(-1, (full_blocks, block_size)).masked_fill_(
+            ~keep_blocks[..., :full_blocks].unsqueeze(-1), -torch.inf
+        )
+    if full_width < n_kv:
+        scores_kv[..., full_width:].masked_fill_(~keep_blocks[..., -1:], -torch.inf)
+
+
+INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "2048"))
+COMPACT_CANDIDATES = os.environ.get("MILES_DSV41_COMPACT_CANDIDATES", "1") == "1"
 
 try:
     import deep_select
@@ -64,9 +111,11 @@ def indexer_select(
     canonical_topk: bool,
     allow_deep_select: bool,
     query_chunk: int | None,
+    compact_candidates: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     bsz, seqlen = q.shape[:2]
     n_kv = index_k.size(1)
+    use_compact = COMPACT_CANDIDATES if compact_candidates is None else compact_candidates
     k_t = index_k.transpose(0, 1).contiguous()
     deep_selecting = allow_deep_select and use_deep_select()
     clean_logits = not canonical_topk or deep_selecting or is_candidate_source
@@ -81,7 +130,16 @@ def indexer_select(
     replay_idx = indexer_replay_manager.get_replay_indices(bsz * seqlen, topk)
     needs_topk = replay_idx is None or indexer_replay_manager.enable_check_replay_result
     idx_parts: list[torch.Tensor] = []
-    cand_parts: list[torch.Tensor] = []
+    out_candidates: torch.Tensor | None = None
+    if is_candidate_source:
+        if use_compact:
+            out_candidates = torch.empty(
+                (bsz, seqlen, _packed_candidate_bytes(n_kv, candidate_block_size)),
+                dtype=torch.uint8,
+                device=q.device,
+            )
+        else:
+            out_candidates = torch.empty((bsz, seqlen, n_kv), dtype=torch.bool, device=q.device)
     for s in range(0, seqlen, chunk):
         e = min(s + chunk, seqlen)
         lens = compress_lens[s:e].to(torch.int32)
@@ -96,18 +154,30 @@ def indexer_select(
         )
         # with clean_logits, indexer_logits_sbhd wrote -inf outside [0, lens) for every query
         if is_candidate_source:
-            cand = select_candidate_blocks(
-                scores[..., :n_kv],
-                lens.unsqueeze(-1),
-                candidate_topk_blocks,
-                candidate_block_size,
-                # Canonical final selection needs aligned score rows and explicit row bounds.
-                topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
-            )
-            cand_parts.append(cand)
+            if use_compact:
+                keep_blocks = select_candidate_block_mask(
+                    scores[..., :n_kv],
+                    lens.unsqueeze(-1),
+                    candidate_topk_blocks,
+                    candidate_block_size,
+                    # Canonical final selection needs aligned score rows and explicit row bounds.
+                    topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
+                )
+                out_candidates[:, s:e] = _pack_block_mask(keep_blocks)
+            else:
+                out_candidates[:, s:e] = select_candidate_blocks(
+                    scores[..., :n_kv],
+                    lens.unsqueeze(-1),
+                    candidate_topk_blocks,
+                    candidate_block_size,
+                    topk_fn=torch_dsa_topk if canonical_topk else topk_fn,
+                )
         elif uses_candidates:
             assert candidates is not None
-            scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
+            if candidates.dtype == torch.uint8:
+                _apply_compact_candidate_mask_(scores[..., :n_kv], candidates[:, s:e], candidate_block_size)
+            else:
+                scores[..., :n_kv].masked_fill_(~candidates[:, s:e], -torch.inf)
         if not needs_topk:
             continue
         if deep_selecting:
@@ -145,7 +215,7 @@ def indexer_select(
         idx = idx.sort(dim=-1).values
     idx = idx.to(torch.int64)
     if is_candidate_source:
-        candidates = cand_parts[0] if len(cand_parts) == 1 else torch.cat(cand_parts, dim=1)
+        candidates = out_candidates
     return idx, candidates
 
 
@@ -195,26 +265,36 @@ def indexer_select_segments(
     bsz, seqlen = q.shape[:2]
     is_candidate_source = select_kwargs["is_candidate_source"]
     uses_candidates = select_kwargs["uses_candidates"]
+    block_size = select_kwargs["candidate_block_size"]
+    use_compact = select_kwargs.get("compact_candidates")
+    if use_compact is None:
+        use_compact = COMPACT_CANDIDATES
     idx = torch.full((bsz, seqlen, select_kwargs["topk"]), -1, dtype=torch.int64, device=q.device)
     if is_candidate_source:
         width = max(span.key_end - span.key_start for span in spans)
-        candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
+        if use_compact:
+            candidates = torch.zeros(
+                bsz, seqlen, _packed_candidate_bytes(width, block_size), dtype=torch.uint8, device=q.device
+            )
+        else:
+            candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
     for span in spans:
         n_kv = span.key_end - span.key_start
         if n_kv == 0:
             continue  # shorter than the ratio: these rows keep the window alone
         rows = slice(span.row_start, span.row_end)
+        seg_width = _packed_candidate_bytes(n_kv, block_size) if (candidates is not None and candidates.dtype == torch.uint8) else n_kv
         seg_idx, seg_candidates = indexer_select(
             q[:, rows],
             index_k[:, span.key_start : span.key_end],
             weights[:, rows],
             compress_lens[rows],
-            candidates[:, rows, :n_kv] if uses_candidates else None,
+            candidates[:, rows, :seg_width] if uses_candidates else None,
             **select_kwargs,
         )
         idx[:, rows] = torch.where(seg_idx >= 0, seg_idx + span.key_start, -1)
         if is_candidate_source:
-            candidates[:, rows, :n_kv] = seg_candidates
+            candidates[:, rows, :seg_width] = seg_candidates
     return idx, candidates
 
 

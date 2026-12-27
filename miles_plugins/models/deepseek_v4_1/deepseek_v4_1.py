@@ -138,7 +138,7 @@ def v41_pipeline_bounds(config, vp_stage):
     return offset + 1, offset + get_num_layers_to_build(config, vp_stage)
 
 
-_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND = range(6)
+_CARRY_PRE, _CARRY_IDS, _CARRY_LATENT, _CARRY_INDEX_K, _CARRY_TOPK, _CARRY_CAND, _CARRY_CAND_PACKED = range(7)
 _CARRY_HEADER_INTS = 48
 
 
@@ -210,11 +210,18 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
     if plan.topk:
         add(_CARRY_TOPK, 0, rt.topk.shape, _bits_to_bf16(rt.topk))
     if plan.candidates:
-        bs = plan.candidate_block_size
-        blocks = rt.candidates[..., ::bs]
-        add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
+        if rt.candidates.dtype == torch.uint8:
+            # Already bit-packed [B, S_local, ceil(num_blocks / 8)] uint8: carry verbatim without expansion.
+            add(_CARRY_CAND_PACKED, 0, rt.candidates.shape, _bits_to_bf16(rt.candidates))
+        else:
+            bs = plan.candidate_block_size
+            blocks = rt.candidates[..., ::bs]
+            add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
     header = torch.zeros(_CARRY_HEADER_INTS, dtype=torch.int32, device=hidden.device)
     header[0] = len(meta)
+    assert 1 + 5 * len(meta) <= _CARRY_HEADER_INTS, (
+        f"V4.1 carry header overflow: {len(meta)} entries need {1 + 5 * len(meta)} > {_CARRY_HEADER_INTS} ints"
+    )
     flat_meta = [v for m in meta for v in m]
     header[1 : 1 + len(flat_meta)] = torch.tensor(flat_meta, dtype=torch.int32, device=hidden.device)
     parts.insert(0, header.view(torch.bfloat16))
@@ -233,31 +240,45 @@ def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
     carry = hidden[..., base_cols:].contiguous().flatten()
     hidden = hidden[..., :base_cols].contiguous()
     header = carry[: 2 * _CARRY_HEADER_INTS].detach().view(torch.int32).tolist()
+    assert 1 + 5 * header[0] <= _CARRY_HEADER_INTS, (
+        f"V4.1 carry header count {header[0]} overflows {_CARRY_HEADER_INTS} ints"
+    )
     off = 2 * _CARRY_HEADER_INTS
     for i in range(header[0]):
         kind, key, d0, d1, d2 = header[1 + 5 * i : 6 + 5 * i]
         if kind == _CARRY_PRE:
             n = 2 * d0 * d1 * d2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             rt.pre = v41_unpack_pre(carry[off : off + n].view(d0, d1, 2 * d2), d2)
         elif kind == _CARRY_IDS:
             n = 2 * d0 * d1
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             rt.input_ids = carry[off : off + n].detach().view(torch.int32).view(d0, d1).to(torch.int64)
         elif kind == _CARRY_LATENT:
             n = d0 * d1 * d2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             rt.latent[key] = carry[off : off + n].view(d0, d1, d2)
         elif kind == _CARRY_INDEX_K:
             n = d0 * d1 * d2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             rt.index_k[key] = carry[off : off + n].view(d0, d1, d2)
         elif kind == _CARRY_TOPK:
             n = 2 * d0 * d1 * d2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             rt.topk = carry[off : off + n].detach().view(torch.int32).view(d0, d1, d2).to(torch.int64)
         elif kind == _CARRY_CAND:
             bs = key
             nb = -(-d2 // bs)
             n = (d0 * d1 * nb + 1) // 2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
             raw = carry[off : off + n].detach().view(torch.uint8)
             blocks = raw[: d0 * d1 * nb].view(d0, d1, nb).bool()
             rt.candidates = blocks.repeat_interleave(bs, dim=-1)[..., :d2]
+        elif kind == _CARRY_CAND_PACKED:
+            n = (d0 * d1 * d2 + 1) // 2
+            assert off + n <= carry.numel(), f"V4.1 carry payload out of bounds: {off + n} > {carry.numel()}"
+            raw = carry[off : off + n].detach().view(torch.uint8)
+            rt.candidates = raw[: d0 * d1 * d2].view(d0, d1, d2)
         else:
             raise ValueError(f"unknown carry section {kind}")
         off += n
