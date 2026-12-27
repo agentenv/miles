@@ -1,6 +1,8 @@
+import atexit
 import copy
 import functools
 import os
+from contextlib import nullcontext
 
 import einops
 import torch
@@ -43,12 +45,13 @@ from miles_plugins.models.deepseek_v4.ops.cp_utils import (
 from miles_plugins.models.deepseek_v4.ops.grouped_matmul import GroupedMatmul
 from miles_plugins.models.deepseek_v4.ops.rope import wrapped_precompute_freqs_cis
 from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout, get_q_positions_thd, get_window_topk_idxs_thd
-from miles_plugins.models.deepseek_v4_1.engram import DeepSeekV41Engram
+from miles_plugins.models.deepseek_v4_1 import cpu_offload
+from miles_plugins.models.deepseek_v4_1.engram import DeepSeekV41Engram, EngramCheckpoint, engram_checkpoint
+from miles_plugins.models.deepseek_v4_1.ops import indexer
 from miles_plugins.models.deepseek_v4_1.ops.compressor import DeepSeekV41Compressor, compressor_rows_thd
-from miles_plugins.models.deepseek_v4_1.ops.indexer import DeepSeekV41Indexer, segment_spans
 from miles_plugins.models.deepseek_v4_1.ops.kvnorm import compressed_kv_stored, kv_norm_rope_fp8
 
-HC_FUSED = os.environ.get("MILES_DSV41_HC_FUSED", "0") == "1"
+HC_FUSED = os.environ.get("MILES_DSV41_HC_FUSED", "1") == "1"
 
 V41_CONFIG_FIELDS = (
     "kv_source_layer_ids",
@@ -98,13 +101,10 @@ def apply_v41_config(config, hf_config, *, multimodal: bool = False):
 
 
 def v41_aggregate(x: torch.Tensor, pre: torch.Tensor | None, n: int) -> torch.Tensor:
-    s, b, nc = x.shape
     if pre is None:
-        return x.view(s, b, n, nc // n)[:, :, 0].to(x.dtype)
-    if HC_FUSED:
-        return mhc_aggregate(x, pre, n)
-    streams = x.view(s, b, n, nc // n).float()
-    return (pre.float().unsqueeze(-1) * streams).sum(dim=2).to(x.dtype)
+        flat = x.flatten(2)
+        return flat.unflatten(-1, (n, flat.size(-1) // n))[:, :, 0]
+    return mhc_aggregate(x, pre, n, fused=HC_FUSED)
 
 
 def v41_pack_pre(pre: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -157,6 +157,7 @@ def _bits_to_bf16(t: torch.Tensor) -> torch.Tensor:
 
 
 class V41IdsOnlyPlan:
+    pre = False
     input_ids = True
     latent_keys = ()
     index_k_keys = ()
@@ -165,6 +166,8 @@ class V41IdsOnlyPlan:
 
 
 class V41CarryPlan:
+    pre = True
+
     def __init__(self, config, layer_id: int):
         n_layers = config.num_layers
         ratios = config.csa_compress_ratios
@@ -191,6 +194,44 @@ class V41CarryPlan:
         )
 
 
+def _carry_header(meta):
+    header = (len(meta), *(v for entry in meta for v in entry))
+    assert len(header) <= _CARRY_HEADER_INTS, f"V4.1 carry header overflow: {len(header)} ints"
+    return header + (0,) * (_CARRY_HEADER_INTS - len(header))
+
+
+def v41_carry_header(config, plan, s, b, *, cp_size, cp_rank, packed_seq_params):
+    """Reconstruct the preceding layer's wire layout using only this invocation's host geometry."""
+    local = s * config.tensor_model_parallel_size if config.sequence_parallel else s
+    meta = []
+    if plan.pre:
+        meta.append((_CARRY_PRE, 0, s, b, config.num_residual_streams))
+    if plan.input_ids:
+        meta.append((_CARRY_IDS, 0, b, local, 0))
+    thd = ThdLayout.from_packed_seq_params(packed_seq_params, cp_rank=cp_rank, seqlen_local=local)
+
+    def keys(ratio):
+        # CP gathers only complete groups. THD drops each segment's tail independently.
+        if thd is None:
+            return cp_size * (local // ratio)
+        return sum(length // ratio for length in thd.seq_lens)
+
+    for k in plan.latent_keys:
+        meta.append((_CARRY_LATENT, k, b, keys(config.csa_compress_ratios[k]), config.kv_lora_rank))
+    for k in plan.index_k_keys:
+        meta.append((_CARRY_INDEX_K, k, b, keys(config.csa_compress_ratios[k]), config.dsa_indexer_head_dim))
+    if plan.topk:
+        meta.append((_CARRY_TOPK, 0, b, local, config.dsa_indexer_topk))
+    if plan.candidates:
+        ratio = config.csa_compress_ratios[config.v41_candidate_source_layer_id]
+        spans = None if thd is None else indexer.segment_spans(thd, ratio=ratio, seqlen_local=local)
+        compact = indexer.COMPACT_CANDIDATES
+        bs = plan.candidate_block_size
+        width = indexer.candidate_width(keys(ratio), bs, compact, indexer.selection_spans(spans))
+        meta.append((_CARRY_CAND_PACKED if compact else _CARRY_CAND, 0 if compact else bs, b, local, width))
+    return _carry_header(meta)
+
+
 def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor:
     s, b, _ = hidden.shape
     dt = hidden.dtype
@@ -200,7 +241,7 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
         meta.append([kind, key, *shape, *([0] * (3 - len(shape)))])
         parts.append(flat if flat.dtype == dt else flat.to(dt))
 
-    if rt.pre is not None:
+    if plan.pre:
         add(_CARRY_PRE, 0, rt.pre.shape, v41_pack_pre(rt.pre, dt).flatten())
     if plan.input_ids:
         add(_CARRY_IDS, 0, rt.input_ids.shape, _bits_to_bf16(rt.input_ids))
@@ -218,13 +259,9 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
             bs = plan.candidate_block_size
             blocks = rt.candidates[..., ::bs]
             add(_CARRY_CAND, bs, (*rt.candidates.shape[:-1], rt.candidates.shape[-1]), _bits_to_bf16(blocks))
-    header = torch.zeros(_CARRY_HEADER_INTS, dtype=torch.int32, device=hidden.device)
-    header[0] = len(meta)
-    assert (
-        1 + 5 * len(meta) <= _CARRY_HEADER_INTS
-    ), f"V4.1 carry header overflow: {len(meta)} entries need {1 + 5 * len(meta)} > {_CARRY_HEADER_INTS} ints"
-    flat_meta = [v for m in meta for v in m]
-    header[1 : 1 + len(flat_meta)] = torch.tensor(flat_meta, dtype=torch.int32, device=hidden.device)
+    # Preserve the wire header for PP and verification without a blocking H2D construction.
+    header = torch.tensor(_carry_header(meta), dtype=torch.int32, device="cpu", pin_memory=hidden.is_cuda)
+    header = header.to(hidden.device, non_blocking=True)
     parts.insert(0, header.view(torch.bfloat16))
     flat = torch.cat(parts)
     rows = s * b
@@ -234,16 +271,17 @@ def v41_pack_carry(hidden: torch.Tensor, rt, plan: V41CarryPlan) -> torch.Tensor
     return torch.cat([hidden, flat.view(s, b, -1)], dim=-1)
 
 
-def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
+def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int, header: tuple[int, ...]) -> torch.Tensor:
     rt.reset()
     if hidden.shape[-1] == base_cols:
         return hidden
     carry = hidden[..., base_cols:].contiguous().flatten()
     hidden = hidden[..., :base_cols].contiguous()
-    header = carry[: 2 * _CARRY_HEADER_INTS].detach().view(torch.int32).tolist()
-    assert (
-        1 + 5 * header[0] <= _CARRY_HEADER_INTS
-    ), f"V4.1 carry header count {header[0]} overflows {_CARRY_HEADER_INTS} ints"
+    if os.environ.get("MILES_DSV41_VERIFY_CARRY_HEADER", "0") == "1":
+        actual = carry[: 2 * _CARRY_HEADER_INTS].detach().view(torch.int32).cpu()
+        assert torch.equal(
+            actual, torch.tensor(header, dtype=torch.int32, device="cpu")
+        ), f"V4.1 carry header mismatch: expected {header}, got {actual}"
     off = 2 * _CARRY_HEADER_INTS
     for i in range(header[0]):
         kind, key, d0, d1, d2 = header[1 + 5 * i : 6 + 5 * i]
@@ -283,6 +321,7 @@ def v41_unpack_carry(hidden: torch.Tensor, rt, base_cols: int) -> torch.Tensor:
         else:
             raise ValueError(f"unknown carry section {kind}")
         off += n
+    assert 0 <= carry.numel() - off < hidden.shape[0] * hidden.shape[1], "unexpected V4.1 carry padding"
     return hidden
 
 
@@ -314,13 +353,7 @@ class V41HyperConnection(HyperConnectionModule):
     ):
         x, bias = layer_output_with_bias
         assert bias is None
-        if HC_FUSED:
-            return mhc_mix(x, original_residual, h_res, h_post, self.n)
-        s, b, _ = original_residual.shape
-        residual = original_residual.view(s, b, self.n, self.hidden_size).float()
-        mixed = torch.einsum("sbij,sbid->sbjd", h_res.float(), residual)
-        out = h_post.float().unsqueeze(-1) * x.float().unsqueeze(2) + mixed
-        return out.view(s, b, self.n * self.hidden_size).to(original_residual.dtype)
+        return mhc_mix(x, original_residual, h_res, h_post, self.n, fused=HC_FUSED)
 
 
 class DeepSeekV41Router(TopKRouter):
@@ -368,15 +401,33 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
             config, "v41_carry_state", False
         )  # config-access-exempt: Megatron configurations without V4.1 carry support omit this extension
         self.v41_plan = V41CarryPlan(config, layer_id) if self.v41_carry else None
+        if self.v41_carry:
+            self.v41_input_plan = V41CarryPlan(config, layer_id - 1) if layer_id else V41IdsOnlyPlan
         self.v41_base_cols = config.hidden_size * config.num_residual_streams
 
     def forward(self, hidden_states, *args, **kwargs):
+        cache = getattr(
+            kwargs.get("packed_seq_params"), "v41_engram_checkpoint", None
+        )  # config-access-exempt: only full checkpoint closures carry an Engram cache
+        if cache is not None:
+            kwargs["packed_seq_params"] = cache.params
+            # Block recompute runs its uncovered layers normally, with gradients.
+            if cache.recording and torch.is_grad_enabled() and self.config.recompute_method == "block":
+                cache = None
         rt = get_runtime(self.config)
         if self.v41_carry:
-            hidden_states = v41_unpack_carry(hidden_states, rt, self.v41_base_cols)
+            header = v41_carry_header(
+                self.config,
+                self.v41_input_plan,
+                *hidden_states.shape[:2],
+                cp_size=self.self_attention.cp_size,
+                cp_rank=self.self_attention.cp_rank,
+                packed_seq_params=kwargs.get("packed_seq_params"),
+            )
+            hidden_states = v41_unpack_carry(hidden_states, rt, self.v41_base_cols, header)
         if self.v41_engram is not None:
             hidden_states = self.v41_engram(
-                hidden_states, rt.input_ids, packed_seq_params=kwargs.get("packed_seq_params")
+                hidden_states, rt.input_ids, packed_seq_params=kwargs.get("packed_seq_params"), checkpoint_cache=cache
             )
         if self.config.v41_image_token_id is not None:
             # Megatron hands input_ids to the router through the MLP call, recompute included.
@@ -524,7 +575,7 @@ class DeepSeekV41Attention(MegatronModule):
         if self.is_kv_source:
             self.core_attention.compressor = DeepSeekV41Compressor(config, self.head_dim, self.compress_ratio)
         if self.is_index_source:
-            self.core_attention.indexer = DeepSeekV41Indexer(
+            self.core_attention.indexer = indexer.DeepSeekV41Indexer(
                 config,
                 layer_id=layer_id,
                 head_dim=self.head_dim,
@@ -646,7 +697,7 @@ class DeepSeekV41Attention(MegatronModule):
                 rt.latent[self.layer_id] = latent
             latent = rt.latent[self.kv_source_layer]
             if self.is_index_source:
-                spans = None if thd is None else segment_spans(thd, ratio=ratio, seqlen_local=seqlen)
+                spans = None if thd is None else indexer.segment_spans(thd, ratio=ratio, seqlen_local=seqlen)
                 topk_rel, candidates = self.core_attention.indexer(
                     x, qr, rt.index_k[self.kv_source_layer], freqs_cis, compress_lens, rt.candidates, spans=spans
                 )
@@ -680,6 +731,35 @@ class DeepSeekV41Attention(MegatronModule):
 
 def _dsv41_attention_module_spec(config, backend=None):
     return ModuleSpec(module=DeepSeekV41Attention, submodules=None, metainfo={"fuse_input_layernorm": False})
+
+
+def _checkpoint_offload_hooks():
+    if os.environ.get("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", "0") != "1":
+        return nullcontext()
+    min_bytes = int(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MIN_BYTES", str(4 * 1024 * 1024)))
+    pin_mem = os.environ.get("MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY", "1") == "1"
+    trigger_gb = float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", "76.0"))
+    if trigger_gb > 76.0:
+        raise ValueError("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB cannot exceed 76.0 on the 262k training layout")
+    trigger_bytes = int(trigger_gb * 1024**3)
+
+    def _pack(t):
+        if (
+            isinstance(t, torch.Tensor)
+            and not isinstance(t, nn.Parameter)
+            and t.is_cuda
+            and t.numel() * t.element_size() >= min_bytes
+            and (trigger_bytes <= 0 or torch.cuda.memory_allocated(t.device) >= trigger_bytes)
+        ):
+            return cpu_offload._OffloadedSavedTensor(t, pin_mem)
+        return t
+
+    def _unpack(packed):
+        if isinstance(packed, cpu_offload._OffloadedSavedTensor):
+            return packed.restore()
+        return packed
+
+    return torch.autograd.graph.saved_tensors_hooks(_pack, _unpack)
 
 
 def _install_patches(config):
@@ -726,6 +806,9 @@ def _install_patches(config):
 
     def block_init(self, *args, **kwargs):
         original_block_init(self, *args, **kwargs)
+        self._v41_has_engram = any(
+            isinstance(layer, V41TransformerLayer) and layer.v41_engram is not None for layer in self.layers
+        )
         for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
             if name in self._parameters:
                 self._parameters[name] = None
@@ -738,179 +821,12 @@ def _install_patches(config):
         return
     original_checkpointed_forward = TransformerBlock._checkpointed_forward
 
-    import ctypes as _ctypes
-    import gc as _gc
-    import threading as _threading
-
-    class _ReusableCpuOffloadPool:
-        """Per-rank reusable power-of-2 pinned CPU slab pool with generation-safe drain."""
-
-        _MIN_BUCKET_BYTES = 16 * 1024 * 1024  # 16 MiB minimum pow2 slab
-
-        def __init__(self):
-            self._lock = _threading.Lock()
-            self._free: dict[int, list[tuple[torch.Tensor, object]]] = {}
-            self._total_bytes = 0
-            self._generation = 0
-
-        @classmethod
-        def _pow2_bucket(cls, nbytes: int) -> int:
-            n = max(int(nbytes), cls._MIN_BUCKET_BYTES)
-            return 1 << (n - 1).bit_length()
-
-        def acquire(self, nbytes: int, pin_mem: bool, max_pool_bytes: int) -> tuple[torch.Tensor, int, bool, int]:
-            bucket = self._pow2_bucket(nbytes)
-            ev = None
-            buf = None
-            pooled = False
-            gen = 0
-            with self._lock:
-                gen = self._generation
-                lst = self._free.get(bucket)
-                if lst:
-                    buf, ev = lst.pop()
-                    pooled = True
-                elif pin_mem and (self._total_bytes + bucket) <= max_pool_bytes:
-                    self._total_bytes += bucket
-                    pooled = True
-            if buf is not None:
-                if ev is not None:
-                    ev.synchronize()
-                return buf, bucket, True, gen
-            if pooled:
-                try:
-                    buf = torch.empty(bucket, dtype=torch.uint8, device="cpu", pin_memory=True)
-                    return buf, bucket, True, gen
-                except Exception:
-                    with self._lock:
-                        if gen == self._generation:
-                            self._total_bytes = max(0, self._total_bytes - bucket)
-                    pooled = False
-            # Overflow or unpinned: allocate exact nbytes (NOT pow2) so non-pinned RAM never bloats 2x
-            buf = torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=False)
-            return buf, nbytes, False, gen
-
-        def release(self, buf: torch.Tensor, bucket: int, ev: object, gen: int) -> None:
-            stale = False
-            with self._lock:
-                if gen != self._generation:
-                    stale = True
-                else:
-                    self._free.setdefault(bucket, []).append((buf, ev))
-            if stale and ev is not None:
-                try:
-                    ev.synchronize()
-                except Exception:
-                    pass
-
-        def drain(self) -> int:
-            with self._lock:
-                drained_bytes = self._total_bytes
-                entries = [item for lst in self._free.values() for item in lst]
-                self._free.clear()
-                self._total_bytes = 0
-                self._generation += 1
-            for _buf, ev in entries:
-                if ev is not None:
-                    try:
-                        ev.synchronize()
-                    except Exception:
-                        pass
-            entries.clear()
-            if torch.cuda.is_available():
-                try:
-                    torch.cuda.synchronize()
-                except Exception:
-                    pass
-            _gc.collect()
-            if hasattr(torch._C, "_host_emptyCache"):  # config-access-exempt: optional PyTorch pinned host cache API
-                try:
-                    torch._C._host_emptyCache()
-                except Exception:
-                    pass
-            try:
-                _ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
-            return drained_bytes
-
-    _cpu_offload_pool = _ReusableCpuOffloadPool()
-    globals()["_DSV41_CPU_OFFLOAD_POOL"] = _cpu_offload_pool
-
-    class _OffloadedSavedTensor:
-        __slots__ = ("buf", "bucket", "pooled", "gen", "nbytes", "shape", "dtype", "device", "pinned", "last_ev")
-
-        def __init__(self, t: torch.Tensor, pin_mem: bool, max_pool_bytes: int):
-            self.nbytes = t.numel() * t.element_size()
-            self.shape = t.shape
-            self.dtype = t.dtype
-            self.device = t.device
-            self.buf, self.bucket, self.pooled, self.gen = _cpu_offload_pool.acquire(
-                self.nbytes, pin_mem, max_pool_bytes
-            )
-            self.pinned = self.buf.is_pinned()
-            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
-            cpu_view.copy_(t, non_blocking=self.pinned)
-            if self.pinned:
-                ev = torch.cuda.Event()
-                ev.record(torch.cuda.current_stream(self.device))
-                self.last_ev = ev
-            else:
-                self.last_ev = None
-
-        def restore(self) -> torch.Tensor:
-            stream = torch.cuda.current_stream(self.device)
-            if self.last_ev is not None:
-                stream.wait_event(self.last_ev)
-            cpu_view = self.buf[: self.nbytes].view(self.dtype).view(self.shape)
-            gpu_t = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-            gpu_t.copy_(cpu_view, non_blocking=self.pinned)
-            if self.pinned:
-                ev = torch.cuda.Event()
-                ev.record(stream)
-                self.last_ev = ev
-            return gpu_t
-
-        def __del__(self):
-            if self.buf is not None:
-                if self.pooled:
-                    try:
-                        _cpu_offload_pool.release(self.buf, self.bucket, self.last_ev, self.gen)
-                    except Exception:
-                        pass
-                elif self.pinned and self.last_ev is not None:
-                    try:
-                        self.last_ev.synchronize()
-                    except Exception:
-                        pass
-                self.buf = None
+    atexit.register(drain_cpu_offload_pool)
 
     @functools.wraps(original_checkpointed_forward)
     def _checkpointed_forward_with_cpu_offload(self, *args, **kwargs):
-        if os.environ.get("MILES_DSV41_CPU_OFFLOAD_CHECKPOINTS", "0") != "1":
-            return original_checkpointed_forward(self, *args, **kwargs)
-        min_bytes = int(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MIN_BYTES", str(4 * 1024 * 1024)))
-        pin_mem = os.environ.get("MILES_DSV41_CPU_OFFLOAD_PIN_MEMORY", "1") == "1"
-        trigger_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_TRIGGER_GB", "76.0")) * (1024**3))
-        max_pool_bytes = int(float(os.environ.get("MILES_DSV41_CPU_OFFLOAD_MAX_POOL_GB", "24.0")) * (1024**3))
-
-        def _pack(t):
-            if (
-                isinstance(t, torch.Tensor)
-                and not isinstance(t, nn.Parameter)
-                and t.is_cuda
-                and t.numel() * t.element_size() >= min_bytes
-                and (trigger_bytes <= 0 or torch.cuda.memory_allocated(t.device) >= trigger_bytes)
-            ):
-                return _OffloadedSavedTensor(t, pin_mem, max_pool_bytes)
-            return t
-
-        def _unpack(packed):
-            if isinstance(packed, _OffloadedSavedTensor):
-                return packed.restore()
-            return packed
-
-        with torch.autograd.graph.saved_tensors_hooks(_pack, _unpack):
+        rows = engram_checkpoint(kwargs) if self._v41_has_engram else nullcontext()
+        with rows, _checkpoint_offload_hooks():
             return original_checkpointed_forward(self, *args, **kwargs)
 
     _checkpointed_forward_with_cpu_offload._dsv41_cpu_offload_wrapped = True
@@ -954,8 +870,11 @@ def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
     return block_spec
 
 
-def drain_cpu_offload_pool() -> int:
-    pool = globals().get("_DSV41_CPU_OFFLOAD_POOL")
-    if pool is not None:
-        return pool.drain()
-    return 0
+def quiesce_cpu_offload_pool():
+    EngramCheckpoint.clear_pending()
+    return cpu_offload.quiesce_cpu_offload_pool()
+
+
+def drain_cpu_offload_pool():
+    EngramCheckpoint.clear_pending()
+    return cpu_offload.drain_cpu_offload_pool()

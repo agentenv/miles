@@ -35,3 +35,4 @@ def test_the_host_cu_seqlens_match_the_device_tensor(
             allgather_cp=allgather_cp,
         )
         assert batch["cu_seqlens_host"] == tuple(batch["cu_seqlens"].tolist())
+        assert batch["max_seqlen"] == max(torch.diff(batch["cu_seqlens"]).tolist())

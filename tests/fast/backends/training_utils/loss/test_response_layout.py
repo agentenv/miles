@@ -462,3 +462,30 @@ def _cp_worker(rank: int, world_size: int, port: int) -> None:
 def test_padded_rows_on_a_cp_share_of_the_logits_match_the_whole_logits():
     """Four CP ranks (32 rows each): the last response straddles the third boundary, the fourth rank ends in padding."""
     run_multiprocess(_cp_worker, world_size=4)
+
+
+def test_observed_entropy_matches_policy_at_zero_coefficient():
+    args = _args(entropy_coef=0.0, observe_training_entropy=True, use_rollout_logprobs=True, rollout_temperature=1.0)
+    inputs = _inputs(args)
+    batch = _batch(inputs, "policy_loss")
+    logits = inputs["policy_logits"].clone().requires_grad_()
+    scores = PackedSlices.build(args, batch, logits).forward_log_probs(
+        logits.detach().clone(), with_entropy=True, use_sampling_mask=False
+    )
+    expected = []
+    start = 0
+    for total, response, observed in zip(
+        inputs["total_lens"], inputs["response_lens"], scores["entropy"], strict=True
+    ):
+        rows = logits.detach()[0, start + total - response - 1 : start + total - 1]
+        entropy = torch.distributions.Categorical(logits=rows).entropy()
+        torch.testing.assert_close(observed.flatten(), entropy)
+        expected.append(entropy)
+        start += total
+    reduce = _reducer(args, batch)
+    loss, metrics = policy_loss_function(args, batch, logits, reduce)
+    target = reduce(torch.cat(expected))
+    assert target > 0
+    torch.testing.assert_close(metrics["entropy_loss"], target)
+    loss.backward()
+    assert torch.isfinite(logits.grad).all()

@@ -1,6 +1,7 @@
 import logging
 from argparse import Namespace
 from collections.abc import Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 import torch
@@ -350,9 +351,9 @@ def get_batch(
 
             # thd requires the cu_seqlens to be of the origin length
             cu_seqlens_host = tuple(boundary * cp_size for boundary in cu_seqlens)
-            cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int, device=current_platform.current_device()) * cp_size
+            cu_seqlens = torch.tensor(cu_seqlens_host, dtype=torch.int, device=current_platform.current_device())
 
-        max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+        max_seqlen = max(end - start for start, end in pairwise(cu_seqlens_host))
 
         tokens = tokens.unsqueeze(0)
 
@@ -372,11 +373,13 @@ def get_batch(
         ), f"adapter_slots not sorted in micro-batch: {adapter_slots}"
         n_adapters = data_iterator.rollout_data["n_adapters"]
         total_tokens = tokens.numel()
-        counts = torch.zeros(n_adapters, dtype=torch.int32, device=current_platform.current_device())
+        counts = [0] * n_adapters
         for slot, length in zip(adapter_slots, sample_token_lengths, strict=True):
             counts[slot] += length
-        counts[adapter_slots[-1]] += total_tokens - counts.sum().item()
-        batch["adapter_token_counts"] = counts
+        counts[adapter_slots[-1]] += total_tokens - sum(counts)
+        batch["adapter_token_counts"] = torch.tensor(
+            counts, dtype=torch.int32, device=current_platform.current_device()
+        )
 
     batch["tokens"] = tokens
 

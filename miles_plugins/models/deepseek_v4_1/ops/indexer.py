@@ -16,6 +16,7 @@ from miles.kernels.quant.fake_quant import fake_quant_fp4
 from miles.utils.replay_base import indexer_replay_manager
 from miles_plugins.models.deepseek_v4.ops.norm import RMSNorm
 from miles_plugins.models.deepseek_v4.ops.thd_utils import ThdLayout
+from miles_plugins.models.deepseek_v4_1 import indexer_query_chunk
 
 
 def select_candidate_block_mask(
@@ -78,7 +79,7 @@ def _apply_compact_candidate_mask_(scores_kv: torch.Tensor, packed_chunk: torch.
         scores_kv[..., full_width:].masked_fill_(~keep_blocks[..., -1:], -torch.inf)
 
 
-INDEXER_QUERY_CHUNK = int(os.environ.get("MILES_DSV41_INDEXER_QUERY_CHUNK", "2048"))
+INDEXER_QUERY_CHUNK = indexer_query_chunk()
 COMPACT_CANDIDATES = os.environ.get("MILES_DSV41_COMPACT_CANDIDATES", "1") == "1"
 
 try:
@@ -132,14 +133,10 @@ def indexer_select(
     idx_parts: list[torch.Tensor] = []
     out_candidates: torch.Tensor | None = None
     if is_candidate_source:
-        if use_compact:
-            out_candidates = torch.empty(
-                (bsz, seqlen, _packed_candidate_bytes(n_kv, candidate_block_size)),
-                dtype=torch.uint8,
-                device=q.device,
-            )
-        else:
-            out_candidates = torch.empty((bsz, seqlen, n_kv), dtype=torch.bool, device=q.device)
+        width = candidate_width(n_kv, candidate_block_size, use_compact, None)
+        out_candidates = torch.empty(
+            (bsz, seqlen, width), dtype=torch.uint8 if use_compact else torch.bool, device=q.device
+        )
     for s in range(0, seqlen, chunk):
         e = min(s + chunk, seqlen)
         lens = compress_lens[s:e].to(torch.int32)
@@ -242,6 +239,13 @@ def segment_spans(thd: ThdLayout, *, ratio: int, seqlen_local: int) -> list[Segm
     return spans
 
 
+def candidate_width(n_kv: int, block_size: int, compact: bool, spans: list[SegmentSpan] | None) -> int:
+    """Candidates are segment-relative unless replay selects over the entire key stream."""
+    if spans is not None:
+        n_kv = max((span.key_end - span.key_start for span in spans), default=0)
+    return _packed_candidate_bytes(n_kv, block_size) if compact else n_kv
+
+
 def indexer_select_segments(
     q: torch.Tensor,
     index_k: torch.Tensor,
@@ -271,19 +275,18 @@ def indexer_select_segments(
         use_compact = COMPACT_CANDIDATES
     idx = torch.full((bsz, seqlen, select_kwargs["topk"]), -1, dtype=torch.int64, device=q.device)
     if is_candidate_source:
-        width = max(span.key_end - span.key_start for span in spans)
-        if use_compact:
-            candidates = torch.zeros(
-                bsz, seqlen, _packed_candidate_bytes(width, block_size), dtype=torch.uint8, device=q.device
-            )
-        else:
-            candidates = torch.zeros(bsz, seqlen, width, dtype=torch.bool, device=q.device)
+        width = candidate_width(index_k.size(1), block_size, use_compact, spans)
+        candidates = torch.zeros(bsz, seqlen, width, dtype=torch.uint8 if use_compact else torch.bool, device=q.device)
     for span in spans:
         n_kv = span.key_end - span.key_start
         if n_kv == 0:
             continue  # shorter than the ratio: these rows keep the window alone
         rows = slice(span.row_start, span.row_end)
-        seg_width = _packed_candidate_bytes(n_kv, block_size) if (candidates is not None and candidates.dtype == torch.uint8) else n_kv
+        seg_width = (
+            _packed_candidate_bytes(n_kv, block_size)
+            if (candidates is not None and candidates.dtype == torch.uint8)
+            else n_kv
+        )
         seg_idx, seg_candidates = indexer_select(
             q[:, rows],
             index_k[:, span.key_start : span.key_end],

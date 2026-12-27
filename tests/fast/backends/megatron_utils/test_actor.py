@@ -533,3 +533,19 @@ class TestUpdateWeightsWhenAnEngineFailsToJoin:
 
         reload.assert_called_once()
         destroy.assert_called_once()
+
+
+@pytest.mark.parametrize("drain_every_step", [False, True])
+def test_actor_step_keeps_pinned_slabs_by_default(actor_module, monkeypatch, drain_every_step):
+    events = []
+    plugin = SimpleNamespace(
+        quiesce_cpu_offload_pool=lambda: events.append("quiesce"),
+        drain_cpu_offload_pool=lambda: events.append("drain"),
+    )
+    monkeypatch.setitem(sys.modules, "miles_plugins.models.deepseek_v4_1.deepseek_v4_1", plugin)
+    monkeypatch.setattr(actor_module, "clear_memory", lambda *, clear_host_memory: events.append(clear_host_memory))
+    monkeypatch.delenv("MILES_DSV41_CPU_OFFLOAD_DRAIN_EVERY_STEP", raising=False)
+    if drain_every_step:
+        monkeypatch.setenv("MILES_DSV41_CPU_OFFLOAD_DRAIN_EVERY_STEP", "1")
+    actor_module._finish_actor_train()
+    assert events == (["drain", True] if drain_every_step else ["quiesce"])

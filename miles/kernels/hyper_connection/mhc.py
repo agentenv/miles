@@ -4,8 +4,8 @@ import triton.language as tl
 
 
 @triton.jit
-def _mix_fwd(x_ptr, res_ptr, hres_ptr, hpost_ptr, out_ptr, d, N: tl.constexpr, BLOCK: tl.constexpr):
-    t = tl.program_id(0)
+def _mix_fwd(x_ptr, res_ptr, hres_ptr, hpost_ptr, out_ptr, d: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
     off = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = off < d
     x = tl.load(x_ptr + t * d + off, mask=mask, other=0.0).to(tl.float32)
@@ -29,11 +29,11 @@ def _mix_bwd(
     gres_ptr,
     ghres_ptr,
     ghpost_ptr,
-    d,
+    d: tl.constexpr,
     N: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     ghpost = tl.zeros([N], dtype=tl.float32)
     ghres = tl.zeros([N * N], dtype=tl.float32)
     for base in range(0, d, BLOCK):
@@ -113,14 +113,25 @@ class _HCMix(torch.autograd.Function):
         )
 
 
-def mhc_mix(x, original_residual, h_res, h_post, n):
+def _can_fuse(x, n):
+    # Backward uses tl.arange(0, N), which requires a power of two.
+    return x.is_cuda and x.numel() > 0 and n > 0 and n & (n - 1) == 0
+
+
+def mhc_mix(x, original_residual, h_res, h_post, n, *, fused=True):
     """`h_post * x + einsum("sbij,sbid->sbjd", h_res, residual)`, flattened back to [s, b, n*d]."""
-    return _HCMix.apply(x, original_residual, h_res, h_post, n)
+    residual = original_residual.flatten(2)
+    if fused and _can_fuse(x, n):
+        return _HCMix.apply(x, residual, h_res, h_post, n)
+    streams = residual.unflatten(-1, (n, x.size(-1))).float()
+    mixed = torch.einsum("sbij,sbid->sbjd", h_res.float(), streams)
+    out = h_post.float().unsqueeze(-1) * x.float().unsqueeze(2) + mixed
+    return out.flatten(2).to(residual.dtype)
 
 
 @triton.jit
-def _agg_fwd(x_ptr, pre_ptr, out_ptr, d, N: tl.constexpr, BLOCK: tl.constexpr):
-    t = tl.program_id(0)
+def _agg_fwd(x_ptr, pre_ptr, out_ptr, d: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
     off = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = off < d
     acc = tl.zeros([BLOCK], dtype=tl.float32)
@@ -131,8 +142,8 @@ def _agg_fwd(x_ptr, pre_ptr, out_ptr, d, N: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _agg_bwd(g_ptr, x_ptr, pre_ptr, gx_ptr, gpre_ptr, d, N: tl.constexpr, BLOCK: tl.constexpr):
-    t = tl.program_id(0)
+def _agg_bwd(g_ptr, x_ptr, pre_ptr, gx_ptr, gpre_ptr, d: tl.constexpr, N: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
     gpre = tl.zeros([N], dtype=tl.float32)
     for base in range(0, d, BLOCK):
         off = base + tl.arange(0, BLOCK)
@@ -180,6 +191,10 @@ class _Aggregate(torch.autograd.Function):
         return gx.view(s, b, n * d).to(x_dt), gpre.view(s, b, n).to(pre_dt), None
 
 
-def mhc_aggregate(x, pre, n):
+def mhc_aggregate(x, pre, n, *, fused=True):
     """`(pre.unsqueeze(-1) * x.view(s, b, n, d)).sum(dim=2)` in fp32, without the [s, b, n, d] temporary."""
-    return _Aggregate.apply(x, pre, n)
+    x = x.flatten(2)
+    if fused and _can_fuse(x, n):
+        return _Aggregate.apply(x, pre, n)
+    streams = x.unflatten(-1, (n, x.size(-1) // n)).float()
+    return (pre.float().unsqueeze(-1) * streams).sum(dim=2).to(x.dtype)

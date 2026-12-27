@@ -1,7 +1,10 @@
+import copy
 import json
 import logging
 import os
 import warnings
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -9,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.utils.checkpoint
 from megatron.core.extensions.transformer_engine import TELinear
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -194,6 +198,47 @@ def _engram_gate(x, kv, q_weight, k_weight, eps, clamp_value):
     return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)
 
 
+class EngramCheckpoint:
+    """A single TransformerBlock invocation, held only by its checkpoint closures."""
+
+    # A failed backward can leave closures reachable through a traceback. Step
+    # cleanup can drop their rows without extending any microbatch's lifetime.
+    _active = weakref.WeakSet()
+
+    def __init__(self, params):
+        self.params = params
+        self.rows = {}
+        self.recording = True
+        self._active.add(self)
+
+    @classmethod
+    def clear_pending(cls):
+        for cache in list(cls._active):
+            cache.rows.clear()
+
+
+@contextmanager
+def engram_checkpoint(kwargs):
+    """Megatron captures packed_seq_params in custom_forward, including on recompute."""
+    if not torch.is_grad_enabled() or "packed_seq_params" not in kwargs:
+        yield
+        return
+    original = kwargs["packed_seq_params"]
+    cache = EngramCheckpoint(original)
+    # Do not mutate a caller's params, even if it reuses them in an overlapping forward.
+    params = copy.copy(original) if original is not None else PackedSeqParams(qkv_format="bshd")
+    params.v41_engram_checkpoint = cache
+    kwargs["packed_seq_params"] = params
+    try:
+        yield
+    except BaseException:
+        cache.rows.clear()
+        raise
+    finally:
+        cache.recording = False
+        kwargs["packed_seq_params"] = original
+
+
 class DeepSeekV41Engram(MegatronModule):
     def __init__(self, config: TransformerConfig, layer_id: int, tp_group, cp_group=None):
         super().__init__(config=config)
@@ -319,6 +364,7 @@ class DeepSeekV41Engram(MegatronModule):
         done.synchronize()
         return rows[:n], scales[:n], done
 
+    @torch.no_grad()
     def lookup(self, ids: torch.Tensor) -> torch.Tensor:
         if not self._table_loaded:
             self._load_table()
@@ -348,26 +394,38 @@ class DeepSeekV41Engram(MegatronModule):
             torch.distributed.all_reduce(values, group=self.tp_group)
         return values
 
-    def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor, packed_seq_params=None) -> torch.Tensor:
+    @torch.no_grad()
+    def _lookup_rows(self, input_ids, packed_seq_params):
+        seqlen = input_ids.shape[1]
+        seq_positions = None
+        if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
+            # The n-grams are hashed over the whole stream, which CP splits contiguously.
+            seq_positions = get_q_positions_thd(packed_seq_params.cu_seqlens_q, seqlen * self.cp_size)
+        if self.cp_size > 1:
+            chunks = [torch.empty_like(input_ids) for _ in range(self.cp_size)]
+            torch.distributed.all_gather(chunks, input_ids.contiguous(), group=self.cp_group)
+            start = self.cp_group.rank() * seqlen
+            ids = self.hash_ids(torch.cat(chunks, dim=1), seq_positions)[:, start : start + seqlen].transpose(0, 1)
+        else:
+            ids = self.hash_ids(input_ids, seq_positions).transpose(0, 1)
+        return self.lookup(ids)
+
+    def forward(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor, packed_seq_params=None, *, checkpoint_cache=None
+    ) -> torch.Tensor:
         if self.sequence_parallel:
             hidden_states = gather_from_sequence_parallel_region(
                 hidden_states, tensor_parallel_output_grad=False, group=self.tp_group
             )
         seqlen, bsz, _ = hidden_states.shape
         assert input_ids is not None and input_ids.shape[0] == bsz and input_ids.shape[1] == seqlen
-        with torch.no_grad():
-            seq_positions = None
-            if packed_seq_params is not None and packed_seq_params.qkv_format == "thd":
-                # The n-grams are hashed over the whole stream, which CP splits contiguously.
-                seq_positions = get_q_positions_thd(packed_seq_params.cu_seqlens_q, seqlen * self.cp_size)
-            if self.cp_size > 1:
-                chunks = [torch.empty_like(input_ids) for _ in range(self.cp_size)]
-                torch.distributed.all_gather(chunks, input_ids.contiguous(), group=self.cp_group)
-                start = self.cp_group.rank() * seqlen
-                ids = self.hash_ids(torch.cat(chunks, dim=1), seq_positions)[:, start : start + seqlen].transpose(0, 1)
-            else:
-                ids = self.hash_ids(input_ids, seq_positions).transpose(0, 1)
-            rows = self.lookup(ids)
+        rows = None
+        if checkpoint_cache is not None and not checkpoint_cache.recording:
+            rows = checkpoint_cache.rows.pop(self.layer_id, None)
+        if rows is None:
+            rows = self._lookup_rows(input_ids, packed_seq_params)
+            if checkpoint_cache is not None and checkpoint_cache.recording:
+                checkpoint_cache.rows[self.layer_id] = rows
         kv, _ = self.linear_wkv(rows.flatten(-2))
         x = hidden_states.view(seqlen, bsz, self.hc_mult, self.dim)
         out = engram_gate(x, kv, self.q_weight, self.k_weight, self.eps, self.clamp_value).view(

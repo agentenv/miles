@@ -284,14 +284,14 @@ class DSAMultiLatentAttention(Attention):
                     )
                 topk_indices = holder[self._source_layer]
             else:
-                starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q)
+                starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q, total_tokens=index_key.size(0))
                 index_key = index_key.squeeze(1)
                 starts = scatter_to_sequence_parallel_region(starts, group=parallel_state.get_context_parallel_group())
                 ends = scatter_to_sequence_parallel_region(ends, group=parallel_state.get_context_parallel_group())
                 topk_indices = fused_select_topk(index_query, index_key, head_weights, starts, ends)
                 holder[self.layer_number] = topk_indices
         else:
-            starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q)
+            starts, ends = causal_ranges(packed_seq_params.cu_seqlens_q, total_tokens=index_key.size(0))
             index_key = index_key.squeeze(1)
             starts = scatter_to_sequence_parallel_region(starts, group=parallel_state.get_context_parallel_group())
             ends = scatter_to_sequence_parallel_region(ends, group=parallel_state.get_context_parallel_group())

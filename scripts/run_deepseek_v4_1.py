@@ -15,6 +15,7 @@ from typing import Literal
 import typer
 
 import miles.utils.external_utils.command_utils as U
+from miles_plugins.models.deepseek_v4_1 import indexer_query_chunk
 
 app = typer.Typer()
 
@@ -87,6 +88,7 @@ class ScriptArgs(U.ExecuteTrainConfig):
 
     enable_r3: bool = True
     enable_indexer_replay: bool = False
+    indexer_query_chunk: int = field(default_factory=indexer_query_chunk)
     train_deterministic: bool = True
     extra_args: str = ""
 
@@ -317,6 +319,7 @@ def _train(args: ScriptArgs):
         replication = "none" if engine_gpus > args.num_gpus_per_node else "per_node"
         sglang_args += f'--sglang-engram-config \'{{"placement": "cpu", "replication": "{replication}"}}\' '
     extra_env_vars = {
+        "MILES_DSV41_INDEXER_QUERY_CHUNK": str(args.indexer_query_chunk),
         "SGLANG_SKIP_CHECKPOINT_LOAD_CHECK": "1",
         "NCCL_CUMEM_ENABLE": "1",
         "SGLANG_DSV4_FP4_EXPERTS": "0",

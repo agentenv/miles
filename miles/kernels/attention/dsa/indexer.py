@@ -42,16 +42,19 @@ _TUNED = {
 
 
 def causal_ranges(
-    cu_seqlens: torch.Tensor, positions: torch.Tensor | None = None
+    cu_seqlens: torch.Tensor, positions: torch.Tensor | None = None, *, total_tokens: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Packed causal ranges: the query at packed position t attends keys [segment_start(t), t + 1).
-    ``positions`` are the queries' packed positions (e.g. a CP rank's rows); every position by default."""
+    ``positions`` are the queries' packed positions (e.g. a CP rank's rows); every position by default.
+    Pass the full key count as ``total_tokens`` to avoid reading the last device boundary."""
     if positions is None:
-        positions = torch.arange(0, cu_seqlens[-1].item(), device=cu_seqlens.device)
+        if total_tokens is None:
+            total_tokens = cu_seqlens[-1].item()
+        positions = torch.arange(total_tokens, device=cu_seqlens.device)
     seq_indices = torch.searchsorted(cu_seqlens, positions, right=True) - 1
     starts = cu_seqlens[seq_indices]
     ends = positions + 1
-    assert torch.all((ends - starts) > 0)
+    torch._assert_async(torch.all(ends > starts), "invalid packed causal ranges")
     return starts, ends
 
 

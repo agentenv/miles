@@ -34,3 +34,14 @@ def test_default_release_still_requires_a_prepared_checkpoint(monkeypatch, tmp_p
     launcher = import_launch_script(REPO_ROOT / "scripts/run_deepseek_v4_1.py")
     with pytest.raises(ValueError, match="--hf-checkpoint"):
         call_entrypoint(launcher, "train", {}, sandbox=tmp_path)
+
+
+def test_indexer_query_chunk_reaches_workers(monkeypatch, tmp_path):
+    freeze_environment(monkeypatch)
+    recording = install_command_recorder(monkeypatch)
+    launcher = import_launch_script(REPO_ROOT / "scripts/run_deepseek_v4_1.py")
+    for value in (None, "1024"):
+        if value is not None:
+            monkeypatch.setenv("MILES_DSV41_INDEXER_QUERY_CHUNK", value)
+        call_entrypoint(launcher, "train", {"hf_checkpoint": "custom-bf16"}, sandbox=tmp_path)
+        assert f'"MILES_DSV41_INDEXER_QUERY_CHUNK": "{value or 2048}"' in recording.commands[-1]

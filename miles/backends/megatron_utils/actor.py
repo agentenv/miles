@@ -128,6 +128,15 @@ def _drain_dsv41_host_offload_and_clear_memory() -> None:
     clear_memory(clear_host_memory=True)
 
 
+def _finish_actor_train() -> None:
+    mod = sys.modules.get("miles_plugins.models.deepseek_v4_1.deepseek_v4_1")
+    quiesce = getattr(mod, "quiesce_cpu_offload_pool", None)  # config-access-exempt: optional V4.1 offload hook
+    if callable(quiesce) and os.environ.get("MILES_DSV41_CPU_OFFLOAD_DRAIN_EVERY_STEP", "0") != "1":
+        quiesce()
+    else:
+        _drain_dsv41_host_offload_and_clear_memory()
+
+
 def _setup_disk_offload_reclaim(disk_dir: str) -> None:
     """Wipe this rank's train disk-offload dir on startup and re-arm the atexit wipe.
 
@@ -589,7 +598,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._clear_quantized_weight_workspaces()
         if is_chunked_optimizer_state_offload_enabled(self.args) and self.optimizer is not None:
             self.optimizer.synchronize_optimizer_state_for_checkpoint()
-        clear_memory(clear_host_memory=True)
+        _drain_dsv41_host_offload_and_clear_memory()
         print_memory("before offload model")
         should_log_cpu_memory = is_first_replica_megatron_main_rank() and self._last_rollout_id is not None
 
@@ -989,7 +998,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         logger.warning("Failed to clear memory after actor_train failed", exc_info=True)
                     raise
             print_memory("after actor_train", reset_peak=True)
-            _drain_dsv41_host_offload_and_clear_memory()
+            _finish_actor_train()
 
             self.prof.step(rollout_id=rollout_id)
 

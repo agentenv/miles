@@ -49,3 +49,12 @@ def test_flash_mla_legacy_kwargs_gates_on_hopper_and_wheel_support(monkeypatch, 
     monkeypatch.setattr(sparse_attention_module, "_FLASH_MLA_HAS_LEGACY", has_legacy)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (arch_major, 0))
     assert sparse_attention_module._flash_mla_legacy_kwargs(torch.device("cpu")) == expected
+
+
+def test_causal_ranges_with_host_length_avoids_scalar_read(monkeypatch):
+    cu = torch.tensor([0, 3, 5], dtype=torch.int32)
+    expected = causal_ranges(cu)
+    monkeypatch.setattr(torch.Tensor, "item", lambda self: pytest.fail("read device boundary"))
+    actual = causal_ranges(cu, total_tokens=5)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
